@@ -1,11 +1,12 @@
 import asyncio
+import json
 import subprocess
 
 import httpx
 import koji
 import pytest
 from flexmock import flexmock
-from specfile.utils import EVR, NEVR
+from specfile.utils import EVR, NEVR, NEVRA
 
 import ymir.common.utils as _ymir_utils
 from ymir.common.base_utils import KerberosError, extract_principal, init_kerberos_ticket
@@ -29,6 +30,13 @@ async def _coro(val):
 
 async def _noop(*args, **kwargs):
     pass
+
+
+@pytest.fixture(autouse=True)
+def brew_files_config(monkeypatch, tmp_path):
+    config = tmp_path / "rhel-config.json"
+    config.write_text(json.dumps({"internal_repos_host": "https://brew-files.example.test/"}))
+    monkeypatch.setenv("RHEL_CONFIG_PATH", str(config))
 
 
 class _AsyncContextManager:
@@ -676,12 +684,14 @@ async def test_check_build_in_buildroot_compares_version_release(
         return {"current_y_streams": {"9": "rhel-9.10"}}
 
     fixed_build = {
+        "name": "golang",
         "epoch": 0,
         "version": fixed_version,
         "release": fixed_release,
         "nvr": f"golang-{fixed_version}-{fixed_release}",
     }
     latest_build = {
+        "name": "golang",
         "epoch": 0,
         "version": latest_version,
         "release": latest_release,
@@ -721,8 +731,20 @@ async def test_check_build_in_buildroot_keeps_zstream_comparison_strict(
     async def _mock_load_rhel_config():
         return {"current_y_streams": {"9": "rhel-9.10"}}
 
-    fixed_build = {"epoch": 0, "version": "1.2.3", "release": "1.el9_9", "nvr": "dep-1.2.3-1.el9_9"}
-    latest_build = {"epoch": 0, "version": "1.2.3", "release": "1.el9", "nvr": "dep-1.2.3-1.el9"}
+    fixed_build = {
+        "name": "dep",
+        "epoch": 0,
+        "version": "1.2.3",
+        "release": "1.el9_9",
+        "nvr": "dep-1.2.3-1.el9_9",
+    }
+    latest_build = {
+        "name": "dep",
+        "epoch": 0,
+        "version": "1.2.3",
+        "release": "1.el9",
+        "nvr": "dep-1.2.3-1.el9",
+    }
     queried_tags = []
 
     def _mock_latest(_koji_url, build_tag, _package):
@@ -747,8 +769,20 @@ async def test_check_build_in_buildroot_accepts_inherited_build_in_brew_ystream(
     async def _mock_load_rhel_config():
         return {"current_y_streams": {"9": "rhel-9.10"}}
 
-    fixed_build = {"epoch": 0, "version": "1.27.3", "release": "1.el9_9", "nvr": "golang-1.27.3-1.el9_9"}
-    latest_build = {"epoch": 0, "version": "1.27.3", "release": "1.el9", "nvr": "golang-1.27.3-1.el9"}
+    fixed_build = {
+        "name": "golang",
+        "epoch": 0,
+        "version": "1.27.3",
+        "release": "1.el9_9",
+        "nvr": "golang-1.27.3-1.el9_9",
+    }
+    latest_build = {
+        "name": "golang",
+        "epoch": 0,
+        "version": "1.27.3",
+        "release": "1.el9",
+        "nvr": "golang-1.27.3-1.el9",
+    }
     queried_tags = []
 
     def _mock_latest(_koji_url, build_tag, _package):
@@ -829,7 +863,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -841,6 +875,12 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
             if buildID == 99910
             else [{"arch": "x86_64", "name": "golang", "nvr": "golang-1.26.4-1.el10_2"}]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123456, "epoch": None}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "golang", "version": "1.26.4", "release": "1.el10_2", "epoch": None}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -875,13 +915,13 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         package="go-fdo-client",
         fix_version="rhel-10.2.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.4-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.4-1.el10_2"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is True
     assert issue_key == "RHEL-242375"
-    assert _nvr == "go-fdo-client-1.0.0-4.el10_2.7"
+    assert _nvr == NEVR.from_string("go-fdo-client-1.0.0-4.el10_2.7")
 
 
 @pytest.mark.asyncio
@@ -928,7 +968,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -946,8 +986,8 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
     )
     # getRPM for subpackage resolution (golang-bin -> source RPM golang)
     mock_koji_session.should_receive("getRPM").with_args(
-        {"name": "golang-bin", "version": "1.26.4", "release": "1.el10_2", "arch": "x86_64"}
-    ).and_return({"name": "golang-bin", "build_id": 123456, "epoch": None})
+        {"name": "golang-bin", "version": "1.26.4", "release": "1.el10_2", "arch": "x86_64"}, multi=True
+    ).and_return([{"name": "golang-bin", "build_id": 123456, "epoch": None}])
     mock_koji_session.should_receive("getBuild").with_args(123456).and_return(
         {"name": "golang", "version": "1.26.4", "release": "1.el10_2", "epoch": None}
     )
@@ -978,14 +1018,14 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         package="go-fdo-client",
         fix_version="rhel-10.2.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.4-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.4-1.el10_2"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is None
     assert issue_key == "RHEL-242375"
-    assert _nvr == "go-fdo-client-1.0.0-4.el10_2.7"
-    assert reason == "subpackage_match_needs_verification:golang-bin"
+    assert _nvr == NEVR.from_string("go-fdo-client-1.0.0-4.el10_2.7")
+    assert reason.reason == "subpackage_match_needs_verification:golang-bin"
 
 
 @pytest.mark.asyncio
@@ -1034,7 +1074,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1050,6 +1090,12 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
                 {"arch": "x86_64", "name": "golang-bin", "nvr": "golang-bin-1.26.4-1.el10_2"},
             ]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123456, "epoch": None}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "golang", "version": "1.26.4", "release": "1.el10_2", "epoch": None}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -1078,14 +1124,14 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         package="go-fdo-client",
         fix_version="rhel-10.2.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.4-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.4-1.el10_2"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is None
     assert issue_key == "RHEL-242375"
-    assert _nvr == "go-fdo-client-1.0.0-4.el10_2.7"
-    assert reason == "subpackage_match_needs_verification:golang"
+    assert _nvr == NEVR.from_string("go-fdo-client-1.0.0-4.el10_2.7")
+    assert reason.reason == "subpackage_match_needs_verification:golang"
 
 
 @pytest.mark.asyncio
@@ -1140,7 +1186,7 @@ async def test_check_package_built_with_fixed_dependency_real_glibc_with_subpack
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1163,13 +1209,16 @@ async def test_check_package_built_with_fixed_dependency_real_glibc_with_subpack
     # getRPM: resolve binary RPMs to their source RPM info
     # getRPM receives a dict like {"name": "pkg", "version": "ver", "release": "rel", "arch": "arch"}
     mock_koji_session.should_receive("getRPM").replace_with(
-        lambda rpm_dict: (
-            {
-                "build_id": 123456,
-                "name": rpm_dict["name"],
-            }
-            if rpm_dict["name"].startswith("glibc")
-            else None
+        lambda rpm_dict, multi: (
+            [
+                {
+                    "build_id": 123456,
+                    "name": rpm_dict["name"],
+                    "epoch": None,
+                }
+                if rpm_dict["name"].startswith("glibc")
+                else None
+            ]
         )
     )
     mock_koji_session.should_receive("getBuild").replace_with(
@@ -1202,16 +1251,16 @@ async def test_check_package_built_with_fixed_dependency_real_glibc_with_subpack
         package="some-app",
         fix_version="rhel-8.0.z",
         dep_component="glibc",
-        fixed_dep_nvr=NEVR.from_string("glibc-2.28-248.el8"),
+        fixed_dep_nevr=NEVR.from_string("glibc-2.28-248.el8"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is None
     assert issue_key == "RHEL-242375"
-    assert _nvr == "some-app-1.0.0-1.el8"
-    assert reason == (
-        "subpackage_match_needs_verification:glibc, glibc-all-langpacks, glibc-common, "
-        "glibc-devel, glibc-gconv-extra, glibc-headers"
+    assert _nvr == NEVR.from_string("some-app-1.0.0-1.el8")
+    assert reason.reason == (
+        "subpackage_match_needs_verification:"
+        "glibc, glibc-all-langpacks, glibc-common, glibc-devel, glibc-gconv-extra, glibc-headers"
     )
 
 
@@ -1261,7 +1310,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1273,6 +1322,12 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
             if buildID == 99901
             else [{"arch": "x86_64", "name": "golang", "nvr": "golang-1.26.4-1.el10_2"}]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 555, "epoch": None}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "golang", "version": "1.26.3", "release": "1.el10_2", "epoch": None}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -1304,13 +1359,13 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         package="go-fdo-client",
         fix_version="rhel-10.2.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.4-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.4-1.el10_2"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is False
     assert issue_key == "RHEL-242375"
-    assert _nvr == "go-fdo-client-1.0.0-4.el10_2.7"
+    assert _nvr == NEVR.from_string("go-fdo-client-1.0.0-4.el10_2.7")
 
 
 @pytest.mark.asyncio
@@ -1327,7 +1382,7 @@ async def test_check_package_built_with_fixed_dependency_no_build_found():
         package="go-fdo-client",
         fix_version="rhel-10.2.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.4-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.4-1.el10_2"),
         available_tools=[mock_tool],
     )
 
@@ -1379,7 +1434,7 @@ async def test_check_package_built_with_fixed_dependency_no_installed_pkgs_log_b
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1413,15 +1468,15 @@ async def test_check_package_built_with_fixed_dependency_no_installed_pkgs_log_b
         package="git-lfs",
         fix_version="rhel-8.10.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.7-1.el10"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.7-1.el10"),
         available_tools=[mock_tool],
     )
 
     # Should return None (needs manual verification) since built after fix but no installed_pkgs.log
     assert already_fixed is None
-    assert reason == "built_after_fix_no_installed_pkgs_log"
+    assert reason.reason == "built_after_fix_no_installed_pkgs_log"
     assert issue_key == "RHEL-228612"
-    assert _nvr == "git-lfs-3.4.1-13.el8_10"
+    assert _nvr == NEVR.from_string("git-lfs-3.4.1-13.el8_10")
 
 
 @pytest.mark.asyncio
@@ -1467,7 +1522,7 @@ async def test_check_package_built_with_fixed_dependency_no_installed_pkgs_log_b
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1501,14 +1556,14 @@ async def test_check_package_built_with_fixed_dependency_no_installed_pkgs_log_b
         package="git-lfs",
         fix_version="rhel-8.10.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.7-1.el10"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.7-1.el10"),
         available_tools=[mock_tool],
     )
 
     # Should return False (needs rebuild) since built before fix
     assert already_fixed is False
     assert issue_key == "RHEL-228612"
-    assert _nvr == "git-lfs-3.4.1-12.el8_10"
+    assert _nvr == NEVR.from_string("git-lfs-3.4.1-12.el8_10")
 
 
 @pytest.mark.asyncio
@@ -1556,7 +1611,7 @@ async def test_check_package_built_with_fixed_dependency_gzipped_log():
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1568,6 +1623,12 @@ async def test_check_package_built_with_fixed_dependency_gzipped_log():
             if buildID == 99902
             else [{"arch": "x86_64", "name": "golang", "nvr": "golang-1.26.4-1.el10_2"}]
         )
+    )
+    mock_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 1234, "epoch": None}]
+    )
+    mock_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "golang", "version": "1.26.4", "release": "1.el10_2", "epoch": None}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_session)
 
@@ -1598,7 +1659,7 @@ async def test_check_package_built_with_fixed_dependency_gzipped_log():
         package="go-fdo-client",
         fix_version="rhel-10.2.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.4-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.4-1.el10_2"),
         available_tools=[mock_tool],
     )
 
@@ -1649,7 +1710,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1661,6 +1722,12 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
             if buildID == 99903
             else [{"arch": "x86_64", "name": "python3.11", "nvr": "python3.11-3.11.9-1.el10_2"}]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123456, "epoch": None}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "python3.11", "version": "3.11.9", "release": "1.el10_2", "epoch": None}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -1690,7 +1757,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         package="some-app",
         fix_version="rhel-10.2.z",
         dep_component="python3.11",
-        fixed_dep_nvr=NEVR.from_string("python3.11-3.11.9-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("python3.11-3.11.9-1.el10_2"),
         available_tools=[mock_tool],
     )
 
@@ -1742,7 +1809,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1754,6 +1821,12 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
             if buildID == 99904
             else [{"arch": "x86_64", "name": "python-libs", "nvr": "python-libs-3.11.9-1.el10_2"}]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123456, "epoch": 1}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "python-libs", "version": "3.11.9", "release": "1.el10_2", "epoch": 1}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -1783,7 +1856,7 @@ other-package-1.0-1.el10_2.x86_64 1 2 abc installed
         package="some-app",
         fix_version="rhel-10.2.z",
         dep_component="python-libs",
-        fixed_dep_nvr=NEVR.from_string("python-libs-3.11.9-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("python-libs-3.11.9-1.el10_2"),
         available_tools=[mock_tool],
     )
 
@@ -1841,7 +1914,7 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1853,6 +1926,12 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
             if buildID == 99905
             else [{"arch": "x86_64", "name": "bash", "nvr": "bash-5.1.16-1.el10"}]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123456, "epoch": None}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "bash", "version": "5.1.16", "release": "1.el10", "epoch": None}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -1890,13 +1969,13 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
         package="build-tool",
         fix_version="rhel-10.0.z",
         dep_component="bash",
-        fixed_dep_nvr=NEVR.from_string("bash-5.1.16-1.el10"),
+        fixed_dep_nevr=NEVR.from_string("bash-5.1.16-1.el10"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is True
     assert issue_key == "RHEL-123456"
-    assert nvr == "build-tool-1.0.0-1.el10"
+    assert nvr == NEVR.from_string("build-tool-1.0.0-1.el10")
     assert reason is None
 
 
@@ -1955,7 +2034,7 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -1973,8 +2052,8 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
     )
     # getRPM for subpackage resolution (python3-foobar -> source RPM python-foobar)
     mock_koji_session.should_receive("getRPM").with_args(
-        {"name": "python3-foobar", "version": "1.5.0", "release": "3.el10", "arch": "x86_64"}
-    ).and_return({"name": "python3-foobar", "build_id": 200001, "epoch": None})
+        {"name": "python3-foobar", "version": "1.5.0", "release": "3.el10", "arch": "x86_64"}, multi=True
+    ).and_return([{"name": "python3-foobar", "build_id": 200001, "epoch": None}])
     mock_koji_session.should_receive("getBuild").with_args(200001).and_return(
         {"name": "python-foobar", "version": "1.5.0", "release": "3.el10", "epoch": None}
     )
@@ -2006,13 +2085,13 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
         package="my-app",
         fix_version="rhel-10.0.z",
         dep_component="python-foobar",
-        fixed_dep_nvr=NEVR.from_string("python-foobar-1.5.0-3.el10"),
+        fixed_dep_nevr=NEVR.from_string("python-foobar-1.5.0-3.el10"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is True
     assert issue_key == "RHEL-300001"
-    assert nvr == "my-app-2.0.0-1.el10"
+    assert nvr == NEVR.from_string("my-app-2.0.0-1.el10")
     assert reason is None
 
 
@@ -2053,14 +2132,14 @@ async def test_find_completed_builds_jira_success():
     closed_jql = (
         'project = RHEL AND component = "pkg" AND '
         'fixVersion in ("rhel-10.2", "rhel-10.2.z") AND '
-        "status in (Closed, Done) AND "
+        "status in (Closed, Done, Resolved) AND "
         'resolution in ("Done", "Done-Errata") AND '
         "customfield_10578 IS NOT EMPTY"
     )
     active_jql = (
         'project = RHEL AND component = "pkg" AND '
         'fixVersion in ("rhel-10.2", "rhel-10.2.z") AND '
-        "status not in (Closed, Done) AND "
+        "status not in (Closed, Done, Resolved) AND "
         "customfield_10578 IS NOT EMPTY"
     )
 
@@ -2212,10 +2291,10 @@ async def test_find_completed_builds_jira_includes_both_statuses():
 
     assert len(captured_jqls) == 2
     # First query should be for closed builds
-    assert "status in (Closed, Done)" in captured_jqls[0]
+    assert "status in (Closed, Done, Resolved)" in captured_jqls[0]
     assert 'resolution in ("Done", "Done-Errata")' in captured_jqls[0]
     # Second query should be for active builds
-    assert "status not in (Closed, Done)" in captured_jqls[1]
+    assert "status not in (Closed, Done, Resolved)" in captured_jqls[1]
 
 
 @pytest.mark.asyncio
@@ -2352,7 +2431,8 @@ async def test_select_highest_evr_build_success():
     result = await _select_highest_evr_build(candidates, "pkg")
 
     assert result is not None
-    nevr, issue_key = result
+    resolved_build, issue_key = result
+    nevr = resolved_build.nevr
     assert nevr.name == "pkg"
     assert nevr.version == "2.0"
     assert nevr.release == "1.el10"
@@ -2390,7 +2470,8 @@ async def test_select_highest_evr_build_with_epoch():
 
     result = await _select_highest_evr_build(candidates, "pkg")
 
-    nevr, issue_key = result
+    resolved_build, issue_key = result
+    nevr = resolved_build.nevr
     assert nevr.name == "pkg"
     assert nevr.epoch == 2
     assert nevr.version == "1.0"
@@ -2399,9 +2480,18 @@ async def test_select_highest_evr_build_with_epoch():
 
 
 @pytest.mark.asyncio
-async def test_select_highest_evr_build_koji_failures():
-    """Test _select_highest_evr_build raises when any Brew lookup fails."""
-    from ymir.common.utils import TransientInfrastructureError, _select_highest_evr_build
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ConnectionError("Koji unavailable"),
+        OSError("network unreachable"),
+        TimeoutError("Brew timed out"),
+        koji.GenericError("service unavailable"),
+    ],
+)
+async def test_select_highest_evr_build_koji_failures(failure):
+    """Test _select_highest_evr_build retries failed Brew lookups."""
+    from ymir.common.utils import _select_highest_evr_build
 
     candidates = [
         ("RHEL-123", "pkg-1.0-1.el10"),
@@ -2410,7 +2500,7 @@ async def test_select_highest_evr_build_koji_failures():
 
     nvr_to_build = {
         "pkg-1.0-1.el10": {"name": "pkg", "epoch": None, "version": "1.0", "release": "1.el10"},
-        "pkg-2.0-1.el10": Exception("Koji error"),
+        "pkg-2.0-1.el10": failure,
     }
 
     def mock_get_build(url, nvr):
@@ -2421,7 +2511,7 @@ async def test_select_highest_evr_build_koji_failures():
 
     flexmock(_ymir_utils).should_receive("_get_koji_build").replace_with(mock_get_build)
 
-    with pytest.raises(TransientInfrastructureError, match="Brew lookup failed for 1 candidate"):
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Brew lookup failed for 1 candidate"):
         await _select_highest_evr_build(candidates, "pkg")
 
 
@@ -2448,7 +2538,8 @@ async def test_select_highest_evr_build_wrong_package():
     result = await _select_highest_evr_build(candidates, "pkg")
 
     # Should only return the correct package build, ignoring the wrong-pkg build
-    nevr, issue_key = result
+    resolved_build, issue_key = result
+    nevr = resolved_build.nevr
     assert nevr.name == "pkg"
     assert nevr.version == "1.0"
     assert nevr.release == "1.el10"
@@ -2456,13 +2547,14 @@ async def test_select_highest_evr_build_wrong_package():
 
 
 @pytest.mark.asyncio
-async def test_fetch_installed_pkgs_log_success():
+@pytest.mark.parametrize(
+    "installed_pkgs_log_content", [b"golang-1.22.7-1.el10.x86_64 1 2 abc installed", b""]
+)
+async def test_fetch_installed_pkgs_log_success(installed_pkgs_log_content):
     """Test _fetch_installed_pkgs_log returns list of architecture logs."""
     from specfile.utils import NEVR
 
     from ymir.common.utils import _fetch_installed_pkgs_log
-
-    installed_pkgs_log_content = b"golang-1.22.7-1.el10.x86_64 1 2 abc installed"
 
     mock_head_response = flexmock(status_code=200)
     mock_get_response = flexmock(status_code=200, content=installed_pkgs_log_content)
@@ -2482,11 +2574,11 @@ async def test_fetch_installed_pkgs_log_success():
 
     assert len(logs) == 2
     assert {url for url, _ in logs} == {
-        "https://brewweb.engineering.redhat.com/brew/packages/"
+        "https://brew-files.example.test/brewroot/packages/"
         f"golang/1.22.7/1.el10/data/logs/{arch}/installed_pkgs.log"
         for arch in built_archs
     }
-    assert any("golang-1.22.7-1.el10.x86_64" in content for _, content in logs)
+    assert all(content == installed_pkgs_log_content.decode() for _, content in logs)
 
 
 @pytest.mark.asyncio
@@ -2601,14 +2693,15 @@ async def test_fetch_installed_pkgs_log_server_error():
 
 
 @pytest.mark.asyncio
-async def test_get_known_package_names_success():
+@pytest.mark.parametrize("brew_epoch", [None, 2])
+async def test_get_known_package_names_success(brew_epoch):
     """Test _get_known_package_names returns binary RPM names and validated NEVR."""
     from ymir.common.utils import _get_known_package_names
 
     fixed_build = {
         "name": "golang",
         "build_id": 123456,
-        "epoch": None,
+        "epoch": brew_epoch,
         "version": "1.22.7",
         "release": "1.el10",
     }
@@ -2619,9 +2712,11 @@ async def test_get_known_package_names_success():
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
-    flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(fixed_build)
+    flexmock(_ymir_utils).should_receive("_get_koji_build").with_args(
+        _ymir_utils.BREWHUB_URL, "golang-1.22.7-1.el10"
+    ).and_return(fixed_build)
 
-    result = await _get_known_package_names(NEVR.from_string("golang-1.22.7-1.el10"))
+    result = await _get_known_package_names(NEVR(name="golang", epoch=99, version="1.22.7", release="1.el10"))
 
     assert result is not None
     names, real_binary_count, fixed_dep_nevr, build_name = result
@@ -2632,7 +2727,7 @@ async def test_get_known_package_names_success():
     assert fixed_dep_nevr.name == "golang"
     assert fixed_dep_nevr.version == "1.22.7"
     assert fixed_dep_nevr.release == "1.el10"
-    assert fixed_dep_nevr.epoch == 0
+    assert fixed_dep_nevr.epoch == (brew_epoch or 0)
     assert build_name == "golang"
 
 
@@ -2808,7 +2903,7 @@ async def test_get_known_package_names_excludes_src_from_count():
 
 
 @pytest.mark.asyncio
-async def test_parse_dependency_from_installed_pkgs_log_success():
+async def test_parse_dependency_from_installed_pkgs_log_success(parser_koji_metadata):
     """Test _parse_dependency_from_installed_pkgs_log finds dependency."""
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
@@ -2816,7 +2911,9 @@ async def test_parse_dependency_from_installed_pkgs_log_success():
 other-package-1.0-1.el10.x86_64 1 2 abc installed
 """
 
-    nevr, matched = await _parse_dependency_from_installed_pkgs_log(installed_pkgs_log, "golang", ["golang"])
+    nevr, matched = await _parse_dependency_from_installed_pkgs_log(
+        installed_pkgs_log, "golang", ["golang"], _ymir_utils.BREWHUB_URL
+    )
 
     assert nevr is not None
     assert nevr.name == "golang"
@@ -2827,13 +2924,15 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
 
 
 @pytest.mark.asyncio
-async def test_parse_dependency_from_installed_pkgs_log_with_epoch():
+async def test_parse_dependency_from_installed_pkgs_log_with_epoch(parser_koji_metadata):
     """Test _parse_dependency_from_installed_pkgs_log parses epoch."""
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
     installed_pkgs_log = "vim-2:9.0.1-1.el10.x86_64 1 2 abc installed\n"
 
-    nevr, matched = await _parse_dependency_from_installed_pkgs_log(installed_pkgs_log, "vim", ["vim"])
+    nevr, matched = await _parse_dependency_from_installed_pkgs_log(
+        installed_pkgs_log, "vim", ["vim"], _ymir_utils.BREWHUB_URL
+    )
 
     assert nevr is not None
     assert nevr.name == "vim"
@@ -2844,14 +2943,14 @@ async def test_parse_dependency_from_installed_pkgs_log_with_epoch():
 
 
 @pytest.mark.asyncio
-async def test_parse_dependency_from_installed_pkgs_log_subpackage():
+async def test_parse_dependency_from_installed_pkgs_log_subpackage(parser_koji_metadata):
     """Test _parse_dependency_from_installed_pkgs_log finds subpackage."""
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
     installed_pkgs_log = "golang-bin-1.22.7-1.el10.x86_64 1 2 abc installed\n"
 
     nevr, matched = await _parse_dependency_from_installed_pkgs_log(
-        installed_pkgs_log, "golang", ["golang", "golang-bin"]
+        installed_pkgs_log, "golang", ["golang", "golang-bin"], _ymir_utils.BREWHUB_URL
     )
 
     assert nevr is not None
@@ -2863,14 +2962,16 @@ async def test_parse_dependency_from_installed_pkgs_log_subpackage():
 
 
 @pytest.mark.asyncio
-async def test_parse_dependency_from_installed_pkgs_log_nonnumeric_version():
+async def test_parse_dependency_from_installed_pkgs_log_nonnumeric_version(parser_koji_metadata):
     """Test _parse_dependency_from_installed_pkgs_log handles versions starting with non-digit."""
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
     # Version starts with 'v' (valid in RPM)
     installed_pkgs_log = "myapp-v1.2.3-1.el10.x86_64 1 2 abc installed\n"
 
-    nevr, matched = await _parse_dependency_from_installed_pkgs_log(installed_pkgs_log, "myapp", ["myapp"])
+    nevr, matched = await _parse_dependency_from_installed_pkgs_log(
+        installed_pkgs_log, "myapp", ["myapp"], _ymir_utils.BREWHUB_URL
+    )
 
     assert nevr is not None
     assert nevr.name == "myapp"
@@ -2881,14 +2982,14 @@ async def test_parse_dependency_from_installed_pkgs_log_nonnumeric_version():
 
 
 @pytest.mark.asyncio
-async def test_parse_dependency_from_installed_pkgs_log_dotted_name():
+async def test_parse_dependency_from_installed_pkgs_log_dotted_name(parser_koji_metadata):
     """Test _parse_dependency_from_installed_pkgs_log handles package names with dots."""
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
     installed_pkgs_log = "python3.11-3.11.9-1.el10.x86_64 1 2 abc installed\n"
 
     nevr, matched = await _parse_dependency_from_installed_pkgs_log(
-        installed_pkgs_log, "python3.11", ["python3.11"]
+        installed_pkgs_log, "python3.11", ["python3.11"], _ymir_utils.BREWHUB_URL
     )
 
     assert nevr is not None
@@ -2900,20 +3001,22 @@ async def test_parse_dependency_from_installed_pkgs_log_dotted_name():
 
 
 @pytest.mark.asyncio
-async def test_parse_dependency_from_installed_pkgs_log_not_found():
+async def test_parse_dependency_from_installed_pkgs_log_not_found(parser_koji_metadata):
     """Test _parse_dependency_from_installed_pkgs_log returns None when not found."""
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
     installed_pkgs_log = "other-package-1.0-1.el10.x86_64 1 2 abc installed\n"
 
-    nevr, matched = await _parse_dependency_from_installed_pkgs_log(installed_pkgs_log, "golang", ["golang"])
+    nevr, matched = await _parse_dependency_from_installed_pkgs_log(
+        installed_pkgs_log, "golang", ["golang"], _ymir_utils.BREWHUB_URL
+    )
 
     assert nevr is None
     assert matched is None
 
 
 @pytest.mark.asyncio
-async def test_installed_pkgs_sample_epoch_and_subpackage():
+async def test_installed_pkgs_sample_epoch_and_subpackage(parser_koji_metadata):
     """Brew's installed_pkgs.log puts the epoch after the RPM name."""
     from specfile.utils import NEVR
 
@@ -2926,33 +3029,35 @@ async def test_installed_pkgs_sample_epoch_and_subpackage():
         "12deaf38928bd089ec1826234c54c2b4 installed\n"
     )
 
-    nevr, matched = await _parse_dependency_from_installed_pkgs_log(log, "gmp", ["gmp"])
+    nevr, matched = await _parse_dependency_from_installed_pkgs_log(
+        log, "gmp", ["gmp"], _ymir_utils.BREWHUB_URL
+    )
     assert nevr == NEVR(name="gmp", epoch=1, version="6.1.2", release="10.el8")
     assert matched == ["gmp"]
 
     nevr2, matched2 = await _parse_dependency_from_installed_pkgs_log(
-        log, "libjpeg-turbo", ["libjpeg-turbo", "libjpeg-turbo-devel"]
+        log, "libjpeg-turbo", ["libjpeg-turbo", "libjpeg-turbo-devel"], _ymir_utils.BREWHUB_URL
     )
     assert nevr2 == NEVR(name="libjpeg-turbo", epoch=0, version="1.5.3", release="12.el8")
     assert matched2 == ["libjpeg-turbo-devel"]
 
 
 @pytest.mark.asyncio
-async def test_resolve_binary_rpm_to_source_build_success():
-    """Test _resolve_binary_rpm_to_source_build uses getRPM to resolve binary to source."""
-    from ymir.common.utils import _resolve_binary_rpm_to_source_build
+async def test_resolve_binary_rpm_to_source_rpm_success():
+    """Test _resolve_binary_rpm_to_source_rpm uses getRPM to resolve binary to source."""
+    from ymir.common.utils import _resolve_binary_rpm_to_source_rpm
 
     mock_session = flexmock()
     mock_session.should_receive("getRPM").with_args(
-        {"name": "perl-Errno", "version": "1.37", "release": "2.el10", "arch": "x86_64"}
-    ).and_return({"name": "perl-Errno", "build_id": 555, "epoch": None})
+        {"name": "perl-Errno", "version": "1.37", "release": "2.el10", "arch": "x86_64"}, multi=True
+    ).and_return([{"name": "perl-Errno", "build_id": 555, "epoch": None}])
     mock_session.should_receive("getBuild").with_args(555).and_return(
         {"name": "perl", "version": "5.40.0", "release": "2.el10", "epoch": 4}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_session)
 
-    result = await _resolve_binary_rpm_to_source_build(
-        "https://brewhub.example.com", "perl-Errno-1.37-2.el10.x86_64", "perl-Errno", "perl"
+    result = await _resolve_binary_rpm_to_source_rpm(
+        "https://brewhub.example.com", NEVRA.from_string("perl-Errno-1.37-2.el10.x86_64"), "perl"
     )
 
     assert result is not None
@@ -2963,16 +3068,16 @@ async def test_resolve_binary_rpm_to_source_build_success():
 
 
 @pytest.mark.asyncio
-async def test_resolve_binary_rpm_to_source_build_not_found():
-    """Test _resolve_binary_rpm_to_source_build returns None when RPM not in Koji."""
-    from ymir.common.utils import _resolve_binary_rpm_to_source_build
+async def test_resolve_binary_rpm_to_source_rpm_not_found():
+    """Test _resolve_binary_rpm_to_source_rpm returns None when RPM not in Koji."""
+    from ymir.common.utils import _resolve_binary_rpm_to_source_rpm
 
     mock_session = flexmock()
-    mock_session.should_receive("getRPM").and_return(None)
+    mock_session.should_receive("getRPM").and_return([])
     flexmock(koji).should_receive("ClientSession").and_return(mock_session)
 
-    result = await _resolve_binary_rpm_to_source_build(
-        "https://brewhub.example.com", "missing-pkg-1.0-1.el10.x86_64", "missing-pkg", "missing"
+    result = await _resolve_binary_rpm_to_source_rpm(
+        "https://brewhub.example.com", NEVRA.from_string("missing-pkg-1.0-1.el10.x86_64"), "missing"
     )
 
     assert result is None
@@ -2987,8 +3092,8 @@ async def test_parse_dependency_subpackage_with_brew_resolution():
 
     mock_session = flexmock()
     mock_session.should_receive("getRPM").with_args(
-        {"name": "openssl-libs", "version": "3.2.2", "release": "6.el10", "arch": "x86_64"}
-    ).and_return({"name": "openssl-libs", "build_id": 777, "epoch": 1})
+        {"name": "openssl-libs", "version": "3.2.2", "release": "6.el10", "arch": "x86_64"}, multi=True
+    ).and_return([{"name": "openssl-libs", "build_id": 777, "epoch": 1}])
     mock_session.should_receive("getBuild").with_args(777).and_return(
         {"name": "openssl", "version": "3.2.2", "release": "6.el10", "epoch": 1}
     )
@@ -3007,15 +3112,17 @@ async def test_parse_dependency_subpackage_with_brew_resolution():
 
 
 @pytest.mark.asyncio
-async def test_installed_pkgs_parser_ignores_noninstalled_and_similar_names():
+async def test_installed_pkgs_parser_ignores_noninstalled_and_similar_names(parser_koji_metadata):
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
     log = "golang-extra-1.0-1.el10.x86_64 1 2 abc installed\ngolang-1.0-1.el10.x86_64 1 2 abc erased\n"
-    assert await _parse_dependency_from_installed_pkgs_log(log, "golang", ["golang"]) == (None, None)
+    assert await _parse_dependency_from_installed_pkgs_log(
+        log, "golang", ["golang"], _ymir_utils.BREWHUB_URL
+    ) == (None, None)
 
 
 @pytest.mark.asyncio
-async def test_parse_dependency_collects_all_matching_subpackages():
+async def test_parse_dependency_collects_all_matching_subpackages(parser_koji_metadata):
     """Test _parse_dependency_from_installed_pkgs_log collects all matching packages, not just the first."""
     from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
 
@@ -3028,7 +3135,7 @@ async def test_parse_dependency_collects_all_matching_subpackages():
     )
 
     nevr, matched = await _parse_dependency_from_installed_pkgs_log(
-        log, "golang", ["golang", "golang-bin", "golang-src"]
+        log, "golang", ["golang", "golang-bin", "golang-src"], _ymir_utils.BREWHUB_URL
     )
 
     assert nevr is not None
@@ -3036,6 +3143,33 @@ async def test_parse_dependency_collects_all_matching_subpackages():
     assert nevr.version == "1.22.7"
     assert nevr.release == "1.el10"
     assert matched == ["golang", "golang-bin", "golang-src"]
+
+
+@pytest.mark.asyncio
+async def test_parse_dependency_conflicting_versions_returns_none(parser_koji_metadata):
+    """Test _parse_dependency_from_installed_pkgs_log returns None when multiple versions conflict."""
+    from ymir.common.utils import _parse_dependency_from_installed_pkgs_log
+
+    old_nevr = NEVR(name="golang", epoch=0, version="1.21.0", release="1.el10")
+    new_nevr = NEVR(name="golang", epoch=0, version="1.22.7", release="1.el10")
+    call_count = {"n": 0}
+    original_versions = [old_nevr, new_nevr]
+
+    async def mock_resolve(brew_url, nevra, dep_component):
+        idx = call_count["n"]
+        call_count["n"] += 1
+        return original_versions[idx]
+
+    flexmock(_ymir_utils).should_receive("_resolve_binary_rpm_to_source_rpm").replace_with(mock_resolve)
+
+    log = "golang-1.21.0-1.el10.x86_64 1 2 abc installed\ngolang-bin-1.22.7-1.el10.x86_64 1 2 abc installed\n"
+
+    nevr, matched = await _parse_dependency_from_installed_pkgs_log(
+        log, "golang", ["golang", "golang-bin"], _ymir_utils.BREWHUB_URL
+    )
+
+    assert nevr is None, "Should return None when conflicting versions are found"
+    assert set(matched) == {"golang", "golang-bin"}
 
 
 @pytest.mark.asyncio
@@ -3057,7 +3191,10 @@ async def test_compare_build_timestamps_package_built_after_fix():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(package_build).and_return(fixed_build)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-13.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-13.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is True
@@ -3082,7 +3219,10 @@ async def test_compare_build_timestamps_package_built_before_fix():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(package_build).and_return(fixed_build)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-12.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-12.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is False
@@ -3102,7 +3242,10 @@ async def test_compare_build_timestamps_same_time():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(package_build).and_return(fixed_build)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-12.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-12.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is True
@@ -3120,7 +3263,10 @@ async def test_compare_build_timestamps_missing_package_build():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(None).and_return(fixed_build)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-12.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-12.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is None
@@ -3138,7 +3284,10 @@ async def test_compare_build_timestamps_missing_fixed_build():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(package_build).and_return(None)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-12.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-12.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is None
@@ -3155,7 +3304,10 @@ async def test_compare_build_timestamps_missing_completion_time():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(package_build).and_return(fixed_build)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-12.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-12.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is None
@@ -3177,7 +3329,10 @@ async def test_compare_build_timestamps_wrong_package_name():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(package_build).and_return(fixed_build)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-12.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-12.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is None
@@ -3199,7 +3354,10 @@ async def test_compare_build_timestamps_wrong_dependency_name():
     flexmock(_ymir_utils).should_receive("_get_koji_build").and_return(package_build).and_return(fixed_build)
 
     result = await _compare_build_timestamps(
-        "git-lfs", "git-lfs-3.4.1-12.el8_10", "golang", NEVR.from_string("golang-1.26.7-1.el10")
+        "git-lfs",
+        NEVR.from_string("git-lfs-3.4.1-12.el8_10"),
+        "golang",
+        NEVR.from_string("golang-1.26.7-1.el10"),
     )
 
     assert result is None
@@ -3207,8 +3365,7 @@ async def test_compare_build_timestamps_wrong_dependency_name():
 
 @pytest.mark.asyncio
 async def test_check_package_built_with_fixed_dependency_all_koji_lookups_fail():
-    """Test that TransientInfrastructureError is raised when all candidate Brew lookups fail."""
-    from ymir.common.utils import TransientInfrastructureError
+    """Test that failed Brew lookups propagate to the retry handler."""
 
     mock_tool = flexmock()
 
@@ -3232,7 +3389,7 @@ async def test_check_package_built_with_fixed_dependency_all_koji_lookups_fail()
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -3241,20 +3398,19 @@ async def test_check_package_built_with_fixed_dependency_all_koji_lookups_fail()
         ConnectionError("Koji connection refused")
     )
 
-    with pytest.raises(TransientInfrastructureError, match="Brew lookup failed for 2 candidate"):
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Brew lookup failed for 2 candidate"):
         await check_package_built_with_fixed_dependency(
             package="pkg",
             fix_version="rhel-10.0.z",
             dep_component="dep",
-            fixed_dep_nvr=NEVR.from_string("dep-1.0-1.el10"),
+            fixed_dep_nevr=NEVR.from_string("dep-1.0-1.el10"),
             available_tools=[mock_tool],
         )
 
 
 @pytest.mark.asyncio
 async def test_check_package_built_with_fixed_dependency_partial_koji_lookup_fail():
-    """Test that TransientInfrastructureError is raised when any candidate Brew lookup fails."""
-    from ymir.common.utils import TransientInfrastructureError
+    """Test that any failed Brew lookup prevents a conclusive comparison and retries."""
 
     mock_tool = flexmock()
 
@@ -3278,7 +3434,7 @@ async def test_check_package_built_with_fixed_dependency_partial_koji_lookup_fai
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -3292,12 +3448,12 @@ async def test_check_package_built_with_fixed_dependency_partial_koji_lookup_fai
 
     flexmock(_ymir_utils).should_receive("_get_koji_build").replace_with(mock_get_build)
 
-    with pytest.raises(TransientInfrastructureError, match="Brew lookup failed for 1 candidate"):
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Brew lookup failed for 1 candidate"):
         await check_package_built_with_fixed_dependency(
             package="pkg",
             fix_version="rhel-10.0.z",
             dep_component="dep",
-            fixed_dep_nvr=NEVR.from_string("dep-1.0-1.el10"),
+            fixed_dep_nevr=NEVR.from_string("dep-1.0-1.el10"),
             available_tools=[mock_tool],
         )
 
@@ -3323,7 +3479,7 @@ async def test_check_package_built_with_fixed_dependency_invalid_build_records()
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -3344,20 +3500,19 @@ async def test_check_package_built_with_fixed_dependency_invalid_build_records()
         package="my-pkg",
         fix_version="rhel-10.0.z",
         dep_component="dep",
-        fixed_dep_nvr=NEVR.from_string("dep-1.0-1.el10"),
+        fixed_dep_nevr=NEVR.from_string("dep-1.0-1.el10"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is None
     assert issue_key is None
     assert nvr is None
-    assert reason == "invalid_build_records:RHEL-999999"
+    assert reason.reason == "invalid_build_records:RHEL-999999"
 
 
 @pytest.mark.asyncio
 async def test_check_package_built_with_fixed_dependency_subpackage_list_unavailable():
     """Test when subpackage list fetch fails due to Koji error - should raise exception."""
-    from ymir.common.utils import TransientInfrastructureError
 
     mock_tool = flexmock()
 
@@ -3394,7 +3549,7 @@ async def test_check_package_built_with_fixed_dependency_subpackage_list_unavail
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -3413,12 +3568,12 @@ async def test_check_package_built_with_fixed_dependency_subpackage_list_unavail
     flexmock(_ymir_utils).should_receive("_get_koji_build").replace_with(mock_get_build)
 
     # Should raise TransientInfrastructureError when architecture list unavailable
-    with pytest.raises(TransientInfrastructureError, match="Failed to fetch architecture list"):
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Failed to fetch architecture list"):
         await check_package_built_with_fixed_dependency(
             package="some-app",
             fix_version="rhel-10.z",
             dep_component="golang",
-            fixed_dep_nvr=NEVR.from_string("golang-1.22.7-1.el10"),
+            fixed_dep_nevr=NEVR.from_string("golang-1.22.7-1.el10"),
             available_tools=[mock_tool],
         )
 
@@ -3479,7 +3634,7 @@ other-package-1.0-1.el10.aarch64 1 2 abc installed
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -3494,6 +3649,12 @@ other-package-1.0-1.el10.aarch64 1 2 abc installed
             if buildID == 99907
             else [{"arch": "x86_64", "name": "golang", "nvr": "golang-1.22.7-1.el10"}]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123456, "epoch": 0}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "golang", "version": "1.22.7", "release": "1.el10", "epoch": 0}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -3538,20 +3699,19 @@ other-package-1.0-1.el10.aarch64 1 2 abc installed
         package="some-package",
         fix_version="rhel-10.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.22.5-1.el10"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.22.5-1.el10"),
         available_tools=[mock_tool],
     )
 
     # Should recognize both architectures agree (epoch 0 == no epoch) and return True
     assert already_fixed is True
     assert issue_key == "RHEL-999999"
-    assert _nvr == "some-package-2.0-1.el10"
+    assert _nvr == NEVR.from_string("some-package-2.0-1.el10")
 
 
 @pytest.mark.asyncio
 async def test_check_package_built_with_fixed_dependency_active_query_failed_no_closed():
     """Test when active query fails and no closed builds found - should raise exception."""
-    from ymir.common.utils import TransientInfrastructureError
 
     mock_tool = flexmock()
 
@@ -3566,52 +3726,49 @@ async def test_check_package_built_with_fixed_dependency_active_query_failed_no_
     flexmock(_ymir_utils).should_receive("run_tool").replace_with(mock_run_tool)
 
     # Should raise TransientInfrastructureError when no closed builds and active query failed
-    with pytest.raises(TransientInfrastructureError, match="Jira query failed"):
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Jira query failed"):
         await check_package_built_with_fixed_dependency(
             package="some-pkg",
             fix_version="rhel-10.z",
             dep_component="golang",
-            fixed_dep_nvr=NEVR.from_string("golang-1.22.7-1.el10"),
+            fixed_dep_nevr=NEVR.from_string("golang-1.22.7-1.el10"),
             available_tools=[mock_tool],
         )
 
 
 @pytest.mark.asyncio
 async def test_check_package_built_with_fixed_dependency_closed_query_raises():
-    """Test that closed-build Jira query failure raises TransientInfrastructureError."""
+    """Test that a failed closed-build Jira search raises a retryable error."""
     from beeai_framework.tools import ToolError
-
-    from ymir.common.utils import TransientInfrastructureError
 
     mock_tool = flexmock()
 
     flexmock(_ymir_utils).should_receive("run_tool").and_raise(ToolError("Jira connection refused"))
 
-    with pytest.raises(TransientInfrastructureError, match="Closed-build Jira query failed"):
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Closed-build Jira query failed"):
         await check_package_built_with_fixed_dependency(
             package="some-pkg",
             fix_version="rhel-10.z",
             dep_component="golang",
-            fixed_dep_nvr=NEVR.from_string("golang-1.22.7-1.el10"),
+            fixed_dep_nevr=NEVR.from_string("golang-1.22.7-1.el10"),
             available_tools=[mock_tool],
         )
 
 
 @pytest.mark.asyncio
 async def test_check_package_built_with_fixed_dependency_closed_query_malformed():
-    """Test that malformed closed-build response raises TransientInfrastructureError."""
-    from ymir.common.utils import TransientInfrastructureError
+    """Test that a malformed Jira response raises a retryable error."""
 
     mock_tool = flexmock()
 
     flexmock(_ymir_utils).should_receive("run_tool").replace_with(lambda *args, **kwargs: _coro("not a list"))
 
-    with pytest.raises(TransientInfrastructureError, match="Invalid response from closed-build"):
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Invalid response from closed-build"):
         await check_package_built_with_fixed_dependency(
             package="some-pkg",
             fix_version="rhel-10.z",
             dep_component="golang",
-            fixed_dep_nvr=NEVR.from_string("golang-1.22.7-1.el10"),
+            fixed_dep_nevr=NEVR.from_string("golang-1.22.7-1.el10"),
             available_tools=[mock_tool],
         )
 
@@ -3619,10 +3776,9 @@ async def test_check_package_built_with_fixed_dependency_closed_query_malformed(
 @pytest.mark.asyncio
 async def test_check_package_built_with_fixed_dependency_active_query_failed_with_closed():
     """An active-query outage must not make an old closed build look conclusive."""
-    from ymir.common.utils import TransientInfrastructureError
 
     async def search(_tool, **kwargs):
-        if "status in (Closed, Done)" in kwargs["jql"]:
+        if "status in (Closed, Done, Resolved)" in kwargs["jql"]:
             return [
                 {
                     "key": "RHEL-777777",
@@ -3635,12 +3791,16 @@ async def test_check_package_built_with_fixed_dependency_active_query_failed_wit
 
     flexmock(_ymir_utils).should_receive("run_tool").replace_with(search)
 
-    with pytest.raises(TransientInfrastructureError, match="Active-build Jira query failed"):
+    flexmock(_ymir_utils).should_receive("_get_koji_build").with_args(
+        _ymir_utils.BREWHUB_URL, "test-app-3.0-1.el10"
+    ).never()
+
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Active-build Jira query failed"):
         await check_package_built_with_fixed_dependency(
             package="test-app",
             fix_version="rhel-10.z",
             dep_component="golang",
-            fixed_dep_nvr=NEVR.from_string("golang-1.22.5-1.el10"),
+            fixed_dep_nevr=NEVR.from_string("golang-1.22.5-1.el10"),
             available_tools=[flexmock()],
         )
 
@@ -3701,6 +3861,12 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
     mock_session.should_receive("listRPMs").and_return(
         [{"arch": "x86_64", "name": "pkg", "nvr": "pkg-1.0-1.el10"}]
     )
+    mock_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123, "epoch": None}]
+    )
+    mock_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "golang", "version": "1.22.4", "release": "1.el10", "epoch": None}
+    )
     flexmock(koji).should_receive("ClientSession").and_return(mock_session)
 
     mock_head_response = flexmock(status_code=200)
@@ -3718,6 +3884,8 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
     def mock_get_build(url, nvr):
         if nvr == "pkg-1.0-1.el10":
             return closed_build
+        if nvr == "pkg-2.0-1.el10":
+            return {"name": "pkg", "epoch": None, "version": "2.0", "release": "1.el10"}
         if nvr == "golang-1.22.4-1.el10":
             return used_golang
         if nvr == "golang-1.22.7-1.el10":
@@ -3730,15 +3898,16 @@ other-package-1.0-1.el10.x86_64 1 2 abc installed
         package="pkg",
         fix_version="rhel-10.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.22.7-1.el10"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.22.7-1.el10"),
         available_tools=[mock_tool],
     )
 
     # Should request clarification because active builds exist
     assert already_fixed is None
-    assert reason == "active_builds_not_closed:RHEL-222"
+    assert isinstance(reason, _ymir_utils.BuildVerificationReport)
+    assert reason.reason == "active_builds_not_closed:RHEL-222"
     assert issue_key == "RHEL-111"  # Closed build issue
-    assert _nvr == "pkg-1.0-1.el10"
+    assert _nvr == NEVR.from_string("pkg-1.0-1.el10")
 
 
 @pytest.mark.asyncio
@@ -3789,7 +3958,7 @@ async def test_check_package_built_with_fixed_dependency_partial_logs_one_arch_m
         fetch_all=True,
     ).replace_with(
         lambda *args, **kwargs: _coro(
-            jira_search_result if "status in (Closed, Done)" in kwargs.get("jql", "") else []
+            jira_search_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else []
         )
     )
 
@@ -3804,6 +3973,12 @@ async def test_check_package_built_with_fixed_dependency_partial_logs_one_arch_m
             if buildID == 99910
             else [{"arch": "x86_64", "name": "golang", "nvr": "golang-1.26.4-1.el10_2"}]
         )
+    )
+    mock_koji_session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"name": info["name"], "build_id": 123456, "epoch": None}]
+    )
+    mock_koji_session.should_receive("getBuild").replace_with(
+        lambda bid: {"name": "golang", "version": "1.26.4", "release": "1.el10_2", "epoch": None}
     )
     flexmock(koji).should_receive("ClientSession").and_return(mock_koji_session)
 
@@ -3839,15 +4014,15 @@ async def test_check_package_built_with_fixed_dependency_partial_logs_one_arch_m
         package="go-fdo-client",
         fix_version="rhel-10.2.z",
         dep_component="golang",
-        fixed_dep_nvr=NEVR.from_string("golang-1.26.4-1.el10_2"),
+        fixed_dep_nevr=NEVR.from_string("golang-1.26.4-1.el10_2"),
         available_tools=[mock_tool],
     )
 
     # Should request clarification due to missing architecture, not return True
     assert already_fixed is None
-    assert reason == "partial_architecture_coverage"
+    assert reason.reason == "partial_architecture_coverage"
     assert issue_key == "RHEL-242375"
-    assert _nvr == "go-fdo-client-1.0.0-4.el10_2.7"
+    assert _nvr == NEVR.from_string("go-fdo-client-1.0.0-4.el10_2.7")
 
 
 @pytest.mark.asyncio
@@ -3858,9 +4033,15 @@ async def test_old_build_retries_brew_outage(monkeypatch):
         return [("RHEL-1", "pkg-1-1.el8")], []
 
     async def select(*_args):
-        from specfile.utils import NEVR
-
-        return NEVR(name="pkg", epoch=0, version="1", release="1.el8"), "RHEL-1"
+        return _ymir_utils.ResolvedBrewBuild(
+            {
+                "name": "pkg",
+                "epoch": 0,
+                "version": "1",
+                "release": "1.el8",
+                "build_id": 123,
+            },
+        ), "RHEL-1"
 
     async def fetch(*_args, **_kwargs):
         raise TransientInfrastructureError("Brew HTTP 503")
@@ -3871,27 +4052,34 @@ async def test_old_build_retries_brew_outage(monkeypatch):
     monkeypatch.setattr(
         _ymir_utils,
         "_get_koji_build",
-        lambda *_args: {"name": "pkg", "build_id": 123, "completion_ts": 1},
+        lambda *_args: {"name": "golang", "epoch": 0, "version": "1", "release": "1.el8", "build_id": 456},
     )
     session = flexmock()
     session.should_receive("listRPMs").and_return([{"arch": "x86_64"}])
     flexmock(koji).should_receive("ClientSession").and_return(session)
 
-    with pytest.raises(TransientInfrastructureError, match="Brew HTTP 503"):
-        await check_package_built_with_fixed_dependency("pkg", "rhel-8.z", "golang", "golang-1-1.el8", [])
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Brew HTTP 503"):
+        await check_package_built_with_fixed_dependency(
+            "pkg", "rhel-8.z", "golang", NEVR.from_string("golang-1-1.el8"), []
+        )
 
 
 @pytest.mark.asyncio
-async def test_koji_lookup_exception_retries_after_candidate_selection(monkeypatch):
-    from ymir.common.utils import TransientInfrastructureError
+async def test_fixed_dependency_lookup_failure_retries(monkeypatch):
 
     async def find(*_args):
         return [("RHEL-1", "pkg-1-1.el8")], []
 
     async def select(*_args):
-        from specfile.utils import NEVR
-
-        return NEVR(name="pkg", epoch=0, version="1", release="1.el8"), "RHEL-1"
+        return _ymir_utils.ResolvedBrewBuild(
+            {
+                "name": "pkg",
+                "epoch": 0,
+                "version": "1",
+                "release": "1.el8",
+                "build_id": 123,
+            },
+        ), "RHEL-1"
 
     def failed_lookup(*_args):
         raise ConnectionError("Koji unavailable")
@@ -3900,8 +4088,10 @@ async def test_koji_lookup_exception_retries_after_candidate_selection(monkeypat
     monkeypatch.setattr(_ymir_utils, "_select_highest_evr_build", select)
     monkeypatch.setattr(_ymir_utils, "_get_koji_build", failed_lookup)
 
-    with pytest.raises(TransientInfrastructureError, match="Koji unavailable"):
-        await check_package_built_with_fixed_dependency("pkg", "rhel-8.z", "golang", "golang-1-1.el8", [])
+    with pytest.raises(_ymir_utils.TransientInfrastructureError, match="Koji unavailable"):
+        await check_package_built_with_fixed_dependency(
+            "pkg", "rhel-8.z", "golang", NEVR.from_string("golang-1-1.el8"), []
+        )
 
 
 @pytest.mark.asyncio
@@ -3926,7 +4116,7 @@ async def test_check_package_built_filtered_active_empty_no_false_transient_erro
 
     flexmock(_ymir_utils).should_receive("run_tool").replace_with(
         lambda *args, **kwargs: _coro(
-            closed_result if "status in (Closed, Done)" in kwargs.get("jql", "") else active_result
+            closed_result if "status in (Closed, Done, Resolved)" in kwargs.get("jql", "") else active_result
         )
     )
 
@@ -3953,9 +4143,275 @@ async def test_check_package_built_filtered_active_empty_no_false_transient_erro
         package="my-pkg",
         fix_version="rhel-10.0.z",
         dep_component="dep",
-        fixed_dep_nvr=NEVR.from_string("dep-1.0-1.el10"),
+        fixed_dep_nevr=NEVR.from_string("dep-1.0-1.el10"),
         available_tools=[mock_tool],
     )
 
     assert already_fixed is None
-    assert reason == "invalid_build_records:RHEL-111"
+    assert reason.reason == "invalid_build_records:RHEL-111"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("latest_epoch, expected", [(0, False), (2, True)])
+async def test_check_build_in_buildroot_resolves_epoch_from_brew(latest_epoch, expected):
+    """Jira NVRs omit epoch; Brew's epoch must govern buildroot comparisons."""
+    import ymir.common.config as config
+
+    flexmock(config).should_receive("load_rhel_config").and_return(_coro({}))
+    flexmock(_ymir_utils).should_receive("_resolve_buildroot_checks").and_return(
+        [("https://koji.example", "buildroot-tag")]
+    )
+    flexmock(_ymir_utils).should_receive("_get_koji_build").with_args(
+        _ymir_utils.BREWHUB_URL, "pkg-1.0-1.el10"
+    ).and_return({"name": "pkg", "epoch": 2, "version": "1.0", "release": "1.el10"})
+    flexmock(_ymir_utils).should_receive("_get_latest_koji_build").with_args(
+        "https://koji.example", "buildroot-tag", "pkg"
+    ).and_return(
+        {
+            "name": "pkg",
+            "epoch": latest_epoch,
+            "version": "9.0",
+            "release": "1.el10",
+            "nvr": "pkg-9.0-1.el10",
+        }
+    )
+
+    assert await _ymir_utils.check_build_in_buildroot("rhel-10.0", "pkg", "pkg-1.0-1.el10") is expected
+
+
+@pytest.fixture
+def parser_koji_metadata():
+    session = flexmock()
+    session.should_receive("getRPM").replace_with(
+        lambda info, multi: [{"build_id": info["name"], "epoch": {"vim": 2, "gmp": 1}.get(info["name"], 0)}]
+    )
+    builds = {
+        "golang": ("golang", 0, "1.22.7", "1.el10"),
+        "golang-bin": ("golang", 0, "1.22.7", "1.el10"),
+        "golang-src": ("golang", 0, "1.22.7", "1.el10"),
+        "vim": ("vim", 2, "9.0.1", "1.el10"),
+        "myapp": ("myapp", 0, "v1.2.3", "1.el10"),
+        "python3.11": ("python3.11", 0, "3.11.9", "1.el10"),
+        "gmp": ("gmp", 1, "6.1.2", "10.el8"),
+        "libjpeg-turbo-devel": ("libjpeg-turbo", 0, "1.5.3", "12.el8"),
+    }
+
+    def get_build(build_id):
+        name, epoch, version, release = builds[build_id]
+        return {"name": name, "epoch": epoch, "version": version, "release": release}
+
+    session.should_receive("getBuild").replace_with(get_build)
+    flexmock(koji).should_receive("ClientSession").and_return(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("epoch", [0, 2])
+async def test_binary_lookup_selects_matching_epoch(epoch):
+    session = flexmock()
+    session.should_receive("getRPM").with_args(
+        {"name": "dep-libs", "version": "1", "release": "1.el10", "arch": "x86_64"},
+        multi=True,
+    ).and_return(
+        [
+            {
+                "name": "dep-libs",
+                "version": "1",
+                "release": "1.el10",
+                "arch": "x86_64",
+                "epoch": None,
+                "build_id": 100,
+            },
+            {
+                "name": "dep-libs",
+                "version": "1",
+                "release": "1.el10",
+                "arch": "x86_64",
+                "epoch": 2,
+                "build_id": 200,
+            },
+        ]
+    )
+    session.should_receive("getBuild").with_args(200 if epoch else 100).and_return(
+        {"name": "dep", "version": "2" if epoch else "1", "release": "1.el10", "epoch": 3}
+    ).once()
+    flexmock(koji).should_receive("ClientSession").and_return(session)
+
+    result = await _ymir_utils._resolve_binary_rpm_to_source_rpm(
+        _ymir_utils.BREWHUB_URL,
+        NEVRA.from_string(f"dep-libs-{epoch}:1-1.el10.x86_64"),
+        "dep",
+    )
+    assert result == NEVR(name="dep", epoch=3, version="2" if epoch else "1", release="1.el10")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "records",
+    [[], [{"epoch": 1, "build_id": 100}], [{"epoch": 2, "build_id": 100}, {"epoch": 2, "build_id": 200}]],
+)
+async def test_binary_lookup_requires_unambiguous_epoch(records):
+    session = flexmock()
+    session.should_receive("getRPM").with_args(dict, multi=True).and_return(records)
+    session.should_receive("getBuild").never()
+    flexmock(koji).should_receive("ClientSession").and_return(session)
+
+    assert (
+        await _ymir_utils._resolve_binary_rpm_to_source_rpm(
+            _ymir_utils.BREWHUB_URL, NEVRA.from_string("dep-libs-2:1-1.el10.x86_64"), "dep"
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "<html>Login required</html>",
+        "not-a-nevra 1 2 abc installed",
+        "dep-1-1.el10.x86_64 1 2 abc erased",
+    ],
+)
+async def test_invalid_installed_log_is_not_absence(body):
+    with pytest.raises(_ymir_utils.PermanentValidationError, match="no valid installed RPM records"):
+        await _ymir_utils._parse_dependency_from_installed_pkgs_log(
+            body, "dep", ["dep"], _ymir_utils.BREWHUB_URL
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_metadata", [None, {"name": "pkg", "version": "2", "release": "1.el10"}])
+@pytest.mark.parametrize("log_kind", ["fixed", "old", "invalid"])
+async def test_closed_build_verified_despite_unresolved_active_build(active_metadata, log_kind):
+    closed = {"name": "pkg", "epoch": 0, "version": "1", "release": "1.el10", "build_id": 100}
+    fixed = {"name": "dep", "epoch": 0, "version": "2", "release": "1.el10", "build_id": 200}
+    flexmock(_ymir_utils).should_receive("_find_completed_builds_jira").replace_with(
+        lambda *_args: _coro(([("RHEL-1", "pkg-1-1.el10")], [("RHEL-2", "pkg-2-1.el10")]))
+    )
+    builds = {"pkg-1-1.el10": closed, "pkg-2-1.el10": active_metadata, "dep-2-1.el10": fixed}
+    flexmock(_ymir_utils).should_receive("_get_koji_build").replace_with(lambda _url, nvr: builds[nvr])
+    session = flexmock()
+    session.should_receive("listRPMs").replace_with(
+        lambda buildID: [{"name": "pkg" if buildID == 100 else "dep", "arch": "x86_64"}]
+    )
+    flexmock(koji).should_receive("ClientSession").and_return(session)
+    version = "2" if log_kind == "fixed" else "1"
+    body = (
+        "<html>Login required</html>"
+        if log_kind == "invalid"
+        else f"dep-{version}-1.el10.x86_64 1 2 abc installed"
+    )
+    flexmock(_ymir_utils).should_receive("_fetch_installed_pkgs_log").replace_with(
+        lambda *_args, **_kwargs: _coro([("https://brew-files.example.test/x86_64/installed_pkgs.log", body)])
+    ).once()
+    flexmock(_ymir_utils).should_receive("_resolve_binary_rpm_to_source_rpm").replace_with(
+        lambda *_args: _coro(NEVR(name="dep", epoch=0, version=version, release="1.el10"))
+    )
+
+    result, issue, nevr, report = await check_package_built_with_fixed_dependency(
+        "pkg", "rhel-10.0", "dep", NEVR.from_string("dep-2-1.el10"), []
+    )
+    assert issue == "RHEL-1"
+    assert nevr == NEVR.from_string("pkg-1-1.el10")
+    if log_kind == "fixed":
+        assert result is True
+        assert report is None
+    else:
+        assert result is None
+        if log_kind == "old":
+            assert report.reason == "active_builds_not_closed:RHEL-2"
+            assert "RHEL-2" in report.describe()
+        else:
+            assert any("no valid installed RPM records" in p for p in report.problems)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing", [None, koji.GenericError("invalid format: pkg-2-1.el10"), koji.ParameterError("Invalid NVR")]
+)
+async def test_missing_closed_brew_build_requires_clarification(missing):
+    candidates = [("RHEL-1", "pkg-1-1.el10"), ("RHEL-2", "pkg-2-1.el10")]
+    flexmock(_ymir_utils).should_receive("_find_completed_builds_jira").replace_with(
+        lambda *_args: _coro((candidates, []))
+    )
+
+    def lookup(_url, nvr):
+        if nvr == "pkg-2-1.el10":
+            if isinstance(missing, Exception):
+                raise missing
+            return None
+        return {"name": "pkg", "epoch": 0, "version": "1", "release": "1.el10"}
+
+    flexmock(_ymir_utils).should_receive("_get_koji_build").replace_with(lookup)
+    result, issue, nevr, report = await check_package_built_with_fixed_dependency(
+        "pkg", "rhel-10.0", "dep", NEVR.from_string("dep-2-1.el10"), []
+    )
+    assert result is None
+    assert issue == "RHEL-1"
+    assert nevr == NEVR.from_string("pkg-1-1.el10")
+    assert report.candidates == [(key, nvr, "closed") for key, nvr in candidates]
+    assert report.problems == ["RHEL-2 (pkg-2-1.el10): build not found in Brew"]
+    assert all(key in report.describe() and nvr in report.describe() for key, nvr in candidates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["postgresql:15/postgis", "postgresql:16/postgis"])
+async def test_completed_build_search_is_scoped_to_modular_stream(stream):
+    queries = []
+    candidates = {
+        "postgresql:15/postgis": ("RHEL-15", "postgis-3.3-1.module15"),
+        "postgresql:16/postgis": ("RHEL-16", "postgis-3.4-1.module16"),
+    }
+
+    async def search(_tool, **kwargs):
+        jql = kwargs["jql"]
+        queries.append(jql)
+        assert 'component = "postgis"' in jql
+        assert '"rhel-9.8.z"' in jql
+        assert f'cf[10669] = "{stream}"' in jql
+        return [
+            {"key": key, "fields": {"customfield_10578": nvr}}
+            for dc, (key, nvr) in candidates.items()
+            if f'cf[10669] = "{dc}"' in jql
+        ]
+
+    flexmock(_ymir_utils).should_receive("run_tool").replace_with(search)
+    closed, active = await _ymir_utils._find_completed_builds_jira(
+        "postgis", "rhel-9.8.z", [], downstream_component=stream
+    )
+    assert len(queries) == 2
+    assert closed == active == [candidates[stream]]
+
+
+@pytest.mark.asyncio
+async def test_build_verification_passes_raw_downstream_component():
+    async def search(*args, **kwargs):
+        assert 'cf[10669] = "postgresql:16/postgis"' in kwargs["jql"]
+        return []
+
+    flexmock(_ymir_utils).should_receive("run_tool").replace_with(search).twice()
+    result = await check_package_built_with_fixed_dependency(
+        "postgis",
+        "rhel-9.8.z",
+        "dep",
+        NEVR.from_string("dep-2-1.el9"),
+        [],
+        downstream_component="postgresql:16/postgis",
+    )
+    assert result == (False, None, None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "record", [{"build_id": 100}, {"epoch": True, "build_id": 100}, {"epoch": 0.5, "build_id": 100}]
+)
+async def test_binary_lookup_requires_valid_explicit_epoch(record):
+    session = flexmock()
+    session.should_receive("getRPM").with_args(dict, multi=True).and_return([record])
+    session.should_receive("getBuild").never()
+    flexmock(koji).should_receive("ClientSession").and_return(session)
+    with pytest.raises(_ymir_utils.PermanentValidationError, match="Invalid Brew source metadata"):
+        await _ymir_utils._resolve_binary_rpm_to_source_rpm(
+            _ymir_utils.BREWHUB_URL, NEVRA.from_string("dep-libs-1-1.el10.x86_64"), "dep"
+        )

@@ -499,6 +499,8 @@ class JiraIssueFetcher:
                 not in (
                     RedisQueues.TRIAGE_QUEUE.value,
                     RedisQueues.TRIAGE_QUEUE_TODO.value,
+                    RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+                    RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
                     RedisQueues.REPRODUCER_QUEUE.value,
                     RedisQueues.REPRODUCER_QUEUE_TODO.value,
                 )
@@ -524,6 +526,8 @@ class JiraIssueFetcher:
                                         case (
                                             RedisQueues.TRIAGE_QUEUE.value
                                             | RedisQueues.TRIAGE_QUEUE_TODO.value
+                                            | RedisQueues.TRIAGE_QUEUE_SUSTAINING.value
+                                            | RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value
                                         ):
                                             schema = TriageInputSchema.model_validate(task.metadata)
                                             issue_key = schema.issue.upper()
@@ -540,6 +544,18 @@ class JiraIssueFetcher:
                                             | RedisQueues.BACKPORT_QUEUE_C10S_TODO.value
                                             | RedisQueues.REBUILD_QUEUE_C9S_TODO.value
                                             | RedisQueues.REBUILD_QUEUE_C10S_TODO.value
+                                            | RedisQueues.REBASE_QUEUE_C9S_SUSTAINING.value
+                                            | RedisQueues.REBASE_QUEUE_C10S_SUSTAINING.value
+                                            | RedisQueues.BACKPORT_QUEUE_C9S_SUSTAINING.value
+                                            | RedisQueues.BACKPORT_QUEUE_C10S_SUSTAINING.value
+                                            | RedisQueues.REBUILD_QUEUE_C9S_SUSTAINING.value
+                                            | RedisQueues.REBUILD_QUEUE_C10S_SUSTAINING.value
+                                            | RedisQueues.REBASE_QUEUE_C9S_SUSTAINING_TODO.value
+                                            | RedisQueues.REBASE_QUEUE_C10S_SUSTAINING_TODO.value
+                                            | RedisQueues.BACKPORT_QUEUE_C9S_SUSTAINING_TODO.value
+                                            | RedisQueues.BACKPORT_QUEUE_C10S_SUSTAINING_TODO.value
+                                            | RedisQueues.REBUILD_QUEUE_C9S_SUSTAINING_TODO.value
+                                            | RedisQueues.REBUILD_QUEUE_C10S_SUSTAINING_TODO.value
                                             | RedisQueues.CLARIFICATION_NEEDED_QUEUE.value
                                             | RedisQueues.BACKPORT_QUEUE.value
                                             | RedisQueues.REBASE_QUEUE.value
@@ -628,9 +644,9 @@ class JiraIssueFetcher:
                 "for _, item in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do "
                 "table.insert(result, item); end; return result",
                 3,
-                RedisQueues.TRIAGE_QUEUE.value,
-                RedisQueues.TRIAGE_QUEUE_TODO.value,
-                RedisQueues.TRIAGE_DELAYED_QUEUE.value,
+                RedisQueues.triage_queue(),
+                RedisQueues.triage_queue(user_triggered=True),
+                RedisQueues.triage_delayed_queue(),
             )
         )
         for item in items:
@@ -679,9 +695,9 @@ class JiraIssueFetcher:
                 "return redis.call('LLEN', KEYS[1]) + redis.call('LLEN', KEYS[2]) "
                 "+ redis.call('ZCARD', KEYS[3])",
                 3,
-                RedisQueues.TRIAGE_QUEUE.value,
-                RedisQueues.TRIAGE_QUEUE_TODO.value,
-                RedisQueues.TRIAGE_DELAYED_QUEUE.value,
+                RedisQueues.triage_queue(),
+                RedisQueues.triage_queue(user_triggered=True),
+                RedisQueues.triage_delayed_queue(),
             )
         )
         return int(depth)
@@ -971,11 +987,7 @@ class JiraIssueFetcher:
 
                     # ymir_todo-triggered tasks go to the priority queue so the
                     # triage agent pops them before normal-flow tasks.
-                    target_queue = (
-                        RedisQueues.TRIAGE_QUEUE_TODO.value
-                        if user_triggered
-                        else RedisQueues.TRIAGE_QUEUE.value
-                    )
+                    target_queue = RedisQueues.triage_queue(user_triggered=user_triggered)
                     await fix_await(redis_conn.lpush(target_queue, task.to_json()))
                     pushed_count += 1
 

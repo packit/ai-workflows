@@ -81,8 +81,10 @@ show-clarification-queue:
 show-reproducer-queue:
 	$(call show_queue,reproducer_queue)
 
+# Entries of closed Jira issues (status category Done) are hidden by default;
+# set INCLUDE_CLOSED=true to show them too.
 show-error-list:
-	@oc exec deployment/valkey -- valkey-cli --tls --cert /tls/tls.crt --key /tls/tls.key --cacert /etc/pki/service-ca/service-ca.crt --no-raw LRANGE error_list 0 -1 | python3 scripts/error_list.py --file -
+	@oc exec deployment/valkey -- valkey-cli --tls --cert /tls/tls.crt --key /tls/tls.key --cacert /etc/pki/service-ca/service-ca.crt --no-raw LRANGE error_list 0 -1 | python3 scripts/error_list.py --file - $(if $(filter true TRUE 1 yes YES,$(INCLUDE_CLOSED)),--include-closed)
 
 # Requeue a specific error_list entry (by the [id=...] shown in show-error-list)
 # onto its priority trigger queue, clearing all ymir_* labels first and

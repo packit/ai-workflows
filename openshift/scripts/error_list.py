@@ -25,6 +25,12 @@ Usage:
     oc exec deployment/valkey -- valkey-cli --no-raw LRANGE error_list 0 -1 \
         | python3 scripts/error_list.py --file -
     python3 scripts/error_list.py --file dump.txt       # parse a saved dump
+    python3 scripts/error_list.py --include-closed      # keep entries of closed issues
+
+By default, entries whose Jira issue is no longer open (status category
+"Done") are hidden. Statuses are looked up through the MCP gateway deployment,
+so Jira credentials stay in the cluster. If the lookup fails, a warning is
+printed and nothing is hidden. Pass `--include-closed` to skip the lookup.
 
 Read-only: it never mutates the queue.
 """
@@ -41,6 +47,38 @@ RC_LINE = re.compile(r'^\s*\d+\)\s+"(.*)"\s*$')  # valkey-cli interactive line
 TOOL_ERR_RE = re.compile(r"Error executing tool ([\w.]+): (.+?)(?:\\n|\n|\"|$)")
 AGENT_ERR_RE = re.compile(r"(AgentError: [^\"\\\n]+)")
 REASON_FIELDS = ("details", "error", "message", "status", "traceback", "reason", "text")
+ISSUE_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")
+
+# Run in the gateway so Jira credentials stay in the cluster. Receives the issue
+# keys as a JSON list in sys.argv[1] and prints {key: status_category_key}.
+# Keys Jira can't resolve (deleted, no permission) are simply absent.
+_FETCH_STATUS_CATEGORIES_PYTHON = """
+import json
+import os
+import sys
+
+import requests
+
+from ymir.common.base_utils import get_jira_auth_headers
+
+keys = json.loads(sys.argv[1])
+url = os.environ["JIRA_URL"].rstrip("/") + "/rest/api/3/issue/bulkfetch"
+headers = get_jira_auth_headers()
+result = {}
+for i in range(0, len(keys), 100):
+    response = requests.post(
+        url,
+        json={"issueIdsOrKeys": keys[i : i + 100], "fields": ["status"]},
+        headers=headers,
+        timeout=60,
+    )
+    response.raise_for_status()
+    for issue in response.json().get("issues", []):
+        category = (((issue.get("fields") or {}).get("status") or {}).get("statusCategory") or {}).get("key")
+        if category:
+            result[issue["key"]] = category
+print(json.dumps(result))
+"""
 
 
 def fetch_via_oc(queue: str, deployment: str) -> str:
@@ -85,6 +123,42 @@ def fetch_via_oc(queue: str, deployment: str) -> str:
             f"{stderr.strip()[:300]}"
         )
     return stdout
+
+
+def fetch_status_categories(keys: list[str], deployment: str) -> dict[str, str] | None:
+    """Return {issue_key: status_category_key} via the gateway, or None on failure."""
+    if not keys:
+        return {}
+    cmd = ["oc", "exec", "-i", f"deployment/{deployment}", "--", "python3", "-", json.dumps(keys)]
+    try:
+        proc = subprocess.run(  # noqa: S603
+            cmd, input=_FETCH_STATUS_CATEGORIES_PYTHON.encode(), capture_output=True, timeout=120
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"warning: could not query Jira issue statuses ({e}); showing all entries.", file=sys.stderr)
+        return None
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
+        print(
+            f"warning: Jira status lookup via {deployment} failed (exit {proc.returncode}): {stderr}; "
+            "showing all entries.",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        result = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        print("warning: unexpected Jira status lookup output; showing all entries.", file=sys.stderr)
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def drop_closed(entries: list[dict], categories: dict[str, str]) -> tuple[list[dict], list[dict]]:
+    """Split entries into (kept, closed). Issues with unknown status are kept."""
+    kept, closed = [], []
+    for e in entries:
+        (closed if categories.get(e["issue"]) == "done" else kept).append(e)
+    return kept, closed
 
 
 def _unescape_rediscli(s: str) -> str:
@@ -272,6 +346,16 @@ def main() -> None:
     )
     ap.add_argument("--file", help="Parse a saved `LRANGE ... 0 -1` dump; use '-' to read stdin")
     ap.add_argument("--json", action="store_true", help="Emit JSON instead of a table")
+    ap.add_argument(
+        "--include-closed",
+        action="store_true",
+        help="Also show entries whose Jira issue is closed (skips the Jira status lookup)",
+    )
+    ap.add_argument(
+        "--jira-deployment",
+        default="mcp-gateway",
+        help="Deployment with Jira credentials used to look up issue statuses (default: mcp-gateway)",
+    )
     args = ap.parse_args()
 
     if args.file == "-":
@@ -288,6 +372,12 @@ def main() -> None:
         blob = fetch_via_oc(args.queue, args.deployment)
 
     entries = analyze(blob)
+    closed: list[dict] = []
+    if not args.include_closed:
+        keys = sorted({e["issue"] for e in entries if ISSUE_KEY_RE.fullmatch(e["issue"])})
+        categories = fetch_status_categories(keys, args.jira_deployment)
+        if categories is not None:
+            entries, closed = drop_closed(entries, categories)
     total = len(entries)
     parsed = sum(1 for e in entries if e["parsed"])
     by_sig = Counter(signature(e["reason"]) for e in entries)
@@ -299,6 +389,7 @@ def main() -> None:
                     "queue": args.queue,
                     "total": total,
                     "parsed": parsed,
+                    "hidden_closed": len(closed),
                     "by_issue": dict(Counter(e["issue"] for e in entries).most_common()),
                     "by_error": dict(by_sig.most_common()),
                     "entries": entries,
@@ -308,7 +399,8 @@ def main() -> None:
         )
         return
 
-    print(f"\n{args.queue}: {total} entr{'y' if total == 1 else 'ies'} ({parsed} parsed)\n")
+    hidden = f", {len(closed)} hidden for closed issues — use --include-closed to show" if closed else ""
+    print(f"\n{args.queue}: {total} entr{'y' if total == 1 else 'ies'} ({parsed} parsed{hidden})\n")
     print("By issue:")
     grouped: dict[str, Counter] = {}
     for e in entries:

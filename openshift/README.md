@@ -11,6 +11,11 @@ the labels have already been cleared; retry the command using the same error ID.
 This resets Jira workflow labels and the retry budget; the saved task metadata
 is retained.
 
+`make show-error-list` hides entries whose Jira issue is closed (status
+category Done). It looks up the statuses through the MCP gateway. If the lookup
+fails, it prints a warning and shows every entry. Run
+`make show-error-list INCLUDE_CLOSED=true` to include closed issues.
+
 Successful workflows automatically clear matching failures from the newest
 1,000 entries in `error_list`, matching the issue, workflow queue, and target
 branch. Consolidated rebase and rebuild workflows scan once for the whole group.
@@ -570,7 +575,8 @@ make show-rebuild-queue-c9s     # rebuild_queue_c9s_todo + rebuild_queue_c9s
 make show-rebuild-queue-c10s    # rebuild_queue_c10s_todo + rebuild_queue_c10s
 make show-reproducer-queue      # reproducer_queue_todo + reproducer_queue
 make show-clarification-queue   # clarification_needed_queue (no priority twin)
-make show-error-list            # per-issue / per-tool-error breakdown via scripts/error_list.py
+make show-error-list            # per-issue / per-tool-error breakdown via scripts/error_list.py (open issues only)
+make show-error-list INCLUDE_CLOSED=true  # also entries of closed Jira issues
 ```
 
 ### Following pod logs

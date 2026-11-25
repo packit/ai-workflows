@@ -79,6 +79,7 @@ from ymir.common.logging_setup import configure_logging, current_jira_issue
 from ymir.common.mock_repos import get_mock_local_tool_env
 from ymir.common.models import (
     POSTPONED_RESOLUTIONS,
+    AssessedApplicabilityResult,
     AutoProcessingMode,
     BackportData,
     ClarificationNeededData,
@@ -668,6 +669,8 @@ async def render_prompt(
     cve_eligibility_result: CVEEligibilityResult | None = None,
     jira_summary: str | None = None,
     downstream_component: str | None = None,
+    *,
+    publish_jira_fields: bool = True,
 ) -> str:
     older_zstream = bool(fix_version and await is_older_zstream(fix_version))
 
@@ -706,8 +709,14 @@ async def render_prompt(
                 updates["needs_internal_fix"] = True
                 updates["internal_target_branch"] = internal_branch
 
-    input_with_flag = input.model_copy(update=updates)
+    input_with_flag = TriagePromptContext.model_validate(
+        input.model_dump() | updates | {"publish_jira_fields": publish_jira_fields}
+    )
     return render_template("triage/prompt.j2", input_with_flag)
+
+
+class TriagePromptContext(InputSchema):
+    publish_jira_fields: bool = True
 
 
 class TriageState(BaseModel):
@@ -906,6 +915,8 @@ class TriageRunContext:
     jira_issue: str
     fix_version: str | None
     jira_summary: str | None
+    rhel_config_override: dict[str, Any] | None = None
+    working_directory: str | None = None
 
 
 async def _triage_output(
@@ -926,36 +937,46 @@ async def _triage_output(
     return OutputSchema.model_validate_json(normalized)
 
 
-def create_triage_agent(gateway_tools, local_tool_options=None) -> Agent[TriageRunContext, OutputSchema]:
-    tools = [
-        adapt_tool(RunShellCommandTool(options=local_tool_options)),
-        adapt_tool(VersionMapperTool()),
-    ]
-    tools.extend(
-        adapt_tool(tool)
-        for tool in gateway_tools
-        if tool.name
-        in {
-            "get_jira_details",
-            "set_jira_fields",
-            "get_patch_from_url",
-            "get_github_patch",
-            "get_github_pull_request",
-            "get_github_compare",
-            "search_jira_issues",
-            "zstream_search",
-            "get_maintainer_rules",
-            "get_shared_rules",
-            "clone_repository",
-        }
-    )
+TRIAGE_GATEWAY_TOOLS = frozenset(
+    {
+        "get_jira_details",
+        "set_jira_fields",
+        "get_patch_from_url",
+        "get_github_patch",
+        "get_github_pull_request",
+        "get_github_compare",
+        "search_jira_issues",
+        "zstream_search",
+        "get_maintainer_rules",
+        "get_shared_rules",
+        "clone_repository",
+    }
+)
+
+
+def create_triage_agent(
+    gateway_tools,
+    local_tool_options=None,
+    *,
+    model=None,
+    tools=None,
+    capabilities=(),
+    publish_jira_fields=True,
+) -> Agent[TriageRunContext, OutputSchema]:
+    if tools is None:
+        tools = [
+            adapt_tool(RunShellCommandTool(options=local_tool_options)),
+            adapt_tool(VersionMapperTool()),
+        ]
+        tools.extend(adapt_tool(tool) for tool in gateway_tools if tool.name in TRIAGE_GATEWAY_TOOLS)
     return Agent(
+        model,
         name="TriageAgent",
         deps_type=TriageRunContext,
         # Prompted output keeps Claude thinking available with function tools.
         output_type=PromptedOutput(_triage_output),
         retries=get_agent_execution_config()["max_retries_per_step"],
-        capabilities=[Instrumentation()],
+        capabilities=[Instrumentation(), *capabilities],
         tools=tools,
         instructions=[
             "You are a Red Hat Enterprise Linux developer.",
@@ -981,9 +1002,15 @@ def create_triage_agent(gateway_tools, local_tool_options=None) -> Agent[TriageR
             "For gitweb-hosted projects (URLs containing 'gitweb'), always use "
             "the 'a=patch' action (not 'a=commitdiff_plain') when constructing "
             "patch URLs. Example: ?p=project.git;a=patch;h=<commit_hash>",
-            "After completing your triage analysis, if your decision is backport "
-            "or rebase, always set appropriate JIRA fields per the instructions "
-            "using set_jira_fields tool.",
+            *(
+                [
+                    "After completing your triage analysis, if your decision is backport "
+                    "or rebase, always set appropriate JIRA fields per the instructions "
+                    "using set_jira_fields tool."
+                ]
+                if publish_jira_fields
+                else []
+            ),
             "Never use shallow clones (--depth) when cloning upstream repositories. "
             "Shallow clones hide merge-request branches and make follow-up commits "
             "invisible to git log searches.",
@@ -1105,297 +1132,604 @@ def validate_triage_output(
     return normalized
 
 
-def _convert_rebase_with_existing_build(output: OutputSchema) -> OutputSchema:
-    """Convert model-supplied existing-build evidence only after a REBASE decision."""
-    if output.resolution != Resolution.REBASE or not isinstance(output.data, RebaseData):
-        return output
-    if not output.data.existing_build_nvr:
-        return output
-    data = output.data
-    explanation = (
-        f"The requested rebase of {data.package} to {data.version} already has a "
-        f"completed build ({data.existing_build_nvr}, tracked by "
-        f"{data.existing_build_issue_key})."
+async def read_cve_eligibility(jira_issue: str, gateway_tools) -> CVEEligibilityResult:
+    result = await run_tool(
+        "check_cve_triage_eligibility", available_tools=gateway_tools, issue_key=jira_issue
     )
-    if data.triage_summary:
-        explanation += f"\n\nTriage summary: {data.triage_summary}"
-    return OutputSchema(
-        confidence=output.confidence,
-        resolution=Resolution.ALREADY_FIXED,
-        data=AlreadyFixedData(
-            explanation=explanation,
-            jira_issue=data.jira_issue,
-            package=data.package,
-            package_nvr=data.existing_build_nvr,
-            package_issue_key=data.existing_build_issue_key,
-            target_version=data.version,
-            cve_id=data.cve_id,
-            fix_version=data.fix_version,
-        ),
+    eligibility = CVEEligibilityResult.model_validate(result)
+    logger.info(
+        "CVE eligibility for %s: eligibility=%s, reason=%r, needs_internal_fix=%s, pending_zstream_issues=%s",
+        jira_issue,
+        eligibility.eligibility.value,
+        eligibility.reason,
+        eligibility.needs_internal_fix,
+        eligibility.pending_zstream_issues,
     )
+    return eligibility
 
 
-def _fix_versions_equivalent(left: str, right: str) -> bool:
-    """Compare canonical release identity while accepting equivalent Z-stream spellings."""
-    left_parsed = parse_rhel_version(left)
-    right_parsed = parse_rhel_version(right)
-    if left_parsed is not None and right_parsed is not None:
-        return left_parsed == right_parsed
-    return left.casefold() == right.casefold()
+def apply_cve_eligibility(state: TriageState, force_cve_triage: bool) -> str:
+    eligibility = state.cve_eligibility_result.eligibility
+    dup_key = state.cve_eligibility_result.duplicate_of
+    if eligibility == TriageEligibility.IMMEDIATELY:
+        return "run_triage_analysis"
 
-
-def _request_clarification(state, findings: str, additional_info_needed: str) -> None:
-    """Replace the triage result with a clarification, preserving confidence.
-
-    Every verification dead-end in the workflow routes through here so the
-    OutputSchema construction stays in one place.
-    """
-    state.triage_result = OutputSchema(
-        confidence=state.triage_result.confidence,
-        resolution=Resolution.CLARIFICATION_NEEDED,
-        data=ClarificationNeededData(
-            findings=findings,
-            additional_info_needed=additional_info_needed,
-            jira_issue=state.jira_issue,
-        ),
-    )
-
-
-def _clarify_existing_rebase_if_applicability_unavailable(state: TriageState) -> bool:
-    """Prevent an existing-build rebase from bypassing an unavailable CVE check."""
-    data = state.triage_result.data
-    if state.triage_result.resolution != Resolution.REBASE or not getattr(data, "existing_build_nvr", None):
-        return False
-    _request_clarification(
-        state,
-        "The rebase already has existing-build evidence, but CVE applicability could not be verified.",
-        "Please verify applicability manually before using the existing build for errata processing.",
-    )
-    return True
-
-
-def _jira_issue_not_accessible(error: Exception) -> bool:
-    """Whether a Jira lookup failed because the issue is gone or forbidden.
-
-    A nonexistent, deleted, or inaccessible issue key is a permanent data
-    problem that must clarify, not an outage that retries. The original
-    HTTP status is found on the chained exception for in-process tools, or in
-    the gateway-propagated error context (``additional_context.exception``)
-    for remote tools.
-    """
-    # In-process tools chain the original aiohttp exception.
-    for exc in (error, getattr(error, "cause", None), error.__cause__):
-        if getattr(exc, "status", None) in (403, 404, 410):
-            return True
-    # Gateway tools carry the original exception string in the error context.
-    context = getattr(error, "context", None)
-    additional = context.get("additional_context") if isinstance(context, dict) else None
-    exception_text = str(additional.get("exception", "")) if isinstance(additional, dict) else ""
-    return bool(re.search(r"ClientResponseError: (403|404|410)\b", exception_text))
-
-
-async def verify_already_fixed_build(
-    *,
-    package: str | None,
-    package_nvr: str | None,
-    package_issue_key: str | None,
-    fix_version: str,
-    target_version: str | None,
-    available_tools,
-) -> tuple[str, str] | None:
-    """Cross-check an LLM-produced already-fixed build against Brew (and Jira).
-
-    The rebase path lets the model return ``already-fixed`` pointing at the build
-    that already carries the fix. A non-empty ``package_nvr`` alone is not
-    evidence: the named build must actually exist in Brew, belong to this
-    package, be at the rebase target version or newer, and ship in the ticket's
-    own release stream, and the referenced issue must be completed and carry
-    that same build.
-
-    Returns ``None`` when the evidence holds up, or a
-    ``(findings, additional_info_needed)`` tuple describing why a clarification is
-    needed instead. Raises ``TransientInfrastructureError`` (or the underlying
-    exception) when Brew/Jira cannot be reached, so the caller can retry.
-    """
-    if not package_nvr:
-        return (
-            "An already-fixed result was produced but no build NVR was provided, so the "
-            "fix cannot be confirmed.",
-            "Please identify the completed build that already contains the fix, or confirm "
-            "a rebase/backport is required.",
+    if force_cve_triage and not state.cve_eligibility_result.error:
+        logger.info(
+            f"Issue {state.jira_issue} not eligible for immediate triage "
+            f"(eligibility={eligibility.value}, reason={state.cve_eligibility_result.reason!r}), "
+            "but force_cve_triage is set — proceeding"
         )
+        return "run_triage_analysis"
 
-    # Resolve the named build against Brew. A malformed NVR is a permanent data
-    # problem (clarify); a Brew outage is transient (retry).
-    try:
-        brew_build = await resolve_brew_build(package_nvr)
-    except PermanentValidationError:
-        return (
-            f"The already-fixed build {package_nvr!r} is not a valid Brew NVR, so it cannot be verified.",
-            "Please provide the correct Fixed in Build NVR of the completed build, or "
-            "confirm a rebase/backport is required.",
-        )
-    except TransientInfrastructureError:
-        logger.warning(
-            "Transient Brew lookup for already-fixed build %s; retrying", package_nvr, exc_info=True
-        )
-        raise
-    if brew_build is None:
-        return (
-            f"The already-fixed build {package_nvr} could not be found in Brew, so it cannot "
-            f"be confirmed to contain the fix.",
-            "Please provide the NVR of a completed build that exists in Brew, or confirm a "
-            "rebase/backport is required.",
-        )
-
-    # The build must be for this package.
-    if package and brew_build.nevr.name != package:
-        return (
-            f"The already-fixed build {brew_build.nevr} is for package "
-            f"{brew_build.nevr.name!r}, not {package!r}.",
-            "Please provide the completed build for the correct package, or confirm a "
-            "rebase/backport is required.",
-        )
-
-    # The release stream cannot be verified without a fix version; an
-    # already-fixed claim must not pass on a Brew-existence check alone.
-    if not fix_version:
-        return (
-            "An already-fixed result was produced without a fix version, so the release "
-            "stream of the named build cannot be confirmed.",
-            "Please provide the fix version of this ticket, or confirm a rebase/backport is required.",
-        )
-
-    try:
-        stream_builds = await get_stream_builds(brew_build.nevr.name, fix_version)
-    except PermanentValidationError as error:
-        return (
-            f"The release stream of already-fixed build {brew_build.nevr} could not be verified: {error}.",
-            "Please correct the release metadata or confirm a rebase/backport is required.",
-        )
-    if brew_build.build_id is None:
-        return (
-            f"The already-fixed build {brew_build.nevr} has no Brew build ID, so its release stream "
-            "cannot be verified.",
-            "Please provide a complete Brew build or confirm a rebase/backport is required.",
-        )
-    if brew_build.build_id not in stream_builds.accepted_build_ids and (
-        brew_build.build_id in stream_builds.in_progress_build_ids
-    ):
-        return (
-            f"The already-fixed build {brew_build.nevr} is only available through "
-            f"{', '.join(stream_builds.in_progress_tags)}: the fix is still in progress.",
-            "Please wait for the build to reach a pending/release tag or confirm a "
-            "rebase/backport is required.",
-        )
-    if brew_build.build_id not in stream_builds.accepted_build_ids:
-        return (
-            f"The already-fixed build {brew_build.nevr} is not visible through the accepted "
-            f"tags of the {fix_version} stream.",
-            "Please provide a completed build available in this ticket's stream, or confirm a "
-            "rebase/backport is required.",
-        )
-
-    # The named build must not predate the rebase target: a completed build of an
-    # older version cannot contain the fix the rebase is meant to introduce.
-    # Only the upstream versions are compared: the epochs are matched (an
-    # Epoch >= 1 build must not bypass the floor) and the release is ignored
-    # (a build at the target version with a low release, e.g. 0.1.rc1, is
-    # still at the target version).
-    if target_version:
-        try:
-            build_version = EVR(epoch=brew_build.nevr.epoch, version=brew_build.nevr.version, release="")
-            target_floor = EVR(epoch=brew_build.nevr.epoch, version=target_version, release="")
-        except ValueError:
-            return (
-                f"The rebase target version {target_version!r} cannot be compared with RPM "
-                f"version ordering, so the already-fixed build {brew_build.nevr} cannot be "
-                f"verified against it.",
-                "Please provide a valid target version, or confirm a rebase/backport is required.",
+    if eligibility == TriageEligibility.PENDING_DEPENDENCIES:
+        pending = state.cve_eligibility_result.pending_zstream_issues or []
+        if not pending:
+            logger.warning(
+                f"Issue {state.jira_issue}: eligibility is PENDING_DEPENDENCIES "
+                f"but no pending Z-stream issues were returned — this is unexpected"
             )
-        if build_version < target_floor:
-            return (
-                f"The already-fixed build {brew_build.nevr} is older than the rebase target "
-                f"version {target_version}, so it cannot contain the fix.",
-                "Please provide the completed build at the target version or newer, or "
-                "confirm a rebase/backport is required.",
+            state.triage_result = OutputSchema(
+                resolution=Resolution.OPEN_ENDED_ANALYSIS,
+                data=OpenEndedAnalysisData(
+                    summary=(
+                        "Eligibility blocked on PENDING_DEPENDENCIES but no Z-stream issues were returned."
+                    ),
+                    jira_issue=state.jira_issue,
+                    recommendation="Check the eligibility tool output manually.",
+                ),
             )
-
-    # The completed Jira issue must substantiate the claim: its status,
-    # resolution, and Fixed in Build are cross-checked before the result is
-    # accepted. A missing issue reference cannot be verified at all.
-    if not package_issue_key:
-        return (
-            "An already-fixed result was produced without the completed issue reference, "
-            "so the fix cannot be confirmed.",
-            "Please reference the completed Jira issue whose Fixed in Build carries the "
-            "fix, or confirm a rebase/backport is required.",
+            return "comment_in_jira"
+        logger.info(
+            f"Issue {state.jira_issue} postponed — waiting for "
+            f"{len(pending)} Z-stream issue(s): {pending}. "
+            f"Reason: {state.cve_eligibility_result.reason}"
         )
+        # A Y-stream CVE waiting for its Z-stream clones to ship is the
+        # "y_stream" postponement category (waiting for Z-stream errata),
+        # NOT "dependency" (a rebuild waiting for another component's
+        # fixed build). PENDING_DEPENDENCIES is only ever returned by the
+        # Y-stream eligibility path, so this always maps to y_stream and
+        # is swept by YStreamSweep.
+        state.triage_result = OutputSchema(
+            resolution=Resolution.POSTPONED_Y_STREAM,
+            data=PostponedData(
+                summary=state.cve_eligibility_result.reason,
+                pending_issues=pending,
+                jira_issue=state.jira_issue,
+                blocker_references=pending,
+            ),
+        )
+        return "comment_in_jira"
+
+    logger.info(f"Issue {state.jira_issue} not eligible for triage: {state.cve_eligibility_result.reason}")
+    if state.cve_eligibility_result.error:
+        # Distinguish human-correctable errors from transient/operational failures:
+        # - Missing Fix Versions field → CLARIFICATION_NEEDED (non-retriable,
+        #   maps to ymir_needs_attention)
+        # - Clone/dependency check failures → ERROR (retriable,
+        #   maps to ymir_triage_errored)
+        error_msg = state.cve_eligibility_result.error
+        is_missing_fix_version = "Fix Versions field is empty" in error_msg
+
+        if is_missing_fix_version:
+            # Non-retriable: requires human intervention (e.g., setting Fix Versions field)
+            # Use CLARIFICATION_NEEDED to skip retry loop and post comment only once
+            # Maps to ymir_needs_attention label (issue data incomplete, needs human attention)
+            state.triage_result = OutputSchema(
+                resolution=Resolution.CLARIFICATION_NEEDED,
+                data=ClarificationNeededData(
+                    findings=f"CVE eligibility check error: {error_msg}",
+                    additional_info_needed=(
+                        "Please fix the issue and retry manually (e.g., via ymir_todo label)."
+                    ),
+                    jira_issue=state.jira_issue,
+                ),
+            )
+        else:
+            # Retriable: operational/transient errors (network, API failures, etc.)
+            # Use ERROR resolution to trigger retry logic
+            # Maps to ymir_triage_errored label after max retries exhausted
+            state.triage_result = OutputSchema(
+                resolution=Resolution.ERROR,
+                data=ErrorData(
+                    details=f"CVE eligibility check error: {error_msg}",
+                    jira_issue=state.jira_issue,
+                ),
+            )
+    elif dup_key:
+        state.triage_result = OutputSchema(
+            resolution=Resolution.OPEN_ENDED_ANALYSIS,
+            data=OpenEndedAnalysisData(
+                summary=(
+                    f"Duplicate tracker detected. {state.jira_issue} appears to be "
+                    f"a duplicate of {dup_key} (same CVE, component, and fix version)."
+                ),
+                recommendation=(f"Consider closing this issue as a duplicate of {dup_key}."),
+                jira_issue=state.jira_issue,
+            ),
+        )
+    else:
+        state.triage_result = OutputSchema(
+            resolution=Resolution.OPEN_ENDED_ANALYSIS,
+            data=OpenEndedAnalysisData(
+                summary="CVE eligibility check decided to skip "
+                f"triaging: {state.cve_eligibility_result.reason}",
+                recommendation="No action needed — this issue is not eligible for triage processing.",
+                jira_issue=state.jira_issue,
+            ),
+        )
+    return "comment_in_jira"
+
+
+async def prepare_triage_analysis(
+    state: TriageState, gateway_tools, *, publish_jira_fields: bool = True
+) -> tuple[str, TriageRunContext]:
     try:
-        details = await run_tool(
+        jira_details = await run_tool(
             "get_jira_details",
-            available_tools=available_tools,
-            issue_key=package_issue_key,
+            available_tools=gateway_tools,
+            issue_key=state.jira_issue,
         )
-    except (ConnectionError, OSError, TimeoutError) as error:
-        # A Jira/gateway outage is transient: surface it as such so the task
-        # retries with infrastructure backoff instead of failing fast.
-        logger.warning("Jira lookup for %s failed; retrying: %s", package_issue_key, error)
-        raise TransientInfrastructureError(
-            f"Jira lookup for already-fixed verification of {package_issue_key} failed: {error}"
-        ) from error
-    except ToolError as error:
-        if _jira_issue_not_accessible(error):
-            # A nonexistent or inaccessible issue key is a data problem: the
-            # model's claim cannot be verified, so clarify instead of retrying
-            # until the task errors out.
-            logger.warning("Referenced issue %s is not accessible: %s", package_issue_key, error)
-            return (
-                f"The referenced issue {package_issue_key} could not be found or accessed, "
-                f"so the already-fixed claim cannot be verified.",
-                "Please provide the correct completed issue key, or confirm a rebase/backport is required.",
-            )
-        logger.warning("Jira lookup for %s failed; retrying: %s", package_issue_key, error)
-        raise TransientInfrastructureError(
-            f"Jira lookup for already-fixed verification of {package_issue_key} failed: {error}"
-        ) from error
-    fields = details.get("fields", {}) if isinstance(details, dict) else {}
-    status = (fields.get("status") or {}).get("name")
-    resolution_name = (fields.get("resolution") or {}).get("name")
-    if status not in ("Closed", "Done", "Resolved") or resolution_name not in (
-        "Done",
-        "Done-Errata",
+        if not isinstance(jira_details, dict) or not isinstance(jira_details.get("fields"), dict):
+            raise ValueError("Jira response did not include an issue fields object")
+    except Exception as error:
+        logger.warning("Could not prefetch Jira details for %s: %s", state.jira_issue, error)
+        jira_details = {}
+
+    fields = jira_details.get("fields", {})
+    fix_versions = fields.get("fixVersions") or []
+    fix_version_name = fix_versions[0].get("name") if fix_versions else None
+
+    input_data = InputSchema(issue=state.jira_issue)
+    state.is_rebase_sibling = state.is_rebase_sibling or get_rebase_primary_issue(jira_details) is not None
+    state.rebase_waiting_for_siblings = state.rebase_waiting_for_siblings or (
+        JiraLabels.WAITING_FOR_SIBLINGS.value in (fields.get("labels") or [])
+    )
+    state.jira_summary = fields.get("summary")
+    raw_component = fields.get(DOWNSTREAM_COMPONENT_CUSTOM_FIELD)
+    state.raw_downstream_component = raw_component or None
+    # Modular issues store "module:stream/package" (e.g. "postgresql:16/postgis");
+    # extract the package so is_modular() / parse_module_stream() match the summary.
+    state.downstream_component = extract_downstream_package(raw_component)
+    prompt = await render_prompt(
+        input_data,
+        fix_version=fix_version_name,
+        cve_eligibility_result=state.cve_eligibility_result,
+        jira_summary=state.jira_summary,
+        downstream_component=state.downstream_component,
+        **({"publish_jira_fields": False} if not publish_jira_fields else {}),
+    )
+    if jira_details:
+        prompt += f"\n\nJira issue data (JSON):\n{json.dumps(jira_details, ensure_ascii=False)}"
+
+    return prompt, TriageRunContext(state.jira_issue, fix_version_name, state.jira_summary)
+
+
+def apply_triage_output(state: TriageState, output: OutputSchema) -> None:
+    state.triage_result = output
+    # postponed_y_stream is owned by the eligibility system (PENDING_DEPENDENCIES
+    # verdict). The LLM analysis node is only reached when eligibility returned
+    # IMMEDIATELY or force_cve_triage bypassed it — in both cases the eligibility
+    # tool has already decided the issue is not waiting on Z-stream clones.
+    # An LLM-asserted postponed_y_stream would be swept away immediately anyway,
+    # so coerce it to open-ended-analysis to surface the mismatch for review.
+    if state.triage_result.resolution == Resolution.POSTPONED_Y_STREAM:
+        logger.warning(
+            "LLM emitted postponed_y_stream for %s, which is reserved for the "
+            "eligibility system. Coercing to open-ended-analysis.",
+            state.jira_issue,
+        )
+        state.triage_result = OutputSchema(
+            resolution=Resolution.OPEN_ENDED_ANALYSIS,
+            data=OpenEndedAnalysisData(
+                summary=(
+                    "Triage agent identified a Y-stream/Z-stream dependency, "
+                    "but the eligibility system did not return PENDING_DEPENDENCIES. "
+                    "Manual review required."
+                ),
+                recommendation=(
+                    "Check whether Z-stream clones exist and their shipping status. "
+                    "If the dependency is genuine, the eligibility tool may need updating."
+                ),
+                jira_issue=state.jira_issue,
+            ),
+        )
+
+    # postponed_pr_pending is only sweepable if the comment carries the
+    # PR/MR URL in blocker_references (PRPendingSweep polls that URL).
+    if (
+        state.triage_result.resolution == Resolution.POSTPONED_PR_PENDING
+        and not state.triage_result.data.blocker_references
     ):
-        return (
-            f"The referenced issue {package_issue_key} is not completed "
-            f"(status={status!r}, resolution={resolution_name!r}), so build {package_nvr} "
-            f"cannot be treated as an already-shipped fix.",
-            "Please reference a completed issue whose build already contains the fix, or "
-            "confirm a rebase/backport is required.",
-        )
-    fixed_in_build = fields.get(FIXED_IN_BUILD_CUSTOM_FIELD)
-
-    def _same_build(a: object, b: object) -> bool:
-        # A non-string Jira field value (e.g. a number) must fail the comparison
-        # and produce the mismatch clarification below, not escape as an
-        # exception from NEVR parsing.
-        if not isinstance(a, str) or not isinstance(b, str) or not a.strip() or not b.strip():
-            return False
-        try:
-            return to_brew_nvr(NEVR.from_string(a)) == to_brew_nvr(NEVR.from_string(b))
-        except (SpecfileException, ValueError):
-            return a.strip() == b.strip()
-
-    if not _same_build(fixed_in_build, package_nvr):
-        return (
-            f"The referenced issue {package_issue_key} has Fixed in Build "
-            f"{fixed_in_build!r}, which does not match the already-fixed build "
-            f"{package_nvr}.",
-            "Please reference the completed issue whose Fixed in Build matches the build "
-            "that contains the fix, or confirm a rebase/backport is required.",
+        raise ValueError(
+            f"LLM emitted postponed_pr_pending for {state.jira_issue} without a "
+            "blocker MR/PR URL in blocker_references; retrying."
         )
 
+    # Jira issue key in resolution data has been generated by LLM, make sure it's upper-case
+    state.triage_result.data.jira_issue = state.triage_result.data.jira_issue.upper()
+
+
+async def normalize_triage_version(state: TriageState) -> None:
+    # Normalize stale Y-stream fixVersion (e.g. rhel-9.8 → rhel-9.8.z after GA)
+    if hasattr(state.triage_result.data, "fix_version") and state.triage_result.data.fix_version:
+        rhel_config = await load_rhel_config()
+        state.triage_result.data.fix_version = normalize_fix_version(
+            state.triage_result.data.fix_version, rhel_config
+        )
+
+
+def next_after_triage_output(state: TriageState) -> str | None:
+    if state.triage_result.resolution == Resolution.REBASE:
+        return "verify_rebase_author"
+    if state.triage_result.resolution in [
+        Resolution.BACKPORT,
+        Resolution.REBUILD,
+    ]:
+        return "determine_target_branch"
+    if state.triage_result.resolution in [
+        Resolution.CLARIFICATION_NEEDED,
+        Resolution.OPEN_ENDED_ANALYSIS,
+        Resolution.NOT_AFFECTED,
+    ]:
+        return "comment_in_jira"
+    if state.triage_result.resolution in POSTPONED_RESOLUTIONS:
+        # Route postponed-rebuild CVEs through applicability to check
+        # if the CVE actually affects the package — if not, resolve as
+        # NOT_AFFECTED instead of waiting for the dependency to ship.
+        if (
+            state.triage_result.data.package
+            and state.cve_eligibility_result
+            and state.cve_eligibility_result.is_cve
+        ):
+            return "determine_target_branch"
+        return "comment_in_jira"
     return None
+
+
+async def resolve_triage_target(
+    state: TriageState, gateway_tools, user_triggered: bool, triage_only_requested: bool
+) -> None:
+    state.target_branch, state.dist_git_namespace = await determine_target_branch(
+        cve_eligibility_result=state.cve_eligibility_result,
+        triage_data=state.triage_result.data,
+        jira_summary=state.jira_summary,
+        downstream_component=state.downstream_component,
+    )
+
+    if state.target_branch:
+        logger.info(
+            f"Target branch determined: {state.target_branch}"
+            + (f" (namespace={state.dist_git_namespace})" if state.dist_git_namespace else "")
+        )
+    else:
+        logger.warning(f"Could not determine target branch for {state.jira_issue}")
+
+    package = getattr(state.triage_result.data, "package", None)
+    if package:
+        try:
+            await _record_target_branch_existence(state, package, gateway_tools)
+        except Exception as e:
+            logger.warning(f"Failed to check branches for {package}: {e}")
+        await _record_branch_creation_policy(state, package, gateway_tools)
+        await _record_auto_processing_policy(
+            state, package, gateway_tools, user_triggered, triage_only_requested
+        )
+
+
+def next_after_triage_target(state: TriageState) -> str:
+    if (
+        state.cve_eligibility_result
+        and state.cve_eligibility_result.is_cve
+        and state.triage_result.resolution
+        in (Resolution.BACKPORT, Resolution.REBUILD, Resolution.REBASE, *POSTPONED_RESOLUTIONS)
+    ):
+        return "check_cve_applicability"
+
+    if state.triage_result.resolution == Resolution.REBUILD:
+        return "consolidate_rebuild_siblings"
+    if state.triage_result.resolution == Resolution.REBASE:
+        return "consolidate_rebase_siblings"
+    return "comment_in_jira"
+
+
+async def read_rebase_author(state: TriageState, gateway_tools) -> tuple[bool, str | None]:
+    is_rh_employee = await run_tool(
+        "verify_issue_author",
+        available_tools=gateway_tools,
+        issue_key=state.jira_issue,
+    )
+
+    issue_status = await run_tool(
+        "get_jira_details",
+        available_tools=gateway_tools,
+        issue_key=state.jira_issue,
+    )
+    issue_status = issue_status.get("fields", {}).get("status", {}).get("name")
+
+    return is_rh_employee, issue_status
+
+
+def apply_rebase_author(state: TriageState, is_rh_employee: bool, issue_status: str | None) -> str:
+    if not is_rh_employee and issue_status == "New":
+        logger.warning(
+            f"Issue author for {state.jira_issue} is not verified as "
+            "RH employee - ending triage with clarification needed"
+        )
+
+        # override triage result with clarification needed so that it gets reviewed by us
+        state.triage_result = OutputSchema(
+            resolution=Resolution.CLARIFICATION_NEEDED,
+            data=ClarificationNeededData(
+                findings="The rebase resolution was determined, but author verification failed.",
+                additional_info_needed="Needs human review, as the issue "
+                "author is not verified as a Red Hat employee.",
+                jira_issue=state.jira_issue,
+            ),
+        )
+
+        return "comment_in_jira"
+
+    logger.info(
+        f"Issue author for {state.jira_issue} verified as RH employee "
+        "or issue is not in new status - proceeding with rebase"
+    )
+
+    return "determine_target_branch"
+
+
+@dataclass
+class PreparedApplicability:
+    prompt: str
+    local_clone: Path
+    builddir: str | None
+
+
+async def prepare_cve_applicability(
+    state: TriageState, gateway_tools, *, workspace: Path | None = None
+) -> tuple[PreparedApplicability | None, str | None]:
+    resolution = state.triage_result.resolution
+    package = state.triage_result.data.package
+    logger.info(f"Checking CVE applicability for {state.jira_issue} ({resolution.value} of {package})")
+
+    if not state.target_branch:
+        logger.warning("No target branch — skipping applicability check")
+        return None, "comment_in_jira"
+
+    data = state.triage_result.data
+    cve_id = data.cve_id
+    dep_component = getattr(data, "dependency_component", None)
+    dep_issue_key = getattr(data, "dependency_issue", None)
+
+    patch_urls = getattr(data, "patch_urls", None) or []
+
+    # For z-stream branches, check if the branch actually exists.
+    # For older z-streams whose branch doesn't exist yet, resolve
+    # the base commit from Koji so we analyze the right source
+    # (not CentOS Stream, which may already contain the fix).
+    clone_branch = state.target_branch
+    base_ref = None
+    parsed = parse_rhel_version(state.target_branch)
+
+    # The initial branch-existence check runs while determining the
+    # target branch.  Retry it here when it was unavailable so a
+    # transient MCP failure does not suppress the fallback that the
+    # original applicability flow performed at this point.
+    if parsed and state.target_branch_exists is None:
+        try:
+            await _record_target_branch_existence(state, package, gateway_tools)
+        except Exception as e:
+            logger.warning(f"Failed to recheck branches for {package}: {e}")
+
+    if state.target_branch_exists is False and state.automatic_branch_creation_disabled is None:
+        await _record_branch_creation_policy(state, package, gateway_tools)
+
+    if parsed and state.target_branch_exists is False:
+        major_version = parsed[0]
+        try:
+            older_zstream = await is_older_zstream(state.target_branch)
+        except Exception as e:
+            logger.warning(f"Could not determine fallback branch for {state.target_branch}: {e}")
+            older_zstream = None
+
+        if older_zstream is True:
+            try:
+                _, base_ref = await get_latest_candidate_build(package, state.target_branch)
+                logger.info(
+                    f"Branch {state.target_branch} not found for {package}, "
+                    f"using base ref {base_ref} for applicability analysis"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Could not resolve base ref for {state.target_branch}: {e} — "
+                    f"skipping applicability check"
+                )
+                state.applicability_check_skipped = True
+                if state.triage_result.resolution == Resolution.REBUILD:
+                    return None, "consolidate_rebuild_siblings"
+                if state.triage_result.resolution == Resolution.REBASE:
+                    return None, "consolidate_rebase_siblings"
+                return None, "comment_in_jira"
+        elif older_zstream is False:
+            clone_branch = f"c{major_version}s"
+            logger.info(
+                f"Branch {state.target_branch} not found for {package}, "
+                f"using {clone_branch} for applicability analysis"
+            )
+
+    try:
+        local_clone, unpacked_sources, prep_ok, builddir = await tasks.clone_and_prep_sources(
+            package=package,
+            dist_git_branch=clone_branch,
+            available_tools=gateway_tools,
+            jira_issue=state.jira_issue,
+            ref=base_ref,
+            dist_git_namespace=state.dist_git_namespace,
+            **({"workspace": workspace} if workspace is not None else {}),
+        )
+    except Exception as e:
+        logger.warning(f"Could not prep sources for applicability check: {e}")
+        state.applicability_check_skipped = True
+        if state.triage_result.resolution == Resolution.REBUILD:
+            return None, "verify_rebuild_buildroot"
+        if state.triage_result.resolution == Resolution.REBASE:
+            return None, "consolidate_rebase_siblings"
+        return None, "comment_in_jira"
+
+    if not prep_ok:
+        logger.warning(f"Source prep failed for {package} — analyzing unpatched upstream source")
+
+    state.applicability_local_clone = local_clone
+    state.applicability_unpacked_sources = unpacked_sources
+    state.applicability_used_fallback = not prep_ok
+
+    patch_files = []
+    for idx, url in enumerate(patch_urls):
+        try:
+            content = await run_tool(
+                patch_fetch_tool_name(url),
+                patch_url=url,
+                available_tools=gateway_tools,
+            )
+            patch_name = f"{state.jira_issue}-{idx}.patch"
+            (local_clone / patch_name).write_text(content)
+            patch_files.append(str(local_clone / patch_name))
+        except Exception:
+            logger.warning(f"Could not fetch patch from {url}")
+
+    prompt = build_applicability_prompt(
+        jira_issue=state.jira_issue,
+        package=package,
+        target_branch=state.target_branch,
+        resolution=resolution,
+        cve_id=cve_id,
+        dep_component=dep_component,
+        dep_issue_key=dep_issue_key,
+        patch_files=patch_files,
+        unpacked_sources=unpacked_sources,
+        prep_ok=prep_ok,
+    )
+
+    return PreparedApplicability(prompt, local_clone, builddir), None
+
+
+def apply_cve_applicability(state: TriageState, applicability: AssessedApplicabilityResult) -> str:
+    state.triage_result.confidence = applicability.confidence
+
+    if not applicability.is_affected:
+        logger.info(f"CVE not applicable for {state.jira_issue}: {applicability.justification_category}")
+        explanation = applicability.explanation
+        if state.applicability_used_fallback:
+            explanation += (
+                "\n\n_Note: RPM prep failed — analysis was performed on "
+                "unpatched upstream source (Source0 only). Downstream "
+                "patches were not applied._"
+            )
+        else:
+            explanation += (
+                "\n\n_Note: Analysis was performed on fully prepared "
+                "sources (with downstream patches applied)._"
+            )
+        prior = state.triage_result.data
+        state.triage_result = OutputSchema(
+            resolution=Resolution.NOT_AFFECTED,
+            confidence=applicability.confidence,
+            data=NotAffectedData(
+                justification_category=applicability.justification_category,
+                explanation=explanation,
+                jira_issue=state.jira_issue,
+                package=getattr(prior, "package", None),
+                cve_id=getattr(prior, "cve_id", None),
+                fix_version=getattr(prior, "fix_version", None),
+                triage_summary=getattr(prior, "triage_summary", None),
+                patch_urls=getattr(prior, "patch_urls", None),
+            ),
+        )
+        return "comment_in_jira"
+
+    logger.info(f"CVE confirmed applicable for {state.jira_issue}: {applicability.explanation[:100]}")
+
+    return next_after_cve_applicability(state)
+
+
+def next_after_cve_applicability(state: TriageState) -> str:
+    if state.triage_result.resolution == Resolution.REBUILD:
+        return "verify_rebuild_buildroot"
+    if state.triage_result.resolution == Resolution.REBASE:
+        return "consolidate_rebase_siblings"
+    return "comment_in_jira"
+
+
+async def read_rebuild_buildroot(state: TriageState, gateway_tools) -> tuple[bool, str] | None:
+    data = state.triage_result.data
+    dep_issue_key = getattr(data, "dependency_issue", None)
+    dep_component = getattr(data, "dependency_component", None)
+
+    if not dep_issue_key or not dep_component or not state.target_branch:
+        logger.info("Missing dependency info or target branch — skipping buildroot check")
+        return None
+
+    dep_details = await run_tool(
+        "get_jira_details",
+        available_tools=gateway_tools,
+        issue_key=dep_issue_key,
+    )
+    fixed_in_build = dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
+    if not fixed_in_build:
+        logger.warning(f"Dependency {dep_issue_key} has no Fixed in Build — skipping buildroot check")
+        return None
+
+    # fix_version is already normalized by run_triage_analysis (e.g. rhel-9.8 → rhel-9.8.z)
+    fix_version = getattr(data, "fix_version", None) or ""
+
+    try:
+        in_buildroot = await check_build_in_buildroot(
+            state.target_branch,
+            dep_component,
+            fixed_in_build,
+            fix_version=fix_version,
+        )
+    except Exception as e:
+        logger.warning(f"Buildroot check failed for {dep_component} ({fixed_in_build}): {e}")
+        return None
+
+    return in_buildroot, fixed_in_build
+
+
+def apply_rebuild_buildroot(state: TriageState, buildroot: tuple[bool, str] | None) -> str:
+    if buildroot is None:
+        return "consolidate_rebuild_siblings"
+    in_buildroot, fixed_in_build = buildroot
+    data = state.triage_result.data
+    dep_issue_key = data.dependency_issue
+    dep_component = data.dependency_component
+    if in_buildroot:
+        return "consolidate_rebuild_siblings"
+
+    logger.info(
+        f"Dependency {dep_component} ({fixed_in_build}) not in "
+        f"{state.target_branch} buildroot — postponing {state.jira_issue}"
+    )
+    state.triage_result = OutputSchema(
+        resolution=Resolution.POSTPONED_DEPENDENCY,
+        confidence=state.triage_result.confidence,
+        data=PostponedData(
+            summary=(
+                f"Rebuild of {data.package} waiting for {dep_component} "
+                f"({fixed_in_build}) to land in {state.target_branch} buildroot"
+            ),
+            pending_issues=[dep_issue_key],
+            jira_issue=state.jira_issue,
+            blocker_references=[dep_issue_key],
+            package=data.package,
+            fix_version=data.fix_version,
+            cve_id=data.cve_id,
+            dependency_issue=dep_issue_key,
+            dependency_component=dep_component,
+        ),
+    )
+    return "comment_in_jira"
 
 
 async def run_workflow(
@@ -1426,362 +1760,36 @@ async def run_workflow(
         )
 
         async def check_cve_eligibility(state):
-            """Check CVE eligibility for the issue"""
-            logger.info(f"Checking CVE eligibility for {state.jira_issue}")
-            result = await run_tool(
-                "check_cve_triage_eligibility",
-                available_tools=gateway_tools,
-                issue_key=state.jira_issue,
-            )
-            state.cve_eligibility_result = CVEEligibilityResult.model_validate(result)
-
-            eligibility = state.cve_eligibility_result.eligibility
-            logger.info(
-                f"CVE eligibility for {state.jira_issue}: "
-                f"eligibility={eligibility.value}, "
-                f"reason={state.cve_eligibility_result.reason!r}, "
-                f"needs_internal_fix={state.cve_eligibility_result.needs_internal_fix}, "
-                f"pending_zstream_issues={state.cve_eligibility_result.pending_zstream_issues}"
-            )
-
+            state.cve_eligibility_result = await read_cve_eligibility(state.jira_issue, gateway_tools)
             dup_key = state.cve_eligibility_result.duplicate_of
-
-            if eligibility == TriageEligibility.IMMEDIATELY:
-                if dup_key and not dry_run:
-                    logger.info(
-                        f"Issue {state.jira_issue} has a closed/rejected duplicate "
-                        f"{dup_key} — posting informational comment and proceeding"
-                    )
-                    try:
-                        await tasks.comment_in_jira(
-                            jira_issue=state.jira_issue,
-                            agent_type="Triage",
-                            comment_text=(
-                                f"An older tracker {dup_key} exists for the same CVE, "
-                                f"component, and fix version, but it was closed/rejected. "
-                                f"Proceeding with triage for this tracker."
-                            ),
-                            available_tools=gateway_tools,
-                            user_triggered=user_triggered,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Failed to post duplicate info comment: {e}")
-                return "run_triage_analysis"
-
-            if force_cve_triage and not state.cve_eligibility_result.error:
-                logger.info(
-                    f"Issue {state.jira_issue} not eligible for immediate triage "
-                    f"(eligibility={eligibility.value}, reason={state.cve_eligibility_result.reason!r}), "
-                    "but force_cve_triage is set — proceeding"
-                )
-                return "run_triage_analysis"
-
-            if eligibility == TriageEligibility.PENDING_DEPENDENCIES:
-                pending = state.cve_eligibility_result.pending_zstream_issues or []
-                if not pending:
-                    logger.warning(
-                        f"Issue {state.jira_issue}: eligibility is PENDING_DEPENDENCIES "
-                        f"but no pending Z-stream issues were returned — this is unexpected"
-                    )
-                    state.triage_result = OutputSchema(
-                        resolution=Resolution.OPEN_ENDED_ANALYSIS,
-                        data=OpenEndedAnalysisData(
-                            summary=(
-                                "Eligibility blocked on PENDING_DEPENDENCIES but "
-                                "no Z-stream issues were returned."
-                            ),
-                            jira_issue=state.jira_issue,
-                            recommendation="Check the eligibility tool output manually.",
-                        ),
-                    )
-                    return "comment_in_jira"
-                logger.info(
-                    f"Issue {state.jira_issue} postponed — waiting for "
-                    f"{len(pending)} Z-stream issue(s): {pending}. "
-                    f"Reason: {state.cve_eligibility_result.reason}"
-                )
-                # A Y-stream CVE waiting for its Z-stream clones to ship is the
-                # "y_stream" postponement category (waiting for Z-stream errata),
-                # NOT "dependency" (a rebuild waiting for another component's
-                # fixed build). PENDING_DEPENDENCIES is only ever returned by the
-                # Y-stream eligibility path, so this always maps to y_stream and
-                # is swept by YStreamSweep.
-                state.triage_result = OutputSchema(
-                    resolution=Resolution.POSTPONED_Y_STREAM,
-                    data=PostponedData(
-                        summary=state.cve_eligibility_result.reason,
-                        pending_issues=pending,
+            if state.cve_eligibility_result.is_eligible_for_triage and dup_key and not dry_run:
+                try:
+                    await tasks.comment_in_jira(
                         jira_issue=state.jira_issue,
-                        blocker_references=pending,
-                    ),
-                )
-                return "comment_in_jira"
-
-            logger.info(
-                f"Issue {state.jira_issue} not eligible for triage: {state.cve_eligibility_result.reason}"
-            )
-            if state.cve_eligibility_result.error:
-                # Distinguish human-correctable errors from transient/operational failures:
-                # - Missing Fix Versions field → CLARIFICATION_NEEDED (non-retriable,
-                #   maps to ymir_needs_attention)
-                # - Clone/dependency check failures → ERROR (retriable,
-                #   maps to ymir_triage_errored)
-                error_msg = state.cve_eligibility_result.error
-                is_missing_fix_version = "Fix Versions field is empty" in error_msg
-
-                if is_missing_fix_version:
-                    # Non-retriable: requires human intervention (e.g., setting Fix Versions field)
-                    # Use CLARIFICATION_NEEDED to skip retry loop and post comment only once
-                    # Maps to ymir_needs_attention label (issue data incomplete, needs human attention)
-                    state.triage_result = OutputSchema(
-                        resolution=Resolution.CLARIFICATION_NEEDED,
-                        data=ClarificationNeededData(
-                            findings=f"CVE eligibility check error: {error_msg}",
-                            additional_info_needed=(
-                                "Please fix the issue and retry manually (e.g., via ymir_todo label)."
-                            ),
-                            jira_issue=state.jira_issue,
+                        agent_type="Triage",
+                        comment_text=(
+                            f"An older tracker {dup_key} exists for the same CVE, "
+                            f"component, and fix version, but it was closed/rejected. "
+                            f"Proceeding with triage for this tracker."
                         ),
+                        available_tools=gateway_tools,
+                        user_triggered=user_triggered,
                     )
-                else:
-                    # Retriable: operational/transient errors (network, API failures, etc.)
-                    # Use ERROR resolution to trigger retry logic
-                    # Maps to ymir_triage_errored label after max retries exhausted
-                    state.triage_result = OutputSchema(
-                        resolution=Resolution.ERROR,
-                        data=ErrorData(
-                            details=f"CVE eligibility check error: {error_msg}",
-                            jira_issue=state.jira_issue,
-                        ),
-                    )
-            elif dup_key:
-                state.triage_result = OutputSchema(
-                    resolution=Resolution.OPEN_ENDED_ANALYSIS,
-                    data=OpenEndedAnalysisData(
-                        summary=(
-                            f"Duplicate tracker detected. {state.jira_issue} appears to be "
-                            f"a duplicate of {dup_key} (same CVE, component, and fix version)."
-                        ),
-                        recommendation=(f"Consider closing this issue as a duplicate of {dup_key}."),
-                        jira_issue=state.jira_issue,
-                    ),
-                )
-            else:
-                state.triage_result = OutputSchema(
-                    resolution=Resolution.OPEN_ENDED_ANALYSIS,
-                    data=OpenEndedAnalysisData(
-                        summary="CVE eligibility check decided to skip "
-                        f"triaging: {state.cve_eligibility_result.reason}",
-                        recommendation="No action needed — this issue is not eligible for triage processing.",
-                        jira_issue=state.jira_issue,
-                    ),
-                )
-            return "comment_in_jira"
+                except Exception as e:
+                    logger.warning(f"Failed to post duplicate info comment: {e}")
+            return apply_cve_eligibility(state, force_cve_triage)
 
         async def run_triage_analysis(state):
-            """Run the main triage analysis"""
-            logger.info(f"Running triage analysis for {state.jira_issue}")
-
-            try:
-                jira_details = await run_tool(
-                    "get_jira_details",
-                    available_tools=gateway_tools,
-                    issue_key=state.jira_issue,
-                )
-                if not isinstance(jira_details, dict) or not isinstance(jira_details.get("fields"), dict):
-                    raise ValueError("Jira response did not include an issue fields object")
-            except Exception as error:
-                logger.warning("Could not prefetch Jira details for %s: %s", state.jira_issue, error)
-                jira_details = {}
-
-            fields = jira_details.get("fields", {})
-            fix_versions = fields.get("fixVersions") or []
-            fix_version_name = fix_versions[0].get("name") if fix_versions else None
-
-            input_data = InputSchema(issue=state.jira_issue)
-            state.is_rebase_sibling = (
-                state.is_rebase_sibling or get_rebase_primary_issue(jira_details) is not None
-            )
-            state.rebase_waiting_for_siblings = state.rebase_waiting_for_siblings or (
-                JiraLabels.WAITING_FOR_SIBLINGS.value in (fields.get("labels") or [])
-            )
-            state.jira_summary = fields.get("summary")
-            raw_component = fields.get(DOWNSTREAM_COMPONENT_CUSTOM_FIELD)
-            state.raw_downstream_component = raw_component or None
-            # Modular issues store "module:stream/package" (e.g. "postgresql:16/postgis");
-            # extract the package so is_modular() / parse_module_stream() match the summary.
-            state.downstream_component = extract_downstream_package(raw_component)
+            prompt, context = await prepare_triage_analysis(state, gateway_tools)
             triage_agent = triage_agent_factory(gateway_tools, local_tool_options)
-            prompt = await render_prompt(
-                input_data,
-                fix_version=fix_version_name,
-                cve_eligibility_result=state.cve_eligibility_result,
-                jira_summary=state.jira_summary,
-                downstream_component=state.downstream_component,
-            )
-            if jira_details:
-                prompt += f"\n\nJira issue data (JSON):\n{json.dumps(jira_details, ensure_ascii=False)}"
-            response = await run_pydantic_agent(
-                triage_agent,
-                prompt,
-                deps=TriageRunContext(state.jira_issue, fix_version_name, state.jira_summary),
-            )
-            state.triage_result = response.output
-
-            # postponed_y_stream is owned by the eligibility system (PENDING_DEPENDENCIES
-            # verdict). The LLM analysis node is only reached when eligibility returned
-            # IMMEDIATELY or force_cve_triage bypassed it — in both cases the eligibility
-            # tool has already decided the issue is not waiting on Z-stream clones.
-            # An LLM-asserted postponed_y_stream would be swept away immediately anyway,
-            # so coerce it to open-ended-analysis to surface the mismatch for review.
-            if state.triage_result.resolution == Resolution.POSTPONED_Y_STREAM:
-                logger.warning(
-                    "LLM emitted postponed_y_stream for %s, which is reserved for the "
-                    "eligibility system. Coercing to open-ended-analysis.",
-                    state.jira_issue,
-                )
-                state.triage_result = OutputSchema(
-                    resolution=Resolution.OPEN_ENDED_ANALYSIS,
-                    data=OpenEndedAnalysisData(
-                        summary=(
-                            "Triage agent identified a Y-stream/Z-stream dependency, "
-                            "but the eligibility system did not return PENDING_DEPENDENCIES. "
-                            "Manual review required."
-                        ),
-                        recommendation=(
-                            "Check whether Z-stream clones exist and their shipping status. "
-                            "If the dependency is genuine, the eligibility tool may need updating."
-                        ),
-                        jira_issue=state.jira_issue,
-                    ),
-                )
-
-            # postponed_pr_pending is only sweepable if the comment carries the
-            # PR/MR URL in blocker_references (PRPendingSweep polls that URL).
-            if (
-                state.triage_result.resolution == Resolution.POSTPONED_PR_PENDING
-                and not state.triage_result.data.blocker_references
-            ):
-                raise ValueError(
-                    f"LLM emitted postponed_pr_pending for {state.jira_issue} without a "
-                    "blocker MR/PR URL in blocker_references; retrying."
-                )
-
-            # Jira issue key in resolution data has been generated by LLM, make sure it's upper-case
-            state.triage_result.data.jira_issue = state.triage_result.data.jira_issue.upper()
-
-            # Normalize stale Y-stream fixVersion (e.g. rhel-9.8 → rhel-9.8.z after GA)
-            if hasattr(state.triage_result.data, "fix_version") and state.triage_result.data.fix_version:
-                rhel_config = await load_rhel_config()
-                state.triage_result.data.fix_version = normalize_fix_version(
-                    state.triage_result.data.fix_version, rhel_config
-                )
-            if state.triage_result.resolution == Resolution.REBASE:
-                return "verify_rebase_author"
-            if state.triage_result.resolution in [
-                Resolution.BACKPORT,
-                Resolution.REBUILD,
-            ]:
-                return "determine_target_branch"
-            # Existing-build evidence from a REBASE decision names a build the
-            # workflow has not verified. Resolve and cross-check it against Brew
-            # before publishing, so a stray non-empty NVR cannot route a ticket to
-            # ALREADY_FIXED. (Rebuild already-fixed results are set directly by
-            # verify_rebuild_buildroot, which returns comment_result() and never
-            # reaches this router.)
-            if state.triage_result.resolution == Resolution.ALREADY_FIXED:
-                return "verify_already_fixed"
-            if state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED:
-                # A dependency-rebuild CVE with no usable dependency ticket still
-                # needs the applicability check: the CVE may not affect the package
-                # at all. Other clarifications (eligibility errors, author
-                # verification, backports without a patch) go straight to the
-                # comment. cve_id is filled from the summary for every CVE, so
-                # dependency_component is what marks a dependency rebuild.
-                clarification_data = state.triage_result.data
-                if (
-                    state.cve_eligibility_result
-                    and state.cve_eligibility_result.is_cve
-                    and getattr(clarification_data, "package", None)
-                    and getattr(clarification_data, "cve_id", None)
-                    and getattr(clarification_data, "dependency_component", None)
-                ):
-                    return "determine_target_branch"
-                return "comment_in_jira"
-            if state.triage_result.resolution in [
-                Resolution.OPEN_ENDED_ANALYSIS,
-                Resolution.NOT_AFFECTED,
-            ]:
-                return "comment_in_jira"
-            if state.triage_result.resolution in POSTPONED_RESOLUTIONS:
-                # Route postponed-rebuild CVEs through applicability to check
-                # if the CVE actually affects the package — if not, resolve as
-                # NOT_AFFECTED instead of waiting for the dependency to ship.
-                if (
-                    state.triage_result.data.package
-                    and state.cve_eligibility_result
-                    and state.cve_eligibility_result.is_cve
-                ):
-                    return "determine_target_branch"
-                return "comment_in_jira"
-            return None
+            response = await run_pydantic_agent(triage_agent, prompt, deps=context)
+            apply_triage_output(state, response.output)
+            await normalize_triage_version(state)
+            return next_after_triage_output(state)
 
         async def determine_target_branch_step(state):
-            """Determine target branch for rebase/backport decisions"""
-            logger.info(f"Determining target branch for {state.jira_issue}")
-
-            state.target_branch, state.dist_git_namespace = await determine_target_branch(
-                cve_eligibility_result=state.cve_eligibility_result,
-                triage_data=state.triage_result.data,
-                jira_summary=state.jira_summary,
-                downstream_component=state.downstream_component,
-            )
-
-            if state.target_branch:
-                logger.info(
-                    f"Target branch determined: {state.target_branch}"
-                    + (f" (namespace={state.dist_git_namespace})" if state.dist_git_namespace else "")
-                )
-            else:
-                logger.warning(f"Could not determine target branch for {state.jira_issue}")
-
-            package = getattr(state.triage_result.data, "package", None)
-            if package:
-                try:
-                    await _record_target_branch_existence(state, package, gateway_tools)
-                except Exception as e:
-                    logger.warning(f"Failed to check branches for {package}: {e}")
-                # Clarification-needed only passes through here for the applicability
-                # check; it never creates branches or starts the fix pipeline, so the
-                # policy lookups would only add ways for the run to fail.
-                if state.triage_result.resolution != Resolution.CLARIFICATION_NEEDED:
-                    await _record_branch_creation_policy(state, package, gateway_tools)
-                    await _record_auto_processing_policy(
-                        state, package, gateway_tools, user_triggered, triage_only_requested
-                    )
-
-            if (
-                state.cve_eligibility_result
-                and state.cve_eligibility_result.is_cve
-                and state.triage_result.resolution
-                in (
-                    Resolution.BACKPORT,
-                    Resolution.REBUILD,
-                    Resolution.REBASE,
-                    Resolution.CLARIFICATION_NEEDED,
-                    *POSTPONED_RESOLUTIONS,
-                )
-            ):
-                return "check_cve_applicability"
-
-            if state.triage_result.resolution == Resolution.REBUILD:
-                return "consolidate_rebuild_siblings"
-            if state.triage_result.resolution == Resolution.REBASE:
-                state.triage_result = _convert_rebase_with_existing_build(state.triage_result)
-                if state.triage_result.resolution == Resolution.ALREADY_FIXED:
-                    return "verify_already_fixed"
-                return "consolidate_rebase_siblings"
-            return "comment_in_jira"
+            await resolve_triage_target(state, gateway_tools, user_triggered, triage_only_requested)
+            return next_after_triage_target(state)
 
         async def verify_already_fixed(state):
             """Verify an LLM-produced already-fixed answer before publishing it.
@@ -1918,854 +1926,28 @@ async def run_workflow(
             return "comment_in_jira"
 
         async def verify_rebase_author(state):
-            """Verify that the issue author is a Red Hat employee"""
-            logger.info(f"Verifying issue author for {state.jira_issue}")
-
-            is_rh_employee = await run_tool(
-                "verify_issue_author",
-                available_tools=gateway_tools,
-                issue_key=state.jira_issue,
-            )
-
-            issue_status = await run_tool(
-                "get_jira_details",
-                available_tools=gateway_tools,
-                issue_key=state.jira_issue,
-            )
-            issue_status = issue_status.get("fields", {}).get("status", {}).get("name")
-
-            if not is_rh_employee and issue_status == "New":
-                logger.warning(
-                    f"Issue author for {state.jira_issue} is not verified as "
-                    "RH employee - ending triage with clarification needed"
-                )
-
-                # override triage result with clarification needed so that it gets reviewed by us
-                state.triage_result = OutputSchema(
-                    resolution=Resolution.CLARIFICATION_NEEDED,
-                    data=ClarificationNeededData(
-                        findings="The rebase resolution was determined, but author verification failed.",
-                        additional_info_needed="Needs human review, as the issue "
-                        "author is not verified as a Red Hat employee.",
-                        jira_issue=state.jira_issue,
-                    ),
-                )
-
-                return "comment_in_jira"
-
-            logger.info(
-                f"Issue author for {state.jira_issue} verified as RH employee "
-                "or issue is not in new status - proceeding with rebase"
-            )
-
-            return "determine_target_branch"
+            employee, status = await read_rebase_author(state, gateway_tools)
+            return apply_rebase_author(state, employee, status)
 
         async def check_cve_applicability(state):
-            """Check if a CVE actually affects the package by analyzing source code."""
-            resolution = state.triage_result.resolution
-            package = state.triage_result.data.package
-            logger.info(
-                f"Checking CVE applicability for {state.jira_issue} ({resolution.value} of {package})"
-            )
-
-            if not state.target_branch:
-                logger.warning("No target branch — skipping applicability check")
-                if _clarify_existing_rebase_if_applicability_unavailable(state):
-                    return "comment_in_jira"
-                if resolution == Resolution.CLARIFICATION_NEEDED:
-                    state.applicability_check_skipped = True
-                return "comment_in_jira"
-
-            data = state.triage_result.data
-            cve_id = data.cve_id
-            dep_component = getattr(data, "dependency_component", None)
-            dep_issue_key = getattr(data, "dependency_issue", None)
-
-            patch_urls = getattr(data, "patch_urls", None) or []
-
-            # For z-stream branches, check if the branch actually exists.
-            # For older z-streams whose branch doesn't exist yet, resolve
-            # the base commit from Koji so we analyze the right source
-            # (not CentOS Stream, which may already contain the fix).
-            clone_branch = state.target_branch
-            base_ref = None
-            parsed = parse_rhel_version(state.target_branch)
-
-            # The initial branch-existence check runs while determining the
-            # target branch.  Retry it here when it was unavailable so a
-            # transient MCP failure does not suppress the fallback that the
-            # original applicability flow performed at this point.
-            if parsed and state.target_branch_exists is None:
-                try:
-                    await _record_target_branch_existence(state, package, gateway_tools)
-                except Exception as e:
-                    logger.warning(f"Failed to recheck branches for {package}: {e}")
-
-            if (
-                state.target_branch_exists is False
-                and state.automatic_branch_creation_disabled is None
-                and resolution != Resolution.CLARIFICATION_NEEDED
-            ):
-                await _record_branch_creation_policy(state, package, gateway_tools)
-
-            if parsed and state.target_branch_exists is False:
-                major_version = parsed[0]
-                try:
-                    older_zstream = await is_older_zstream(state.target_branch)
-                except Exception as e:
-                    logger.warning(f"Could not determine fallback branch for {state.target_branch}: {e}")
-                    older_zstream = None
-
-                if older_zstream is True:
-                    try:
-                        _, base_ref = await get_latest_candidate_build(package, state.target_branch)
-                        logger.info(
-                            f"Branch {state.target_branch} not found for {package}, "
-                            f"using base ref {base_ref} for applicability analysis"
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            f"Could not resolve base ref for {state.target_branch}: {e} — "
-                            f"skipping applicability check"
-                        )
-                        state.applicability_check_skipped = True
-                        if _clarify_existing_rebase_if_applicability_unavailable(state):
-                            return "comment_in_jira"
-                        if state.triage_result.resolution == Resolution.REBUILD:
-                            return "consolidate_rebuild_siblings"
-                        if state.triage_result.resolution == Resolution.REBASE:
-                            return "consolidate_rebase_siblings"
-                        return "comment_in_jira"
-                elif older_zstream is False:
-                    clone_branch = f"c{major_version}s"
-                    logger.info(
-                        f"Branch {state.target_branch} not found for {package}, "
-                        f"using {clone_branch} for applicability analysis"
-                    )
-
+            prepared, next_step = await prepare_cve_applicability(state, gateway_tools)
+            if prepared is None:
+                return next_step
+            cleanup["builddir"] = prepared.builddir
             try:
-                local_clone, unpacked_sources, prep_ok, builddir = await tasks.clone_and_prep_sources(
-                    package=package,
-                    dist_git_branch=clone_branch,
-                    available_tools=gateway_tools,
-                    jira_issue=state.jira_issue,
-                    ref=base_ref,
-                    dist_git_namespace=state.dist_git_namespace,
-                )
-            except Exception as e:
-                logger.warning(f"Could not prep sources for applicability check: {e}")
-                state.applicability_check_skipped = True
-                if _clarify_existing_rebase_if_applicability_unavailable(state):
-                    return "comment_in_jira"
-                if state.triage_result.resolution == Resolution.REBUILD:
-                    return "verify_rebuild_buildroot"
-                if state.triage_result.resolution == Resolution.REBASE:
-                    return "consolidate_rebase_siblings"
-                return "comment_in_jira"
-
-            if not prep_ok:
-                logger.warning(f"Source prep failed for {package} — analyzing unpatched upstream source")
-
-            cleanup["builddir"] = builddir
-            state.applicability_local_clone = local_clone
-            state.applicability_unpacked_sources = unpacked_sources
-            state.applicability_used_fallback = not prep_ok
-
-            try:
-                patch_files = []
-                failed_urls = []
-                for idx, url in enumerate(patch_urls):
-                    try:
-                        content = await run_tool(
-                            patch_fetch_tool_name(url),
-                            patch_url=url,
-                            available_tools=gateway_tools,
-                        )
-                        patch_name = f"{state.jira_issue}-{idx}.patch"
-                        (local_clone / patch_name).write_text(content)
-                        patch_files.append(str(local_clone / patch_name))
-                    except Exception as e:
-                        logger.warning(f"Could not fetch patch from {url}: {e}")
-                        failed_urls.append(url)
-                if failed_urls:
-                    # Judging applicability without a supplied fix could wrongly
-                    # conclude the CVE does not apply.
-                    state.applicability_skip_reason = "upstream fix patch could not be fetched"
-                    raise RuntimeError(f"Could not fetch complete patches: {', '.join(failed_urls)}")
-
-                applicability_tool_options: dict = {"working_directory": local_clone}
+                options = {"working_directory": prepared.local_clone}
                 if mock_env:
-                    applicability_tool_options["env"] = mock_env
-                applicability_agent = create_triage_applicability_agent(
-                    gateway_tools, applicability_tool_options
-                )
-                prompt = build_applicability_prompt(
-                    jira_issue=state.jira_issue,
-                    package=package,
-                    target_branch=state.target_branch,
-                    resolution=resolution,
-                    cve_id=cve_id,
-                    dep_component=dep_component,
-                    dep_issue_key=dep_issue_key,
-                    patch_files=patch_files,
-                    unpacked_sources=unpacked_sources,
-                    prep_ok=prep_ok,
-                )
-
-                response = await run_pydantic_agent(applicability_agent, prompt)
-                applicability = response.output
-                state.triage_result.confidence = applicability.confidence
-
-                if not applicability.is_affected:
-                    logger.info(
-                        f"CVE not applicable for {state.jira_issue}: {applicability.justification_category}"
-                    )
-                    explanation = applicability.explanation
-                    if state.applicability_used_fallback:
-                        explanation += (
-                            "\n\n_Note: RPM prep failed — analysis was performed on "
-                            "unpatched upstream source (Source0 only). Downstream "
-                            "patches were not applied._"
-                        )
-                    else:
-                        explanation += (
-                            "\n\n_Note: Analysis was performed on fully prepared "
-                            "sources (with downstream patches applied)._"
-                        )
-                    prior = state.triage_result.data
-                    state.triage_result = OutputSchema(
-                        resolution=Resolution.NOT_AFFECTED,
-                        confidence=applicability.confidence,
-                        data=NotAffectedData(
-                            justification_category=applicability.justification_category,
-                            explanation=explanation,
-                            jira_issue=state.jira_issue,
-                            package=getattr(prior, "package", None),
-                            cve_id=getattr(prior, "cve_id", None),
-                            fix_version=getattr(prior, "fix_version", None),
-                            triage_summary=getattr(prior, "triage_summary", None),
-                            patch_urls=getattr(prior, "patch_urls", None),
-                        ),
-                    )
-                    return "comment_in_jira"
-
-                logger.info(
-                    f"CVE confirmed applicable for {state.jira_issue}: {applicability.explanation[:100]}"
-                )
-                if resolution == Resolution.CLARIFICATION_NEEDED:
-                    state.applicability_findings = applicability.explanation
+                    options["env"] = mock_env
+                applicability_agent = create_triage_applicability_agent(gateway_tools, options)
+                response = await run_pydantic_agent(applicability_agent, prepared.prompt)
+                return apply_cve_applicability(state, response.output)
             except Exception as e:
                 logger.warning(f"Applicability check failed: {e}")
                 state.applicability_check_skipped = True
-                if _clarify_existing_rebase_if_applicability_unavailable(state):
-                    return "comment_in_jira"
-
-            if state.triage_result.resolution == Resolution.REBUILD:
-                return "verify_rebuild_buildroot"
-            if state.triage_result.resolution == Resolution.REBASE:
-                state.triage_result = _convert_rebase_with_existing_build(state.triage_result)
-                if state.triage_result.resolution == Resolution.ALREADY_FIXED:
-                    return "verify_already_fixed"
-                return "consolidate_rebase_siblings"
-            return "comment_in_jira"
+                return next_after_cve_applicability(state)
 
         async def verify_rebuild_buildroot(state):
-            """Verify the dependency's fixed build is available in the target buildroot.
-
-            Also checks if the package was already built with the fixed dependency,
-            in which case it recommends adding to errata instead of rebuilding.
-            """
-            verification_report = None
-
-            def comment_result():
-                data = state.triage_result.data
-                if isinstance(data, ClarificationNeededData) and verification_report is not None:
-                    # Jira rejects comment bodies beyond its size limit. Budget the
-                    # appended report against the complete formatted comment (all
-                    # fields and formatting included, not just findings), and omit
-                    # the report entirely when not even the minimum fits — the
-                    # report must never make the clarification unpublishable.
-                    base_length = len(state.triage_result.format_for_comment(auto_chain=auto_chain))
-                    remaining = _JIRA_COMMENT_MAX_CHARS - base_length - 2
-                    if remaining >= _JIRA_COMMENT_MIN_REPORT_CHARS:
-                        data.findings += "\n\n" + verification_report.describe(max_chars=remaining)
-                    else:
-                        logger.warning(
-                            "Build verification report omitted from the clarification for %s: "
-                            "only %d characters remain in the Jira comment budget",
-                            state.jira_issue,
-                            remaining,
-                        )
-                return "comment_in_jira"
-
-            data = state.triage_result.data
-            dep_issue_key = getattr(data, "dependency_issue", None)
-            dep_component = getattr(data, "dependency_component", None)
-
-            if not dep_issue_key or not dep_component or not state.target_branch:
-                logger.info("Missing dependency info or target branch — skipping buildroot check")
-                return "consolidate_rebuild_siblings"
-
-            try:
-                dep_details = await run_tool(
-                    "get_jira_details",
-                    available_tools=gateway_tools,
-                    issue_key=dep_issue_key,
-                )
-            except (ConnectionError, OSError, TimeoutError, ToolError) as error:
-                if _jira_issue_not_accessible(error):
-                    # A wrong dependency issue key is a data problem: clarify
-                    # instead of retrying until the task errors out.
-                    logger.warning("Dependency issue %s is not accessible: %s", dep_issue_key, error)
-                    _request_clarification(
-                        state,
-                        (
-                            f"The dependency issue {dep_issue_key} could not be found or "
-                            f"accessed in Jira, so its Fixed in Build cannot be verified."
-                        ),
-                        (
-                            "Please verify the dependency issue key for this ticket and "
-                            "correct it, then re-run triage."
-                        ),
-                    )
-                    return comment_result()
-                # A Jira/gateway outage is transient: retry with backoff.
-                logger.warning("Jira lookup for %s failed; retrying: %s", dep_issue_key, error)
-                raise TransientInfrastructureError(
-                    f"Jira lookup for dependency {dep_issue_key} failed: {error}"
-                ) from error
-            fixed_in_build = dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
-            if not fixed_in_build:
-                logger.warning(f"Dependency {dep_issue_key} has no Fixed in Build — skipping buildroot check")
-                return "consolidate_rebuild_siblings"
-
-            try:
-                fixed_dep_build = await resolve_brew_build(fixed_in_build)
-            except TransientInfrastructureError:
-                logger.warning("Transient Brew lookup for %s; retrying", dep_issue_key, exc_info=True)
-                raise
-            except Exception as e:
-                logger.warning(
-                    f"Failed to resolve 'Fixed in Build' field for dependency {dep_issue_key}: "
-                    f"{fixed_in_build!r} — {e}"
-                )
-                _request_clarification(
-                    state,
-                    (
-                        f"The dependency issue {dep_issue_key} has a malformed value in the "
-                        f"'Fixed in Build' field: {fixed_in_build!r}. This value cannot be parsed "
-                        f"as a valid Brew build identifier."
-                    ),
-                    (
-                        f"Please correct the 'Fixed in Build' field on {dep_issue_key} to contain "
-                        f"a valid Brew NVR (e.g., 'package-1.2.3-4.el9'). "
-                        f"Once corrected, re-run the triage to verify whether rebuild is "
-                        f"still needed."
-                    ),
-                )
-                return comment_result()
-            if fixed_dep_build is None:
-                logger.warning("Dependency %s Fixed in Build was not found in Brew", dep_issue_key)
-                _request_clarification(
-                    state,
-                    (
-                        f"The dependency issue {dep_issue_key} references Fixed in Build "
-                        f"{fixed_in_build}, but Brew could not resolve that build."
-                    ),
-                    (
-                        "Please correct the Fixed in Build field or confirm the dependency build "
-                        "exists in Brew, then re-run triage."
-                    ),
-                )
-                return comment_result()
-            # Cross-validate the LLM-provided dependency component against the
-            # authoritative Brew build name right where both are first available:
-            # a mismatch means a hallucinated or corrupted dependency record, and
-            # no further verification should run on it.
-            if fixed_dep_build.nevr.name != dep_component:
-                logger.warning(
-                    f"Invalid dependency data: {dep_component} resolves to "
-                    f"{fixed_dep_build.nevr.name}. Requesting clarification."
-                )
-                _request_clarification(
-                    state,
-                    (
-                        f"The dependency component {dep_component} (from issue "
-                        f"{dep_issue_key}, Fixed in Build: {fixed_in_build}) resolves "
-                        f"to a different package name in Brew "
-                        f"({fixed_dep_build.nevr.name}). This inconsistency between the Jira "
-                        f"dependency information and the actual Brew package data prevents "
-                        f"automated verification of whether the package was rebuilt with "
-                        f"the fixed dependency."
-                    ),
-                    (
-                        f"Please verify the dependency information for {dep_component}. "
-                        f"If the dependency component name in Jira is incorrect, update the "
-                        f"dependency link. If the Brew package name mapping is correct but "
-                        f"unexpected, please manually verify whether the package needs to be "
-                        f"rebuilt with the fixed dependency."
-                    ),
-                )
-                return comment_result()
-            # fix_version is already normalized by run_triage_analysis (e.g. rhel-9.8 → rhel-9.8.z)
-            fix_version = getattr(data, "fix_version", None) or ""
-            package = getattr(data, "package", None)
-
-            # Check if package was already built with the fixed dependency by inspecting installed_pkgs.log
-            if package and fix_version:
-                try:
-                    outcome = await verify_package_built_with_fixed_dependency(
-                        VerificationRequest(
-                            package=package,
-                            fix_version=fix_version,
-                            fixed_dependency=fixed_dep_build,
-                            available_tools=tuple(gateway_tools),
-                            jira_issue=state.jira_issue,
-                            downstream_component=state.raw_downstream_component,
-                        )
-                    )
-                    already_fixed = outcome.verdict == VerificationVerdict.ALREADY_FIXED
-                    needs_clarification = outcome.verdict == VerificationVerdict.CLARIFICATION
-                    pkg_issue_key = outcome.selected_issue_key
-                    pkg_nevr = outcome.selected_nevr
-                    verification_report = outcome.report
-                    pkg_nvr = to_brew_nvr(pkg_nevr) if pkg_nevr is not None else None
-                    reason = outcome.reason
-                    if already_fixed:
-                        # Confirmed via installed_pkgs.log that package has the fix
-                        logger.info(
-                            f"{package} already built with fixed dependency {dep_component} "
-                            f"({fixed_in_build}) — resolving as ALREADY_FIXED"
-                        )
-                        cve_id = getattr(data, "cve_id", None) or ""
-                        cve_list = [c.strip() for c in cve_id.split(",") if c.strip()]
-                        cve_text = " and ".join(cve_list) if cve_list else "the vulnerability"
-
-                        state.triage_result = OutputSchema(
-                            confidence=state.triage_result.confidence,
-                            resolution=Resolution.ALREADY_FIXED,
-                            data=AlreadyFixedData(
-                                explanation=(
-                                    f"The latest build of {package} was verified to contain "
-                                    f"{cve_text} fix. Build logs confirm it was created with the "
-                                    f"fixed {dep_component} dependency."
-                                ),
-                                jira_issue=state.jira_issue,
-                                package=package,
-                                package_nvr=pkg_nvr,
-                                package_issue_key=pkg_issue_key,
-                                dependency_issue_key=dep_issue_key,
-                                required_dependency_nvr=fixed_in_build,
-                                used_dependency_nvr=(
-                                    to_brew_nvr(outcome.used_dependency_nevr)
-                                    if outcome.used_dependency_nevr
-                                    else None
-                                ),
-                                cve_id=cve_id,
-                                fix_version=fix_version,
-                            ),
-                        )
-                        return comment_result()
-                    if needs_clarification:
-                        cve_id = getattr(data, "cve_id", None) or ""
-
-                        if reason == VerificationReason.TIMESTAMP_COMPARISON_FAILED:
-                            # Completion metadata is missing on an otherwise
-                            # resolved build — a permanent data gap, not an
-                            # outage: request manual verification instead of
-                            # retrying forever.
-                            logger.warning(
-                                f"Completion timestamps unavailable for {package} ({pkg_nvr}) "
-                                f"vs {dep_component}; requesting manual verification"
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The completion timestamps of the latest build of {package} "
-                                    f"(Fixed in Build: {pkg_nvr} from {pkg_issue_key}) or of the "
-                                    f"fixed {dep_component} build (Fixed in Build: "
-                                    f"{fixed_in_build}) are missing in Brew, and the "
-                                    f"installed_pkgs.log is unavailable, so the build order "
-                                    f"cannot be determined automatically."
-                                ),
-                                (
-                                    f"Please verify manually whether build {pkg_nvr} was created "
-                                    f"with {dep_component} {fixed_in_build} or newer. If it was, "
-                                    f"use that build for errata processing; otherwise confirm a "
-                                    f"rebuild is required."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.BUILT_AFTER_FIX_NO_INSTALLED_PKGS_LOG:
-                            # Package built after fix but no installed_pkgs.log - needs manual verification
-                            logger.info(
-                                f"{package} build {pkg_nvr} completed after {dep_component} fix "
-                                "but installed_pkgs.log is unavailable. Requesting manual verification."
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                                    f"{pkg_issue_key}) was completed after the {dep_component} fix "
-                                    f"(dependency issue {dep_issue_key}, Fixed in Build: "
-                                    f"{fixed_in_build}). The build order alone does not prove that "
-                                    f"the fixed dependency was available in the buildroot, and build "
-                                    f"logs are unavailable to confirm which "
-                                    f"dependency version was actually used. Overlapping builds or "
-                                    f"buildroot tagging delays could mean an older version was used "
-                                    f"despite the later build time."
-                                ),
-                                (
-                                    f"Please verify whether build {pkg_nvr} was created with "
-                                    f"{dep_component} {fixed_in_build} or newer. If confirmed, "
-                                    f"mark as "
-                                    f"Already Fixed and add build {pkg_nvr} to the errata. If the "
-                                    f"old "
-                                    f"version was used, proceed with rebuild."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.ACTIVE_BUILDS_NOT_CLOSED:
-                            # Active builds exist but not yet closed - can't trust them yet
-                            active_issues = ", ".join(outcome.details.issues)
-                            logger.warning(
-                                f"Active builds found for {package} ({active_issues}) but not closed. "
-                                f"Requesting clarification."
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"Found active (not yet closed) builds for {package} with "
-                                    f"'Fixed in Build' set: {active_issues}. These builds exist "
-                                    f"in Jira but have not been closed/resolved yet, so they may "
-                                    f"still be rejected or abandoned."
-                                ),
-                                (
-                                    f"Please verify whether any of these builds ({active_issues}) "
-                                    f"actually shipped with {dep_component} {fixed_in_build} or "
-                                    f"newer. "
-                                    f"If yes and the build is valid, close the issue and mark as "
-                                    f"Already Fixed. If the builds are invalid or won't ship, "
-                                    f"proceed with rebuild."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.UNRESOLVED_SUBPACKAGE_NEEDS_VERIFICATION:
-                            subpkg_list = ", ".join(outcome.details.rpm_names)
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                                    f"{pkg_issue_key}) contains installed packages from "
-                                    f"{dep_component} "
-                                    f"that Brew could not resolve: {subpkg_list}. The installed "
-                                    "dependency version could not be determined automatically."
-                                ),
-                                (
-                                    f"Please verify the installed version of {dep_component} in "
-                                    f"{subpkg_list} for build {pkg_nvr}. If it is {fixed_in_build} "
-                                    "or newer, mark as Already Fixed; otherwise proceed with rebuild."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.SUBPACKAGE_MATCH_NEEDS_VERIFICATION:
-                            subpkg_list = ", ".join(outcome.details.rpm_names)
-                            logger.info(
-                                f"{package} build {pkg_nvr} has fixed dependency version "
-                                f"but matched via subpackage(s): {subpkg_list}. "
-                                f"Requesting manual verification."
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                                    f"{pkg_issue_key}) was built with {dep_component} at the "
-                                    f"required "
-                                    f"version or newer ({fixed_in_build}). The {dep_component} "
-                                    f"component produces multiple binary packages. The following "
-                                    f"installed packages from this source RPM were found: "
-                                    f"{subpkg_list}. We cannot automatically determine which of "
-                                    f"these packages carry the fixed code."
-                                ),
-                                (
-                                    f"Please verify whether the installed packages ({subpkg_list}) "
-                                    f"from {dep_component} {fixed_in_build} contain the fix "
-                                    f"for this issue. If confirmed, mark as Already Fixed and add "
-                                    f"build {pkg_nvr} to the errata. If the fix is in a different "
-                                    f"binary package from {dep_component} that was not installed, "
-                                    f"proceed with rebuild."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.PARTIAL_ARCHITECTURE_COVERAGE:
-                            # Dependency found in some architectures but not others
-                            logger.warning(
-                                f"Partial architecture coverage for {package} build {pkg_nvr}. "
-                                f"Dependency missing from some arch logs."
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                                    f"{pkg_issue_key}) has incomplete architecture evidence for "
-                                    f"the {dep_component} dependency. One or more architecture logs "
-                                    f"are missing, or the dependency could only be identified in a "
-                                    f"subset of the available logs."
-                                ),
-                                (
-                                    "Please manually inspect installed_pkgs.log for all "
-                                    f"architectures of "
-                                    f"{pkg_nvr} to verify which {dep_component} version was actually "
-                                    f"used across all architectures. If all archs used "
-                                    f"{fixed_in_build} "
-                                    f"or newer, mark as Already Fixed. Otherwise, rebuild."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.ARCHITECTURE_DEPENDENCY_CONFLICT:
-                            # Different architectures have different dependency versions
-                            logger.warning(
-                                f"Architecture dependency conflict for {package} build {pkg_nvr}. "
-                                f"Different buildroots used."
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                                    f"{pkg_issue_key}) shows different {dep_component} versions "
-                                    f"across architectures. This indicates different buildroots were "
-                                    f"used, which can happen with long builds or buildroot updates."
-                                ),
-                                (
-                                    f"Please inspect installed_pkgs.log for {pkg_nvr} across "
-                                    f"architectures to determine which {dep_component} version was "
-                                    f"used. Mark as Already Fixed only if ALL architectures used "
-                                    f"{fixed_in_build} or newer. If any architecture used an older "
-                                    f"version, rebuild the affected architectures."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.NO_BUILDS_FOUND:
-                            logger.info(
-                                f"No builds found for {package} in {fix_version}. "
-                                f"All builds belonged to other packages after filtering."
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"No valid builds found for {package} in {fix_version}. "
-                                    f"All builds referenced in Jira belonged to other packages "
-                                    f"when verified in Brew, suggesting a data inconsistency or "
-                                    f"incorrect component naming."
-                                ),
-                                (
-                                    f"Please verify if {package} has a valid completed build "
-                                    f"in {fix_version}. If no build exists, proceed with rebuild. "
-                                    f"If builds exist but are misattributed in Jira, correct the "
-                                    f"Jira records and re-run triage."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.INVALID_BUILD_RECORDS:
-                            rejected_issues = ", ".join(outcome.details.issues)
-                            logger.warning(
-                                f"Closed build records for {package} could not be verified: {rejected_issues}"
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"One or more closed build references for {package} in Jira "
-                                    f"could not be validated ({rejected_issues}). Missing, malformed, "
-                                    f"or mismatched Brew metadata prevents automated verification."
-                                ),
-                                (
-                                    f"Please verify the builds referenced in {rejected_issues} "
-                                    f"and confirm whether {package} has a valid completed build "
-                                    f"with {dep_component} {fixed_in_build} or newer. If the "
-                                    f"build records are incorrect, proceed with rebuild."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.INVALID_DEPENDENCY_EVIDENCE:
-                            evidence_problems = ", ".join(outcome.details.references)
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The build or installed-package evidence for {package} in "
-                                    f"{fix_version} is invalid or incomplete: {evidence_problems}."
-                                ),
-                                (
-                                    f"Please inspect the Brew metadata and installed_pkgs.log for "
-                                    f"{pkg_nvr or package}, then confirm whether it used "
-                                    f"{dep_component} {fixed_in_build} or newer."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.DEPENDENCY_DISCOVERY_INCOMPLETE:
-                            _request_clarification(
-                                state,
-                                (
-                                    f"Dependency RPM discovery for {package} reached its safety "
-                                    f"limit before all installed packages could be resolved to "
-                                    f"the {dep_component} source component."
-                                ),
-                                (
-                                    f"Please inspect installed_pkgs.log for {pkg_nvr or package} "
-                                    f"and confirm whether it used {dep_component} "
-                                    f"{fixed_in_build} or newer."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.BUILDS_NOT_IN_STREAM:
-                            # Every completed-build reference on the ticket
-                            # points at another stream: the fix version and
-                            # the references contradict each other.
-                            references = ", ".join(outcome.details.references)
-                            logger.warning(
-                                f"All completed-build references of {package} in {fix_version} "
-                                f"point at another stream: {references}; requesting clarification"
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The completed-build references of {package} in {fix_version} "
-                                    f"({references}) all point at builds outside this ticket's "
-                                    f"release stream, so none of them can verify whether the fix "
-                                    f"shipped here."
-                                ),
-                                (
-                                    f"Please correct the Fixed in Build references on the issues "
-                                    f"listed above to builds of the {fix_version} stream, or "
-                                    f"confirm a rebuild is required."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.FIX_IN_PROGRESS_IN_STREAM:
-                            # The referenced build is only in candidate/gate-stage
-                            # tags: a fix is being worked on in this stream — stop
-                            # and tell the user instead of verifying it as shipped.
-                            tags = ", ".join(outcome.details.tags)
-                            logger.info(
-                                f"Fix for {package} appears in progress in {fix_version} "
-                                f"({tags}); requesting clarification"
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The latest completed build of {package} in {fix_version} "
-                                    f"is only tagged into {tags}: the fix appears to be "
-                                    f"in progress in that stream, not shipped."
-                                ),
-                                (
-                                    f"Please verify whether {package} should wait for that "
-                                    f"build to reach a pending/release tag; you may have "
-                                    f"to update the referencing issue or its errata once "
-                                    f"the fix ships."
-                                ),
-                            )
-                            return comment_result()
-                        # Any other None result carries a reason we do not
-                        # specifically handle. Never default to a rebuild
-                        # verdict from an unhandled outcome.
-                        logger.error(f"Unexpected None result with reason={reason} for {package}")
-                        _request_clarification(
-                            state,
-                            (
-                                f"Verification of whether {package} in {fix_version} was "
-                                f"already rebuilt with the fixed {dep_component} dependency "
-                                f"(issue {dep_issue_key}, Fixed in Build: {fixed_in_build}) "
-                                f"returned an unhandled outcome: {reason}."
-                            ),
-                            (
-                                f"Please verify the existing builds of {package} in "
-                                f"{fix_version} and whether any already contains "
-                                f"{dep_component} {fixed_in_build} or newer before "
-                                f"proceeding with another rebuild."
-                            ),
-                        )
-                        return comment_result()
-                except TransientInfrastructureError:
-                    logger.warning("Transient rebuild verification failure for %s; retrying", package)
-                    raise
-                except Exception as e:
-                    logger.exception("Cannot verify whether %s has already been rebuilt", package)
-                    _request_clarification(
-                        state,
-                        (
-                            f"Verification of {package} in {fix_version} failed: {e}. "
-                            f"Dependency: {dep_component}, issue {dep_issue_key}, "
-                            f"Fixed in Build: {fixed_in_build}."
-                        ),
-                        (
-                            "Please verify the existing builds and whether any already contains "
-                            "the fixed dependency before proceeding with another rebuild."
-                        ),
-                    )
-                    return comment_result()
-
-            try:
-                in_buildroot = await check_build_in_buildroot(
-                    state.target_branch,
-                    dep_component,
-                    fixed_dep_build.nevr,
-                    fix_version=fix_version,
-                )
-            except InvalidDependencyDataError as e:
-                logger.warning(f"Mismatched dependency metadata for {dep_component}: {e}")
-                _request_clarification(
-                    state,
-                    (f"Buildroot check for {dep_component} found mismatched metadata: {e}"),
-                    (
-                        f"Brew returned build metadata naming a different package than "
-                        f"expected ({dep_component}). Manual verification required."
-                    ),
-                )
-                return comment_result()
-            except TransientInfrastructureError:
-                logger.warning("Transient Brew buildroot failure for %s; retrying", dep_component)
-                raise
-            except Exception as e:
-                logger.exception("Brew buildroot check failed for %s (%s)", dep_component, fixed_in_build)
-                _request_clarification(
-                    state,
-                    (
-                        f"Could not check the {state.target_branch} buildroot for dependency "
-                        f"{dep_component} (issue {dep_issue_key}, Fixed in Build: "
-                        f"{fixed_in_build}): {e}"
-                    ),
-                    (
-                        "Please verify the dependency build metadata and its buildroot availability "
-                        "before proceeding with a rebuild."
-                    ),
-                )
-                return comment_result()
-
-            if in_buildroot:
-                return "consolidate_rebuild_siblings"
-
-            logger.info(
-                f"Dependency {dep_component} ({fixed_in_build}) not in "
-                f"{state.target_branch} buildroot — postponing {state.jira_issue}"
-            )
-            state.triage_result = OutputSchema(
-                resolution=Resolution.POSTPONED_DEPENDENCY,
-                confidence=state.triage_result.confidence,
-                data=PostponedData(
-                    summary=(
-                        f"Rebuild of {data.package} waiting for {dep_component} "
-                        f"({fixed_in_build}) to land in {state.target_branch} buildroot"
-                    ),
-                    pending_issues=[dep_issue_key],
-                    jira_issue=state.jira_issue,
-                    blocker_references=[dep_issue_key],
-                    package=data.package,
-                    fix_version=data.fix_version,
-                    cve_id=data.cve_id,
-                    dependency_issue=dep_issue_key,
-                    dependency_component=dep_component,
-                ),
-            )
-            return comment_result()
+            return apply_rebuild_buildroot(state, await read_rebuild_buildroot(state, gateway_tools))
 
         async def consolidate_rebuild_siblings(state):
             """Find and analyze sibling issues that can share a single rebuild MR."""

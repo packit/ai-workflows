@@ -95,15 +95,6 @@ def is_sustaining_issue(labels: list[str] | set[str] | None) -> bool:
 class RedisQueues(Enum):
     """Constants for Redis queue names used by Ymir agents"""
 
-    # Retained for inspecting and transferring the retired input queues.
-    TRIAGE_QUEUE = "triage_queue"
-    TRIAGE_QUEUE_TODO = "triage_queue_todo"
-    # Sustaining-bucket twin of the triage queues. A separate list family keeps
-    # the two deployment pools (and their Vertex billing) from consuming each
-    # other's work; the source queue itself is the bucket signal, so retries
-    # replay into the same family without carrying any extra state.
-    TRIAGE_QUEUE_SUSTAINING = "triage_queue_sustaining"
-    TRIAGE_QUEUE_SUSTAINING_TODO = "triage_queue_sustaining_todo"
     REBASE_QUEUE_C9S = "rebase_queue_c9s"
     REBASE_QUEUE_C10S = "rebase_queue_c10s"
     BACKPORT_QUEUE_C9S = "backport_queue_c9s"

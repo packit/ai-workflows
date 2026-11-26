@@ -44,12 +44,7 @@ from ymir.common.models import (
     RebaseOutputSchema,
     Task,
 )
-from ymir.common.temporal_triage import (
-    TriageIntent,
-    connect_triage_ingress,
-    submit_triage_intent,
-    temporal_triage_accepts_requests,
-)
+from ymir.common.temporal_triage import TriageIntent, connect_triage_ingress, submit_triage_intent
 from ymir.common.version_utils import construct_internal_branch_name, parse_rhel_version
 
 logger = logging.getLogger(__name__)
@@ -609,7 +604,7 @@ class JiraIssueFetcher:
             raise
 
     async def submit_temporal_issues(self, issues: list[dict[str, Any]]) -> int | None:
-        if not issues or not temporal_triage_accepts_requests():
+        if not issues:
             return 0
 
         async with redis_client(self.redis_url) as redis_conn:

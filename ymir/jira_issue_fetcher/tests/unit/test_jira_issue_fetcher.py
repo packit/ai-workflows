@@ -87,8 +87,7 @@ def create_async_mock_return_value(value):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", WORKFLOW_LOCK_PREFIXES)
-async def test_active_workflow_lock_preserves_jira_triggers(fetcher, monkeypatch, mock_redis_context, prefix):
-    monkeypatch.setenv("TEMPORAL_TRIAGE_ADMISSIONS", "true")
+async def test_active_workflow_lock_preserves_jira_triggers(fetcher, mock_redis_context, prefix):
     redis_conn, _ = mock_redis_context
 
     async def scan_iter(*, match, count):
@@ -112,9 +111,8 @@ async def test_active_workflow_lock_preserves_jira_triggers(fetcher, monkeypatch
 
 @pytest.mark.asyncio
 async def test_lock_scan_failure_skips_temporal_submission_and_still_runs_consolidation(
-    fetcher, monkeypatch, mock_redis_context
+    fetcher, mock_redis_context
 ):
-    monkeypatch.setenv("TEMPORAL_TRIAGE_ADMISSIONS", "true")
     redis_conn, _ = mock_redis_context
     redis_conn.should_receive("scan_iter").and_raise(ConnectionError("Redis unavailable"))
     issues = [{"key": "RHEL-1", "fields": {"labels": [JiraLabels.TODO.value]}}]
@@ -731,8 +729,7 @@ async def test_process_consolidation_labels_skips_modular_next_issue(fetcher, mo
 
 
 @pytest.mark.asyncio
-async def test_fetcher_uses_temporal_for_all_eligible_issues(fetcher, monkeypatch, mock_redis_context):
-    monkeypatch.setenv("TEMPORAL_TRIAGE_ADMISSIONS", "true")
+async def test_fetcher_uses_temporal_for_all_eligible_issues(fetcher, mock_redis_context):
     fetcher.max_issues = 2
     client = object()
     submitted = []

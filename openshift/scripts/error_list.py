@@ -29,8 +29,11 @@ Usage:
 
 By default, entries whose Jira issue is no longer open (status category
 "Done") are hidden. Statuses are looked up through the MCP gateway deployment,
-so Jira credentials stay in the cluster. If the lookup fails, a warning is
-printed and nothing is hidden. Pass `--include-closed` to skip the lookup.
+so Jira credentials stay in the cluster. The same lookup also fetches each
+issue's RHEL component (the Jira `components` field), which is shown next to
+the issue key. If the lookup fails, a warning is printed and nothing is
+hidden and no components are shown. Pass `--include-closed` to skip the
+lookup.
 
 Read-only: it never mutates the queue.
 """
@@ -50,9 +53,9 @@ REASON_FIELDS = ("details", "error", "message", "status", "traceback", "reason",
 ISSUE_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")
 
 # Run in the gateway so Jira credentials stay in the cluster. Receives the issue
-# keys as a JSON list in sys.argv[1] and prints {key: status_category_key}.
+# keys as a JSON list in sys.argv[1] and prints {key: {status, components}}.
 # Keys Jira can't resolve (deleted, no permission) are simply absent.
-_FETCH_STATUS_CATEGORIES_PYTHON = """
+_FETCH_ISSUE_INFO_PYTHON = """
 import json
 import os
 import sys
@@ -68,15 +71,17 @@ result = {}
 for i in range(0, len(keys), 100):
     response = requests.post(
         url,
-        json={"issueIdsOrKeys": keys[i : i + 100], "fields": ["status"]},
+        json={"issueIdsOrKeys": keys[i : i + 100], "fields": ["status", "components"]},
         headers=headers,
         timeout=60,
     )
     response.raise_for_status()
     for issue in response.json().get("issues", []):
-        category = (((issue.get("fields") or {}).get("status") or {}).get("statusCategory") or {}).get("key")
-        if category:
-            result[issue["key"]] = category
+        fields = issue.get("fields") or {}
+        category = ((fields.get("status") or {}).get("statusCategory") or {}).get("key")
+        components = [c.get("name") for c in (fields.get("components") or []) if c.get("name")]
+        if category or components:
+            result[issue["key"]] = {"status": category, "components": components}
 print(json.dumps(result))
 """
 
@@ -125,22 +130,22 @@ def fetch_via_oc(queue: str, deployment: str) -> str:
     return stdout
 
 
-def fetch_status_categories(keys: list[str], deployment: str) -> dict[str, str] | None:
-    """Return {issue_key: status_category_key} via the gateway, or None on failure."""
+def fetch_issue_info(keys: list[str], deployment: str) -> dict[str, dict] | None:
+    """Return {issue_key: {status, components}} via the gateway, or None on failure."""
     if not keys:
         return {}
     cmd = ["oc", "exec", "-i", f"deployment/{deployment}", "--", "python3", "-", json.dumps(keys)]
     try:
         proc = subprocess.run(  # noqa: S603
-            cmd, input=_FETCH_STATUS_CATEGORIES_PYTHON.encode(), capture_output=True, timeout=120
+            cmd, input=_FETCH_ISSUE_INFO_PYTHON.encode(), capture_output=True, timeout=120
         )
     except (OSError, subprocess.TimeoutExpired) as e:
-        print(f"warning: could not query Jira issue statuses ({e}); showing all entries.", file=sys.stderr)
+        print(f"warning: could not query Jira issue info ({e}); showing all entries.", file=sys.stderr)
         return None
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
         print(
-            f"warning: Jira status lookup via {deployment} failed (exit {proc.returncode}): {stderr}; "
+            f"warning: Jira info lookup via {deployment} failed (exit {proc.returncode}): {stderr}; "
             "showing all entries.",
             file=sys.stderr,
         )
@@ -148,17 +153,22 @@ def fetch_status_categories(keys: list[str], deployment: str) -> dict[str, str] 
     try:
         result = json.loads(proc.stdout.decode("utf-8", errors="replace"))
     except json.JSONDecodeError:
-        print("warning: unexpected Jira status lookup output; showing all entries.", file=sys.stderr)
+        print("warning: unexpected Jira info lookup output; showing all entries.", file=sys.stderr)
         return None
     return result if isinstance(result, dict) else None
 
 
-def drop_closed(entries: list[dict], categories: dict[str, str]) -> tuple[list[dict], list[dict]]:
+def drop_closed(entries: list[dict], info: dict[str, dict]) -> tuple[list[dict], list[dict]]:
     """Split entries into (kept, closed). Issues with unknown status are kept."""
     kept, closed = [], []
     for e in entries:
-        (closed if categories.get(e["issue"]) == "done" else kept).append(e)
+        (closed if (info.get(e["issue"]) or {}).get("status") == "done" else kept).append(e)
     return kept, closed
+
+
+def _component_str(components: list[str] | None) -> str:
+    """Render an issue's components, or '-' when unknown (lookup skipped/failed)."""
+    return ", ".join(components) if components else "-"
 
 
 def _unescape_rediscli(s: str) -> str:
@@ -375,9 +385,11 @@ def main() -> None:
     closed: list[dict] = []
     if not args.include_closed:
         keys = sorted({e["issue"] for e in entries if ISSUE_KEY_RE.fullmatch(e["issue"])})
-        categories = fetch_status_categories(keys, args.jira_deployment)
-        if categories is not None:
-            entries, closed = drop_closed(entries, categories)
+        info = fetch_issue_info(keys, args.jira_deployment)
+        if info is not None:
+            entries, closed = drop_closed(entries, info)
+            for e in entries:
+                e["components"] = (info.get(e["issue"]) or {}).get("components")
     total = len(entries)
     parsed = sum(1 for e in entries if e["parsed"])
     by_sig = Counter(signature(e["reason"]) for e in entries)
@@ -409,7 +421,8 @@ def main() -> None:
     for issue, reasons in sorted(grouped.items(), key=lambda kv: -sum(kv[1].values())):
         n = sum(reasons.values())
         tag = f" (x{n})" if n > 1 else ""
-        print(f"  {issue:<{width}}{tag}  {reasons.most_common(1)[0][0][:90]}")
+        component = _component_str(next((e.get("components") for e in entries if e["issue"] == issue), None))
+        print(f"  {issue:<{width}}{tag}  [{component}]  {reasons.most_common(1)[0][0][:90]}")
     print("\nBy error type:")
     for sig, n in by_sig.most_common():
         print(f"  {n:>3}x  {sig}")
@@ -426,7 +439,11 @@ def main() -> None:
             else:
                 id_str, status = f"id={e['error_id']}", "non-requeueable"
             ts = e["timestamp"] or "-"
-            print(f"  [{id_str:<10}] [{status:<15}] {ts}  {e['issue']:<{width}}  {e['reason'][:80]}")
+            component = _component_str(e.get("components"))
+            print(
+                f"  [{id_str:<10}] [{status:<15}] {ts}  {e['issue']:<{width}}  [{component}]  "
+                f"{e['reason'][:80]}"
+            )
 
 
 if __name__ == "__main__":

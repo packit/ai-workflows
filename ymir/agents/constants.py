@@ -1,5 +1,6 @@
 import os
 import re
+from dataclasses import dataclass, field
 from string import Template
 from urllib.parse import quote
 
@@ -106,6 +107,30 @@ def format_zstream_branch_note(note: str | None, warning: str | None = None) -> 
     return result
 
 
+# mr_description_footer() emits "---\n\n<MR_FOOTER_MARKER>..."; use this to
+# split that footer back off an existing MR body. Keep in sync with the footer
+# built by mr_description_footer().
+MR_FOOTER_MARKER = "> **⚠️ AI-Generated MR**"
+_MR_FOOTER_RE = re.compile(
+    r"\n---\s*\n(?=" + re.escape(MR_FOOTER_MARKER) + r")"
+)
+
+# Issue keys referenced anywhere in an MR body (used to rebuild the footer's
+# trace links when an existing description is extended).
+_JIRA_ISSUE_KEY_RE = re.compile(r"\bRHEL-\d+\b")
+
+
+def strip_mr_footer(text: str) -> str:
+    """Remove the trailing AI-generated MR footer built by mr_description_footer().
+
+    Use when extending or embedding an existing MR description so the footer
+    can be rebuilt (e.g. with an updated issue list) instead of duplicated.
+    """
+    if not text:
+        return text
+    return _MR_FOOTER_RE.split(text)[0].rstrip()
+
+
 def mr_description_footer(
     package: str,
     jira_issues: str | list[str] | None = None,
@@ -125,7 +150,7 @@ def mr_description_footer(
     return (
         traces + "---\n"  # noqa: S608
         "\n"
-        "> **⚠️ AI-Generated MR**: Created by Ymir AI assistant. AI may make mistakes, "
+        f"{MR_FOOTER_MARKER}: Created by Ymir AI assistant. AI may make mistakes, "
         "select incorrect patches, or miss dependencies. **Carefully review the changes. "
         "Human RHEL maintainer needs to approve this contribution before merging.**\n"
         ">\n"
@@ -174,3 +199,34 @@ def mr_description_footer(
         "Your feedback helps us continuously improve Ymir's capabilities and "
         "deliver better results.\n"
     )
+
+
+@dataclass
+class MrDescription:
+    """An MR description split into its footer-free body and referenced issues.
+
+    The single owner of the parse/extend/render cycle for descriptions that
+    Ymir rewrites: ``parse()`` strips the AI footer from an existing MR body,
+    ``extend()`` appends new sections and issues, and ``render()`` rebuilds
+    the footer with the union of the issues. The footer format itself lives
+    in ``mr_description_footer()``.
+    """
+
+    body: str = ""
+    issues: list[str] = field(default_factory=list)
+
+    @classmethod
+    def parse(cls, raw: str) -> "MrDescription":
+        """Split an existing MR description into body and referenced issues."""
+        raw = raw or ""
+        return cls(strip_mr_footer(raw), list(dict.fromkeys(_JIRA_ISSUE_KEY_RE.findall(raw))))
+
+    def extend(self, additions: str, new_issues: list[str]) -> None:
+        """Append new sections and merge their issue keys, preserving order."""
+        if additions.strip():
+            self.body += ("\n\n---\n\n" if self.body else "") + additions.rstrip()
+        self.issues = list(dict.fromkeys([*self.issues, *new_issues]))
+
+    def render(self, package: str, *, trace_url: str | None = None) -> str:
+        """Rebuild the full description with a footer covering every issue."""
+        return self.body + "\n\n" + mr_description_footer(package, self.issues, trace_url=trace_url)

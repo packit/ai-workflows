@@ -1,7 +1,8 @@
+import json
 import logging
-import xml.etree.ElementTree as ET
 from urllib.parse import quote as urlquote
 from urllib.parse import urlparse
+from xml.etree.ElementTree import ParseError
 
 import aiohttp
 from beeai_framework.context import RunContext
@@ -11,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from ymir.common.constants import AIOHTTP_TIMEOUT, YMIR_USER_AGENT
 from ymir.common.http_utils import aiohttp_get_with_retries
-from ymir.common.junit import testcase_status
+from ymir.common.junit import JunitStreamParser, JunitSuite
 from ymir.tools.base import CloneableTool as Tool
 
 TESTING_FARM_ARTIFACTS_URL = "https://artifacts.osci.redhat.com/testing-farm"
@@ -84,22 +85,26 @@ class FetchGreenWaveTool(Tool[FetchGreenWaveInput, ToolRunOptions, StringToolOut
             return StringToolOutput(result=f"Error fetching GreenWave gating status: {e}")
 
 
-def _summarize_results_xml(content: str) -> str | None:
-    """Condense a JUnit results file to one line per testcase. The raw file can be megabytes of
-    system-out, which would flood the agent's context. Returns None if the content isn't parseable XML."""
-    try:
-        root = ET.fromstring(content)  # noqa: S314 -- same parser as the MR agent's results.xml handling
-    except ET.ParseError:
-        return None
-    lines = []
-    for suite in root.iter("testsuite"):
-        cases = suite.findall("testcase")
-        lines.append(f"Testsuite {suite.get('name')}: {len(cases)} testcases")
-        for case in cases:
-            status, message = testcase_status(case)
-            line = f"  [{status}] {case.get('name')}"
-            lines.append(f"{line}: {message}" if message else line)
-    return "\n".join(lines) if lines else None
+def _suites_as_json(suites: list[JunitSuite]) -> str:
+    """Compact JSON of every testcase's name and status. The message is included for failures only.
+    system-out is left out, since it is most of the file's size."""
+    payload = {
+        "suites": [
+            {
+                "name": suite.name,
+                "testcases": [
+                    {
+                        "name": case.name,
+                        "status": case.status,
+                        **({"message": case.message} if case.message else {}),
+                    }
+                    for case in suite.testcases
+                ],
+            }
+            for suite in suites
+        ]
+    }
+    return json.dumps(payload, separators=(",", ":"))
 
 
 class FetchTestingFarmResultsInput(BaseModel):
@@ -125,6 +130,7 @@ class FetchTestingFarmResultsTool(Tool[FetchTestingFarmResultsInput, ToolRunOpti
         "Given a base artifact URL (e.g. from a GreenWave NEEDS_INSPECTION/FAILED/WAIVED result "
         "or from a GitLab MR pipeline job), retrieves the results-junit.xml file which lists "
         "each individual test case and its outcome (passed, failed, error). "
+        'Returns JSON: {"suites": [{"name", "testcases": [{"name", "status", "message" (failures only)}]}]}. '
         "Use this to find out which specific tests failed inside a tier* job."
     )
     input_schema = FetchTestingFarmResultsInput  # type: ignore
@@ -165,18 +171,15 @@ class FetchTestingFarmResultsTool(Tool[FetchTestingFarmResultsInput, ToolRunOpti
                 try:
                     async with aiohttp_get_with_retries(session, url) as response:
                         if response.status == 200:
-                            # Limit reading to 10MB to prevent OOM on large files. StreamReader.read(n)
-                            # returns only the first buffered chunk (~8KB), so read chunks up to the cap.
-                            max_bytes = 10 * 1024 * 1024
-                            content_bytes = bytearray()
+                            # Parse as the body streams in, so the file is never held in memory whole.
+                            # iter_chunked, not read(n): read(n) returns only the first buffered chunk.
+                            parser = JunitStreamParser()
                             async for chunk in response.content.iter_chunked(64 * 1024):
-                                content_bytes.extend(chunk)
-                                if len(content_bytes) >= max_bytes:
-                                    break
-                            content = bytes(content_bytes[:max_bytes]).decode("utf-8", errors="replace")
-                            summary = _summarize_results_xml(content)
-                            return StringToolOutput(result=summary if summary is not None else content)
+                                parser.feed(chunk)
+                            return StringToolOutput(result=_suites_as_json(parser.close()))
                         logger.warning("Got HTTP %d for %s", response.status, url)
+                except ParseError as e:
+                    logger.warning("Not a JUnit results file: %s (%s)", url, e)
                 except Exception as e:
                     logger.warning("Error fetching %s: %s", url, e)
 

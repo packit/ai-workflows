@@ -960,7 +960,7 @@ async def test_fetch_gating_job_test_files_saves_results_and_failed_logs_locally
     }
     requested = []
 
-    async def _fake_download(session, url):
+    async def _fake_download(session, url, max_bytes=None):
         requested.append(url)
         return bodies.get(url)
 
@@ -998,7 +998,7 @@ async def test_fetch_gating_job_test_files_caps_logs_per_job(monkeypatch, tmp_pa
         f"{_TF_ARTIFACTS}/error/journal.txt": b"JOURNAL",
     }
 
-    async def _fake_download(session, url):
+    async def _fake_download(session, url, max_bytes=None):
         return bodies.get(url)
 
     async def _fake_run_tool(name, available_tools=None, **kwargs):

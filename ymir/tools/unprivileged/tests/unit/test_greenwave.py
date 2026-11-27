@@ -1,3 +1,4 @@
+import json
 from contextlib import asynccontextmanager
 
 import pytest
@@ -25,7 +26,11 @@ class _StreamedBody:
 
 @pytest.mark.asyncio
 async def test_fetch_returns_whole_results_xml_when_body_arrives_in_chunks():
-    chunks = [b"<testsuites>" + b"a" * 8000, b"b" * 5000 + b"</testsuites>"]
+    # The late testcase sits past the first 8KB chunk, so reading only one chunk would miss it
+    chunks = [
+        b'<testsuites><testsuite name="/p"><testcase name="/early"><system-out>' + b"a" * 8000,
+        b"</system-out></testcase>" + b'<testcase name="/late"/></testsuite></testsuites>',
+    ]
     response = flexmock(status=200, content=_StreamedBody(chunks))
 
     @asynccontextmanager
@@ -37,11 +42,12 @@ async def test_fetch_returns_whole_results_xml_when_body_arrives_in_chunks():
     tool = FetchTestingFarmResultsTool()
     result = await tool.run(input=FetchTestingFarmResultsInput(artifact_url=ARTIFACT_URL))
 
-    assert result.result == b"".join(chunks).decode("utf-8")
+    names = [case["name"] for case in json.loads(result.result)["suites"][0]["testcases"]]
+    assert names == ["/early", "/late"]
 
 
 @pytest.mark.asyncio
-async def test_fetch_summarizes_junit_xml_to_one_line_per_testcase(monkeypatch):
+async def test_fetch_returns_compact_json_of_every_testcase_without_system_out(monkeypatch):
     junit = (
         '<testsuites><testsuite name="/plans/all">'
         '<testcase name="/Security/CVE-2026-1"><system-out>' + "noise" * 5000 + "</system-out></testcase>"
@@ -61,9 +67,65 @@ async def test_fetch_summarizes_junit_xml_to_one_line_per_testcase(monkeypatch):
         input=FetchTestingFarmResultsInput(artifact_url=ARTIFACT_URL)
     )
 
-    assert result.result == (
-        "Testsuite /plans/all: 3 testcases\n"
-        "  [passed] /Security/CVE-2026-1\n"
-        "  [failed] /Regression/bz1: assert 1 == 2\n"
-        "  [error] /Smoke/x"
+    assert json.loads(result.result) == {
+        "suites": [
+            {
+                "name": "/plans/all",
+                "testcases": [
+                    {"name": "/Security/CVE-2026-1", "status": "passed"},
+                    {"name": "/Regression/bz1", "status": "failed", "message": "assert 1 == 2"},
+                    {"name": "/Smoke/x", "status": "error"},
+                ],
+            }
+        ]
+    }
+    assert "noise" not in result.result
+
+
+@pytest.mark.asyncio
+async def test_fetch_reads_results_file_past_ten_megabytes_without_truncating(monkeypatch):
+    big_log = "x" * (6 * 1024 * 1024)
+    junit = (
+        '<testsuites><testsuite name="/plans/all">'
+        f'<testcase name="/first"><system-out>{big_log}</system-out></testcase>'
+        f'<testcase name="/second"><system-out>{big_log}</system-out></testcase>'
+        '<testcase name="/last"><failure message="late failure"/></testcase>'
+        "</testsuite></testsuites>"
+    ).encode()
+    chunks = [junit[i : i + 64 * 1024] for i in range(0, len(junit), 64 * 1024)]
+    response = flexmock(status=200, content=_StreamedBody(chunks))
+
+    @asynccontextmanager
+    async def fake_get(session, url, **kwargs):
+        yield response
+
+    flexmock(greenwave_mod).should_receive("aiohttp_get_with_retries").replace_with(fake_get)
+
+    result = await FetchTestingFarmResultsTool().run(
+        input=FetchTestingFarmResultsInput(artifact_url=ARTIFACT_URL)
     )
+
+    names = [case["name"] for case in json.loads(result.result)["suites"][0]["testcases"]]
+    assert names == ["/first", "/second", "/last"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_keeps_full_failure_message(monkeypatch):
+    message = "Traceback line " * 100
+    junit = (
+        f'<testsuites><testsuite name="/p"><testcase name="/a"><failure message="{message}"/></testcase>'
+        "</testsuite></testsuites>"
+    )
+    response = flexmock(status=200, content=_StreamedBody([junit.encode()]))
+
+    @asynccontextmanager
+    async def fake_get(session, url, **kwargs):
+        yield response
+
+    flexmock(greenwave_mod).should_receive("aiohttp_get_with_retries").replace_with(fake_get)
+
+    result = await FetchTestingFarmResultsTool().run(
+        input=FetchTestingFarmResultsInput(artifact_url=ARTIFACT_URL)
+    )
+
+    assert json.loads(result.result)["suites"][0]["testcases"][0]["message"] == message.strip()

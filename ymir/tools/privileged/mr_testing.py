@@ -21,16 +21,16 @@ see that function's docstring for what remains unported.
 import json
 import logging
 import re
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+from xml.etree.ElementTree import ParseError
 
 from beeai_framework.context import RunContext
 from beeai_framework.emitter import Emitter
 from beeai_framework.tools import JSONToolOutput, StringToolOutput, ToolError, ToolRunOptions
 from pydantic import BaseModel, Field
 
-from ymir.common.junit import testcase_status
+from ymir.common.junit import parse_junit_text
 from ymir.tools.base import CloneableTool as Tool
 
 logger = logging.getLogger(__name__)
@@ -445,17 +445,16 @@ def count_testsuite_results(results_xml: str) -> dict[str, dict[str, int]]:
     testsuite name (the tmt plan, e.g. ``/plans/all``). Unparseable XML yields
     an empty dict, so the anewa table is left as it was."""
     try:
-        root = ET.fromstring(results_xml)  # noqa: S314 -- same parser as the agent's _failed_test_log_urls
-    except ET.ParseError:
+        suites = parse_junit_text(results_xml)
+    except ParseError:
         logger.warning("Could not parse results.xml to count per-plan results")
         return {}
     counts: dict[str, dict[str, int]] = {}
-    for suite in root.iter("testsuite"):
+    for suite in suites:
         per_suite = dict.fromkeys(_COUNT_LABEL_ORDER, 0)
-        for case in suite.findall("testcase"):
-            status, _ = testcase_status(case)
-            per_suite[_COUNT_KEY_BY_STATUS[status]] += 1
-        counts[suite.get("name") or ""] = per_suite
+        for case in suite.testcases:
+            per_suite[_COUNT_KEY_BY_STATUS[case.status]] += 1
+        counts[suite.name] = per_suite
     return counts
 
 

@@ -8,10 +8,10 @@ import shutil
 import sys
 import tempfile
 import traceback
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
+from xml.etree.ElementTree import ParseError
 
 import aiohttp
 from beeai_framework.agents.requirement.requirements.conditional import (
@@ -40,6 +40,7 @@ from ymir.common.base_utils import fix_await, install_shutdown_handler, redis_cl
 from ymir.common.constants import AIOHTTP_TIMEOUT, YMIR_USER_AGENT, RedisQueues
 from ymir.common.cve import extract_cve_ids
 from ymir.common.http_utils import aiohttp_get_with_retries
+from ymir.common.junit import parse_junit_text
 from ymir.common.logging_setup import configure_logging, get_trajectory_writeable
 from ymir.common.models import ErrorData, ErrorListEntry, Task
 from ymir.common.utils import init_sentry
@@ -352,8 +353,10 @@ def _is_test_artifacts_url(url: str) -> bool:
     return parsed.netloc == TEST_ARTIFACTS_HOST and parsed.scheme in ("http", "https")
 
 
-async def _download_bytes(session: aiohttp.ClientSession, url: str) -> bytes | None:
-    """GET url and return its body (capped at TEST_LOG_MAX_BYTES), or None on any failure."""
+async def _download_bytes(
+    session: aiohttp.ClientSession, url: str, max_bytes: int | None = TEST_LOG_MAX_BYTES
+) -> bytes | None:
+    """GET url and return its body (capped at max_bytes, None for no cap), or None on any failure."""
     try:
         async with aiohttp_get_with_retries(session, url) as response:
             if response.status != 200:
@@ -363,9 +366,9 @@ async def _download_bytes(session: aiohttp.ClientSession, url: str) -> bytes | N
             body = bytearray()
             async for chunk in response.content.iter_chunked(64 * 1024):
                 body.extend(chunk)
-                if len(body) >= TEST_LOG_MAX_BYTES:
+                if max_bytes is not None and len(body) >= max_bytes:
                     break
-            return bytes(body[:TEST_LOG_MAX_BYTES])
+            return bytes(body[:max_bytes])
     except (aiohttp.ClientError, TimeoutError) as e:
         logger.warning("Failed to download %s: %s", url, e)
         return None
@@ -390,9 +393,10 @@ async def _fetch_plan_counts(
 
 
 async def _download_results_xml(session: aiohttp.ClientSession, artifacts_url: str) -> str | None:
-    """Testing Farm names the JUnit results file differently depending on the run, so try both."""
+    """Testing Farm names the JUnit results file differently depending on the run, so try both.
+    Uncapped: a truncated file would lose the testcases after the cut."""
     for name in ("results-junit.xml", "results.xml"):
-        body = await _download_bytes(session, f"{artifacts_url.rstrip('/')}/{name}")
+        body = await _download_bytes(session, f"{artifacts_url.rstrip('/')}/{name}", max_bytes=None)
         if body is not None:
             return body.decode("utf-8", errors="replace")
     return None
@@ -401,17 +405,17 @@ async def _download_results_xml(session: aiohttp.ClientSession, artifacts_url: s
 def _failed_test_log_urls(results_xml: str) -> list[tuple[str, str]]:
     """(testcase name, log URL) for every log of each failed or errored testcase in a JUnit results file."""
     try:
-        root = ET.fromstring(results_xml)  # noqa: S314 -- same parser as compare_xunit.parse_xunit
-    except ET.ParseError as e:
+        suites = parse_junit_text(results_xml)
+    except ParseError as e:
         logger.warning("Failed to parse results.xml: %s", e)
         return []
 
     return [
-        (testcase.get("name", "unknown"), href)
-        for testcase in root.iter("testcase")
-        if testcase.find("failure") is not None or testcase.find("error") is not None
-        for log in testcase.findall(".//log")
-        if (href := log.get("href"))
+        (case.name, href)
+        for suite in suites
+        for case in suite.testcases
+        if case.status in ("failed", "error")
+        for href in case.log_urls
     ]
 
 

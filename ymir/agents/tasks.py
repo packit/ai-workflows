@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -946,6 +947,114 @@ async def open_update_merge_request(
     if mr.url and mr.is_new_mr and package:
         await request_mr_reviews(package, dist_git_branch, mr.url, available_tools)
     return mr.url, mr.is_new_mr
+
+
+async def find_open_rebuild_mrs(
+    package: str,
+    dist_git_branch: str,
+    available_tools: list[Tool],
+    dist_git_namespace: str | None = None,
+) -> list[dict[str, str]]:
+    """Return all open rebuild MRs for a package/branch.
+
+    A rebuild triggered by a newly filed Jira issue should extend an
+    already-open rebuild MR instead of opening a duplicate. MRs already
+    picked up by the MR consolidation agent are skipped.
+
+    Returns a list of dicts with ``url``, ``source_branch``, ``title`` and
+    ``description`` (oldest first), or an empty list when the lookup
+    succeeded but no reusable MR was found. Raises when the lookup itself
+    fails, letting callers distinguish "nothing to reuse" from "the check
+    could not run" (transient failures are retried at the Redis queue
+    level). When more than one MR is returned, the caller should ask for
+    clarification instead of silently picking one.
+    """
+    namespace = resolve_dist_git_namespace(dist_git_branch, dist_git_namespace)
+    project_path = f"redhat/{namespace}/rpms/{package}"
+    result = await run_tool(
+        "list_project_merge_requests",
+        project=project_path,
+        state="opened",
+        target_branch=dist_git_branch,
+        labels=["ymir_rebuild"],
+        order_by="created_at",
+        sort="asc",
+        available_tools=available_tools,
+    )
+
+    mrs = json.loads(result) if isinstance(result, str) else result
+    reusable = []
+    for mr in mrs or []:
+        if JiraLabels.MR_CONSOLIDATED.value in (mr.get("labels") or []):
+            continue
+        if not mr.get("source_branch"):
+            continue
+        reusable.append(
+            {
+                "url": mr.get("url", ""),
+                "source_branch": mr["source_branch"],
+                "title": mr.get("title", ""),
+                "description": mr.get("description", ""),
+            }
+        )
+    return reusable
+
+
+async def rebuild_mr_branch_commits(
+    local_clone: Path,
+    dist_git_branch: str,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Return an MR branch's merge-base with the dist-git branch and its commits.
+
+    The merge-base is the point where the update branch forked from the
+    dist-git branch; every commit after it was pushed to the MR. Each commit
+    is returned as ``(sha, full message)`` in chronological order.
+    """
+    base, _ = await check_subprocess(
+        ["git", "merge-base", "HEAD", dist_git_branch], cwd=local_clone
+    )
+    log, _ = await check_subprocess(
+        ["git", "log", "--reverse", "--format=%H%x1f%B%x1e", f"{base.strip()}..HEAD"],
+        cwd=local_clone,
+    )
+    commits = []
+    for record in log.split("\x1e"):
+        if not record.strip():
+            continue
+        sha, message = record.strip("\n").split("\x1f", 1)
+        commits.append((sha.strip(), message))
+    return base.strip(), commits
+
+
+async def reset_branch_to(local_clone: Path, commit: str) -> None:
+    """Hard-reset the current branch to *commit*.
+
+    Used to rebuild an MR branch from its merge-base so a reused rebuild MR
+    ends up with a single consolidated commit instead of layered rebuilds.
+    """
+    await check_subprocess(["git", "reset", "--hard", commit], cwd=local_clone)
+
+
+async def checkout_existing_mr_branch(
+    local_clone: Path,
+    fork_url: str,
+    source_branch: str,
+    available_tools: list[Tool],
+) -> None:
+    """Fetch an existing MR branch from the fork and check it out locally.
+
+    The fetch updates (or creates) the local branch so the reuse step can
+    inspect its commits and rewrite it as a single consolidated rebuild
+    before pushing back to the same branch.
+    """
+    await run_tool(
+        "fetch_branch",
+        repository=fork_url,
+        branch=source_branch,
+        clone_path=str(local_clone),
+        available_tools=available_tools,
+    )
+    await check_subprocess(["git", "checkout", source_branch], cwd=local_clone)
 
 
 async def comment_in_jira(

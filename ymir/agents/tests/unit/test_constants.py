@@ -1,7 +1,7 @@
 import pytest
 
 from ymir.agents import constants
-from ymir.agents.constants import mr_description_footer, trace_viewer_issue_url
+from ymir.agents.constants import MrDescription, mr_description_footer, trace_viewer_issue_url
 
 
 def test_trace_viewer_issue_url_uses_configured_viewer(monkeypatch):
@@ -91,3 +91,60 @@ def test_mr_footer_places_run_trace_before_standard_footer(monkeypatch):
     assert mr_description_footer("bash", trace_url=url) == (
         f"## Execution traces\n\n- [View this run's trace]({url})\n\n" + mr_description_footer("bash")
     )
+
+
+def test_mr_description_parse_strips_footer_and_extracts_issues():
+    body = "Rebase of RHEL-1 in RHEL-2 style, details for RHEL-1 again."
+    raw = body + "\n\n" + mr_description_footer("bash", "RHEL-1")
+
+    description = MrDescription.parse(raw)
+
+    assert description.body == body
+    assert description.issues == ["RHEL-1", "RHEL-2"]
+
+
+def test_mr_description_parse_handles_empty_and_footerless_text():
+    assert MrDescription.parse("").body == ""
+    assert MrDescription.parse("").issues == []
+    assert MrDescription.parse(None).body == ""  # type: ignore[arg-type]
+    assert MrDescription.parse("just a body").body == "just a body"
+
+
+def test_mr_description_extend_appends_sections_and_unions_issues():
+    description = MrDescription.parse(
+        "First rebuild for RHEL-1.\n\n" + mr_description_footer("bash", "RHEL-1")
+    )
+
+    description.extend("Second rebuild for RHEL-2.", ["RHEL-2", "RHEL-1"])
+
+    assert description.body == "First rebuild for RHEL-1.\n\n---\n\nSecond rebuild for RHEL-2."
+    assert description.issues == ["RHEL-1", "RHEL-2"]
+
+
+def test_mr_description_extend_skips_blank_additions():
+    description = MrDescription(body="body", issues=["RHEL-1"])
+
+    description.extend("   \n", ["RHEL-2"])
+
+    assert description.body == "body"
+    assert description.issues == ["RHEL-1", "RHEL-2"]
+
+
+def test_mr_description_render_round_trips_through_parse(monkeypatch):
+    monkeypatch.delenv("TRACE_VIEWER_URL", raising=False)
+    description = MrDescription.parse(
+        "First rebuild for RHEL-1.\n\n" + mr_description_footer("bash", "RHEL-1")
+    )
+    description.extend("Second rebuild for RHEL-2.", ["RHEL-2"])
+
+    rendered = description.render("bash")
+
+    expected = (
+        "First rebuild for RHEL-1.\n\n---\n\nSecond rebuild for RHEL-2.\n\n"
+        + mr_description_footer("bash", ["RHEL-1", "RHEL-2"])
+    )
+    assert rendered == expected
+    # The rendered description parses back to the same state.
+    reparsed = MrDescription.parse(rendered)
+    assert reparsed.body == description.body
+    assert reparsed.issues == description.issues

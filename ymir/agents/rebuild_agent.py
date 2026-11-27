@@ -14,6 +14,7 @@ import ymir.agents.tasks as tasks
 from ymir.agents.constants import (
     I_AM_YMIR,
     ZSTREAM_TARGET_LABEL,
+    MrDescription,
     format_jira_links_for_mr,
     format_zstream_branch_note,
     mr_description_footer,
@@ -42,7 +43,11 @@ from ymir.common.base_utils import (
 )
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.error_list import clear_resolved_errors
-from ymir.common.issue_lock import REBUILD_LOCK_KEY_PREFIX, issue_lock
+from ymir.common.issue_lock import (
+    REBUILD_LOCK_KEY_PREFIX,
+    issue_lock,
+    waiting_issue_lock,
+)
 from ymir.common.logging_setup import configure_logging, current_jira_issue
 from ymir.common.mock_repos import get_mock_local_tool_env
 from ymir.common.models import (
@@ -62,6 +67,224 @@ from ymir.common.version_utils import detect_modular_issue
 
 logger = logging.getLogger(__file__)
 redis_logger = logging.getLogger("agent.redis")
+
+
+class ExistingRebuildMrNotReusableError(RuntimeError):
+    """An open rebuild MR exists for the package/branch but could not be reused.
+
+    Raised when the MR's source branch cannot be fetched/checked out from the
+    fork. Retriable: transient fetch failures are re-queued; once retries are
+    exhausted, a clarification-needed warning is posted to Jira instead of
+    silently opening a duplicate MR.
+    """
+
+    def __init__(self, message: str, *, mr_url: str, source_branch: str):
+        self.mr_url = mr_url
+        self.source_branch = source_branch
+        super().__init__(message)
+
+
+def existing_mr_not_reusable_comment(error: ExistingRebuildMrNotReusableError) -> str:
+    """Clarification-needed warning posted when an existing MR cannot be reused."""
+    return (
+        "Ymir found an already-open rebuild MR for this package and branch "
+        f"({error.mr_url}, branch `{error.source_branch}`), but could not reuse it: {error}. "
+        "All retry attempts failed. Manual clarification is needed: please check the MR "
+        "and its branch, then either extend the MR manually or retrigger the rebuild "
+        "once the problem is resolved."
+    )
+
+
+class AmbiguousRebuildMrsError(RuntimeError):
+    """Multiple open rebuild MRs exist for the same package and branch.
+
+    Picking one silently could push rebuild commits to the wrong branch or
+    MR — possibly one a human created and is curating. Not retriable: a
+    clarification-needed warning is posted to Jira so a human can close the
+    extra MRs (or explain which one to extend) before retriggering.
+    """
+
+    def __init__(self, message: str, *, mrs: list[dict[str, str]]):
+        self.mrs = mrs
+        super().__init__(message)
+
+
+class RebuildMrLookupError(RuntimeError):
+    """The lookup for existing open rebuild MRs failed.
+
+    Retriable: the task is re-queued and the lookup re-run (transient
+    GitLab/gateway failures usually clear up); once the queue retry budget
+    is exhausted, a clarification-needed warning is posted to Jira instead
+    of proceeding without the duplicate-MR check (which could open a
+    duplicate MR or push to a branch that cannot be checked out later).
+    """
+
+
+def rebuild_mr_lookup_failed_comment(error: RebuildMrLookupError) -> str:
+    """Clarification-needed warning posted when the MR lookup keeps failing."""
+    return (
+        "Ymir could not look up already-open rebuild MRs for this package and "
+        f"branch: {error}. All retry attempts failed. Manual clarification is "
+        "needed: please check for already-open rebuild MRs for this package and "
+        "branch, then either extend one of them manually or retrigger the rebuild "
+        "once the problem is resolved."
+    )
+
+
+def ambiguous_rebuild_mrs_comment(error: AmbiguousRebuildMrsError) -> str:
+    """Clarification-needed warning posted when multiple rebuild MRs are open."""
+    listing = "\n".join(
+        f"- {mr['url']} (branch `{mr['source_branch']}`)" for mr in error.mrs
+    )
+    return (
+        "Ymir found multiple already-open rebuild MRs for this package and "
+        "branch, so it cannot tell which one to extend:\n"
+        f"{listing}\n\n"
+        "Manual clarification is needed: please close the obsolete MRs (or "
+        "otherwise reduce them to a single one), then retrigger the rebuild. "
+        "Ymir will then extend the remaining MR instead of opening a duplicate."
+    )
+
+
+class RebuildMrRewriteBlockedError(RuntimeError):
+    """The open rebuild MR cannot be rewritten into one consolidated commit.
+
+    Raised when the MR branch carries commits not created by Ymir (a
+    history rewrite would discard that work). Not retriable: a
+    clarification-needed warning is posted to Jira so a
+    human can decide what to do with the MR before
+    retriggering.
+    """
+
+    def __init__(self, message: str, *, mr_url: str, source_branch: str):
+        self.mr_url = mr_url
+        self.source_branch = source_branch
+        super().__init__(message)
+
+
+def rebuild_mr_rewrite_blocked_comment(error: RebuildMrRewriteBlockedError) -> str:
+    """Clarification-needed warning posted when the MR cannot be rewritten."""
+    return (
+        "Ymir found an already-open rebuild MR for this package and branch "
+        f"({error.mr_url}, branch `{error.source_branch}`) that cannot be "
+        f"extended with this issue: {error}\n\n"
+        "Manual clarification is needed: please review the MR and decide how to "
+        "include this issue (e.g. let the MR finish and retrigger this rebuild "
+        "afterwards, or rework the MR manually), then retrigger the rebuild."
+    )
+
+
+async def _find_existing_rebuild_mr(state, gateway_tools) -> dict[str, str] | None:
+    """Return the single open rebuild MR to reuse, or None when there is none.
+
+    Raises RebuildMrLookupError when the lookup itself fails (do not proceed
+    without the duplicate-MR check) and AmbiguousRebuildMrsError when more
+    than one open rebuild MR exists (picking one silently could push commits
+    to the wrong branch).
+    """
+    try:
+        existing_mrs = await tasks.find_open_rebuild_mrs(
+            package=state.package,
+            dist_git_branch=state.dist_git_branch,
+            available_tools=gateway_tools,
+            dist_git_namespace=state.dist_git_namespace,
+        )
+    except Exception as e:
+        raise RebuildMrLookupError(
+            f"Could not look up existing rebuild MRs for {state.package} "
+            f"on {state.dist_git_branch}: {e}"
+        ) from e
+
+    if not existing_mrs:
+        return None
+
+    if len(existing_mrs) > 1:
+        raise AmbiguousRebuildMrsError(
+            f"Found {len(existing_mrs)} open rebuild MRs for "
+            f"{state.package} on {state.dist_git_branch}: "
+            + ", ".join(mr["url"] for mr in existing_mrs),
+            mrs=existing_mrs,
+        )
+
+    return existing_mrs[0]
+
+
+async def _checkout_mr_branch_for_rewrite(
+    existing: dict[str, str], state, gateway_tools
+) -> str:
+    """Check out the MR branch, verify it can be safely rewritten, and reset it.
+
+    The branch is fetched from the shared fork, inspected (every commit must
+    carry the Ymir marker — the MR footer invites maintainers to push to the
+    branch, and a history rewrite would discard their work), then reset to
+    its merge-base with the dist-git branch so the normal flow regenerates a
+    single consolidated rebuild commit.
+
+    Returns the merge-base the branch was reset to. Raises
+    ExistingRebuildMrNotReusableError when the branch cannot be fetched or
+    inspected, and RebuildMrRewriteBlockedError when it carries commits not
+    created by Ymir.
+    """
+    try:
+        await tasks.checkout_existing_mr_branch(
+            local_clone=state.local_clone,
+            fork_url=state.fork_url,
+            source_branch=existing["source_branch"],
+            available_tools=gateway_tools,
+        )
+    except Exception as e:
+        # A duplicate MR must not be opened just because the existing one
+        # could not be checked out — fail retriable and fall back to a
+        # clarification warning, never to a silent duplicate.
+        raise ExistingRebuildMrNotReusableError(
+            f"Could not check out existing MR branch "
+            f"{existing['source_branch']}: {e}",
+            mr_url=existing["url"],
+            source_branch=existing["source_branch"],
+        ) from e
+
+    try:
+        base, mr_commits = await tasks.rebuild_mr_branch_commits(
+            local_clone=state.local_clone,
+            dist_git_branch=state.dist_git_branch,
+        )
+    except Exception as e:
+        raise ExistingRebuildMrNotReusableError(
+            f"Could not inspect the commits of existing MR branch "
+            f"{existing['source_branch']}: {e}",
+            mr_url=existing["url"],
+            source_branch=existing["source_branch"],
+        ) from e
+
+    for sha, message in mr_commits:
+        if I_AM_YMIR not in message:
+            raise RebuildMrRewriteBlockedError(
+                f"branch {existing['source_branch']} carries commit "
+                f"{sha[:12]} that was not created by Ymir — "
+                "rewriting the branch would discard that work",
+                mr_url=existing["url"],
+                source_branch=existing["source_branch"],
+            )
+
+    await tasks.reset_branch_to(state.local_clone, base)
+    return base
+
+
+def _fold_mr_issues_into_rebuild(existing: dict[str, str], state) -> list[str]:
+    """Carry the issues the existing MR already resolves as consolidated siblings.
+
+    The regenerated commit, changelog entry, and MR description then cover
+    them together with the new issue. Returns the folded issue keys.
+    """
+    old_issues = MrDescription.parse(existing["description"]).issues
+    known = {
+        state.jira_issue,
+        *(item.issue_key for item in state.consolidated_issues),
+    }
+    state.consolidated_issues.extend(
+        ConsolidatedIssue(issue_key=issue) for issue in old_issues if issue not in known
+    )
+    return old_issues
 
 
 async def _clear_rebuild_resolved_errors(
@@ -106,6 +329,7 @@ async def main() -> None:
         consolidated_issues: list[ConsolidatedIssue] = Field(default_factory=list)
         consolidation_summary: str | None = Field(default=None)
         side_tag: str | None = Field(default=None)
+        existing_mr: dict[str, str] | None = Field(default=None)
 
     async def run_workflow(
         package,
@@ -175,6 +399,38 @@ async def main() -> None:
                 )
                 local_tool_options["working_directory"] = state.local_clone
                 state.spec_name = tasks.find_spec(state.local_clone, state.package)
+                return "reuse_existing_mr"
+
+            async def reuse_existing_mr(state):
+                """Extend an already-open rebuild MR instead of opening a duplicate.
+
+                A Jira issue filed after the first rebuild MR was opened would
+                otherwise get its own branch and MR for the same package and
+                target branch. The MR is rewritten into a single consolidated
+                rebuild commit (one release bump, one changelog entry, one
+                build covering the old and new issues), matching what
+                triage-level consolidation produces.
+                """
+                existing = await _find_existing_rebuild_mr(state, gateway_tools)
+                if existing is None:
+                    return "update_release"
+
+                # A rerun of the same issue reuses its own MR via the
+                # open_merge_request 409 path; nothing to do here.
+                if existing["source_branch"] == state.update_branch:
+                    return "update_release"
+
+                await _checkout_mr_branch_for_rewrite(existing, state, gateway_tools)
+
+                state.existing_mr = existing
+                state.update_branch = existing["source_branch"]
+                old_issues = _fold_mr_issues_into_rebuild(existing, state)
+
+                logger.info(
+                    f"Reusing existing rebuild MR {existing['url']} "
+                    f"(branch {existing['source_branch']}) for {state.jira_issue}: "
+                    f"rewriting it as a single commit covering {old_issues}"
+                )
                 return "update_release"
 
             async def update_release(state):
@@ -355,6 +611,25 @@ async def main() -> None:
                         state.zstream_branch_created, state.zstream_branch_warning
                     )
 
+                    mr_body = (
+                        f"{state.log_result.description}\n\n"
+                        f"{dep_text}"
+                        f"{dep_issues_text}"
+                        f"{jira_links_text}"
+                        f"{side_tag_text}\n"
+                        f"{triage_details_text}"
+                        f"{consolidation_text}"
+                        f"\n\n{branch_note}"
+                    )
+                    # The reused MR keeps its title; the description is
+                    # regenerated because the single consolidated commit
+                    # (all_issues covers the old MR's issues too) replaces the
+                    # old content entirely.
+                    mr_title = (
+                        state.existing_mr["title"] if state.existing_mr else None
+                    ) or state.log_result.title
+                    mr_description = mr_body + mr_description_footer(state.package, all_issues)
+
                     (
                         state.merge_request_url,
                         state.merge_request_newly_created,
@@ -371,18 +646,8 @@ async def main() -> None:
                         fork_url=state.fork_url,
                         dist_git_branch=state.dist_git_branch,
                         update_branch=state.update_branch,
-                        mr_title=state.log_result.title,
-                        mr_description=(
-                            f"{state.log_result.description}\n\n"
-                            f"{dep_text}"
-                            f"{dep_issues_text}"
-                            f"{jira_links_text}"
-                            f"{side_tag_text}\n"
-                            f"{triage_details_text}"
-                            f"{consolidation_text}"
-                            f"\n\n{branch_note}"
-                            f"{mr_description_footer(state.package, all_issues)}"
-                        ),
+                        mr_title=mr_title,
+                        mr_description=mr_description,
                         available_tools=gateway_tools,
                         commit_only=dry_run,
                         allow_empty=is_empty_commit,
@@ -467,6 +732,7 @@ async def main() -> None:
 
             workflow.add_step("change_jira_status", change_jira_status)
             workflow.add_step("fork_and_prepare_dist_git", fork_and_prepare_dist_git)
+            workflow.add_step("reuse_existing_mr", reuse_existing_mr)
             workflow.add_step("update_release", update_release)
             workflow.add_step("stage_changes", stage_changes)
             workflow.add_step("run_log_agent", run_log_agent)
@@ -684,26 +950,35 @@ async def main() -> None:
 
             try:
                 with span_processor.start_transaction(rebuild_data.jira_issue, workflow="RebuildWorkflow"):
-                    state = await run_workflow(
-                        package=rebuild_data.package,
-                        dist_git_branch=dist_git_branch,
-                        jira_issue=rebuild_data.jira_issue,
-                        cve_id=rebuild_data.cve_id,
-                        fix_version=rebuild_data.fix_version,
-                        justification=rebuild_data.justification,
-                        triage_summary=rebuild_data.triage_summary,
-                        dependency_issue=rebuild_data.dependency_issue,
-                        dependency_component=rebuild_data.dependency_component,
-                        consolidated_issues=rebuild_data.consolidated_issues,
-                        consolidation_summary=rebuild_data.consolidation_summary,
-                        side_tag=rebuild_data.side_tag,
-                        user_triggered=user_triggered,
-                        redis_conn=redis,
-                        dist_git_namespace=dist_git_namespace,
-                        workspace_id=task.execution_id,
-                        is_modular_issue=_modular,
-                        defer_failure_comment=True,
-                    )
+                    # Serialize rebuilds per package/branch: two rebuild agents
+                    # running in parallel for the same package would race past
+                    # the existing-MR lookup and open duplicate MRs. The second
+                    # run waits here, then finds and extends the first run's MR.
+                    async with waiting_issue_lock(
+                        redis,
+                        f"{rebuild_data.package}:{dist_git_branch}",
+                        prefix="lock:rebuild-package:",
+                    ):
+                        state = await run_workflow(
+                            package=rebuild_data.package,
+                            dist_git_branch=dist_git_branch,
+                            jira_issue=rebuild_data.jira_issue,
+                            cve_id=rebuild_data.cve_id,
+                            fix_version=rebuild_data.fix_version,
+                            justification=rebuild_data.justification,
+                            triage_summary=rebuild_data.triage_summary,
+                            dependency_issue=rebuild_data.dependency_issue,
+                            dependency_component=rebuild_data.dependency_component,
+                            consolidated_issues=rebuild_data.consolidated_issues,
+                            consolidation_summary=rebuild_data.consolidation_summary,
+                            side_tag=rebuild_data.side_tag,
+                            user_triggered=user_triggered,
+                            redis_conn=redis,
+                            dist_git_namespace=dist_git_namespace,
+                            workspace_id=task.execution_id,
+                            is_modular_issue=_modular,
+                            defer_failure_comment=True,
+                        )
                     logger.info(
                         f"Rebuild processing completed for {rebuild_data.jira_issue}, "
                         f"success: {state.rebuild_success}"
@@ -716,6 +991,46 @@ async def main() -> None:
                     ErrorData(details=e.triage_details, jira_issue=rebuild_data.jira_issue),
                     comment_text=e.message,
                     retryable=False,
+                )
+            except RebuildMrLookupError as e:
+                logger.warning(
+                    f"Existing rebuild MR lookup failed for {rebuild_data.jira_issue}: {e}"
+                )
+                return await retry(
+                    task,
+                    ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),
+                    comment_text=rebuild_mr_lookup_failed_comment(e),
+                    retryable=True,
+                )
+            except AmbiguousRebuildMrsError as e:
+                logger.warning(
+                    f"Multiple open rebuild MRs for {rebuild_data.jira_issue}: {e}"
+                )
+                return await retry(
+                    task,
+                    ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),
+                    comment_text=ambiguous_rebuild_mrs_comment(e),
+                    retryable=False,
+                )
+            except RebuildMrRewriteBlockedError as e:
+                logger.warning(
+                    f"Existing rebuild MR cannot be rewritten for {rebuild_data.jira_issue}: {e}"
+                )
+                return await retry(
+                    task,
+                    ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),
+                    comment_text=rebuild_mr_rewrite_blocked_comment(e),
+                    retryable=False,
+                )
+            except ExistingRebuildMrNotReusableError as e:
+                logger.warning(
+                    f"Existing rebuild MR not reusable for {rebuild_data.jira_issue}: {e}"
+                )
+                return await retry(
+                    task,
+                    ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),
+                    comment_text=existing_mr_not_reusable_comment(e),
+                    retryable=True,
                 )
             except Exception as e:
                 error = "".join(traceback.format_exception(e))

@@ -78,19 +78,6 @@ def manual_branch_creation_comment(package: str, branch: str, primary_issue: str
     )
 
 
-class ManualBranchCreationRequired(FrameworkError):
-    """An existing task must wait for a maintainer to create its target branch."""
-
-    def __init__(self, package: str, branch: str, jira_issues: list[str]):
-        self.package = package
-        self.branch = branch
-        self.jira_issues = list(dict.fromkeys(jira_issues))
-        super().__init__(
-            manual_branch_creation_comment(package, branch, self.jira_issues[0]),
-            is_retryable=False,
-        )
-
-
 class ZstreamBranchPolicyRejected(FrameworkError):
     """A new z-stream branch was rejected by the dist-git check-in policy."""
 
@@ -152,47 +139,6 @@ def discard_policy_rejection_details(error: BaseException) -> None:
     if isinstance(additional_context, dict):
         additional_context.pop("user_message", None)
         additional_context.pop("raw_stderr", None)
-
-
-async def handle_manual_branch_creation_required(
-    error: ManualBranchCreationRequired,
-    *,
-    agent_type: str,
-    triaged_label: str,
-    dry_run: bool,
-    user_triggered: bool,
-    primary_comment: str | None = None,
-) -> None:
-    """Hold a queued group without treating the maintainer policy as a failed task."""
-    if dry_run:
-        logger.info("[DRY-RUN] %s", error)
-        return
-    # Keep the primary's in-progress marker until every sibling is held.
-    for issue in [*error.jira_issues[1:], error.jira_issues[0]]:
-        await set_jira_labels(
-            jira_issue=issue,
-            labels_to_add=[triaged_label, JiraLabels.MANUAL_BRANCH_NEEDED.value],
-            labels_to_remove=[JiraLabels.TRIAGE_IN_PROGRESS.value],
-            user_triggered=user_triggered,
-            critical=True,
-        )
-    try:
-        async with mcp_tools(os.environ["MCP_GATEWAY_URL"]) as gateway_tools:
-            for issue in error.jira_issues:
-                try:
-                    await comment_in_jira(
-                        jira_issue=issue,
-                        agent_type=agent_type,
-                        comment_text=primary_comment
-                        if issue == error.jira_issues[0] and primary_comment
-                        else str(error),
-                        available_tools=gateway_tools,
-                        user_triggered=user_triggered,
-                    )
-                except Exception:
-                    logger.warning("Could not post manual branch hold comment on %s", issue, exc_info=True)
-    except Exception:
-        logger.warning("Could not connect to post manual branch hold comments", exc_info=True)
 
 
 async def _check_zstream_branch_consistency(

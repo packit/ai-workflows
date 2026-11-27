@@ -365,10 +365,6 @@ class RebaseData(BaseModel):
         default_factory=list,
         description="Sibling issues consolidated into this rebase task",
     )
-    consolidation_summary: str | None = Field(
-        default=None,
-        description="Summary of sibling consolidation analysis",
-    )
 
     @model_validator(mode="after")
     def validate_existing_build_evidence(self):

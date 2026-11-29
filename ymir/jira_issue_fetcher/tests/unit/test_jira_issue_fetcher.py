@@ -19,6 +19,7 @@ from ymir.common.models import (
     ErrorData,
     OpenEndedAnalysisData,
     RebaseData,
+    ReproducerInputSchema,
     Task,
 )
 from ymir.jira_issue_fetcher.jira_issue_fetcher import JiraIssueFetcher
@@ -188,7 +189,15 @@ async def test_search_issues_single_page(fetcher):
         json_data={
             "jql": 'filter = "Jotnar_1000_packages"',
             "maxResults": 500,
-            "fields": ["key", "labels", "components", "customfield_10669", "fixVersions", "updated"],
+            "fields": [
+                "key",
+                "summary",
+                "labels",
+                "components",
+                "customfield_10669",
+                "fixVersions",
+                "updated",
+            ],
         },
     ).and_return(
         {
@@ -2315,5 +2324,356 @@ async def test_push_issues_to_queue_accepts_matching_sustaining_bucket(
     flexmock(fetcher).should_receive("_get_existing_issue_keys").and_return(
         create_async_mock_return_value(set())
     )
+
+    assert await fetcher.push_issues_to_queue(issues) == 1
+
+
+# ============================================================================
+# ymir_todo_reproducer trigger
+# ============================================================================
+
+_REPRODUCER_LOCK_TTL_MS = 20 * 60 * 1000
+
+
+def _reproducer_issue(key, **fields):
+    fields.setdefault("labels", [JiraLabels.TRIAGED_REBASE.value, JiraLabels.TODO_REPRODUCER.value])
+    fields.setdefault("customfield_10669", "bind")
+    return {"key": key, "fields": fields}
+
+
+def _no_queued_issues(fetcher, existing=(), pending=()):
+    flexmock(fetcher).should_receive("_get_existing_issue_keys").and_return(
+        create_async_mock_return_value(set(existing))
+    )
+    flexmock(fetcher).should_receive("_get_pending_issue_keys").and_return(
+        create_async_mock_return_value(set(pending))
+    )
+
+
+def _lock_calls(mock_redis, acquired=True):
+    calls = []
+
+    async def _set(key, token, nx, px):
+        calls.append(("set", key, nx, px))
+        return acquired
+
+    async def _eval(script, numkeys, key, token):
+        calls.append(("release", key))
+        return 1
+
+    mock_redis.should_receive("set").replace_with(_set)
+    mock_redis.should_receive("eval").replace_with(_eval)
+    return calls
+
+
+def test_find_stale_in_flight_label_ignores_todo_reproducer(fetcher):
+    """ymir_todo_reproducer doesn't block stale in-flight label detection."""
+    issue = {"fields": {"updated": _STALE_UPDATED}}
+    result = fetcher._find_stale_in_flight_label(
+        issue,
+        [JiraLabels.TRIAGE_IN_PROGRESS.value, JiraLabels.TODO_REPRODUCER.value],
+    )
+    assert result == JiraLabels.TRIAGE_IN_PROGRESS.value
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_enqueues_user_triggered_task(fetcher, mock_redis_context):
+    """A trusted trigger is locked, pushed as user_triggered, and its label removed."""
+    mock_redis, _ = mock_redis_context
+    issues = [
+        _reproducer_issue(
+            "REPRO-1",
+            summary="CVE-2026-0001 bind: something bad happens",
+            fixVersions=[{"name": "rhel-9.8"}],
+        )
+    ]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").with_args(
+        "REPRO-1", label=JiraLabels.TODO_REPRODUCER.value
+    ).and_return(True).once()
+    lock_calls = _lock_calls(mock_redis)
+    expected_input = ReproducerInputSchema(
+        jira_issue="REPRO-1",
+        package="bind",
+        cve_id="CVE-2026-0001",
+        fix_version="rhel-9.8",
+    )
+    expected_task = Task(metadata=expected_input.model_dump(), user_triggered=True)
+    mock_redis.should_receive("lpush").with_args(
+        RedisQueues.REPRODUCER_QUEUE_TODO.value, expected_task.to_json()
+    ).and_return(create_async_mock_return_value(1)).once()
+    flexmock(fetcher).should_receive("_edit_jira_labels").with_args(
+        "REPRO-1", add=[], remove=[JiraLabels.TODO_REPRODUCER.value]
+    ).once()
+
+    assert await fetcher.push_issues_to_queue(issues) == 1
+    assert lock_calls == [("set", "lock:reproducer_trigger:REPRO-1", True, _REPRODUCER_LOCK_TTL_MS)]
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_waits_while_in_progress(fetcher, mock_redis_context):
+    """The trigger waits while a run is in progress."""
+    mock_redis, _ = mock_redis_context
+    issues = [
+        _reproducer_issue(
+            "REPRO-2", labels=[JiraLabels.TODO_REPRODUCER.value, JiraLabels.TRIAGE_IN_PROGRESS.value]
+        )
+    ]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").never()
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment_sustaining, issue_labels",
+    [
+        ("true", [JiraLabels.TODO_REPRODUCER.value]),
+        ("false", [JiraLabels.TODO_REPRODUCER.value, "sustaining"]),
+    ],
+    ids=["sustaining-deployment", "current-deployment"],
+)
+async def test_push_todo_reproducer_skips_bucket_mismatch(
+    fetcher, mock_redis_context, monkeypatch, deployment_sustaining, issue_labels
+):
+    """The other deployment's fetcher leaves the label alone for the one that owns the issue."""
+    mock_redis, _ = mock_redis_context
+    monkeypatch.setenv("SUSTAINING", deployment_sustaining)
+    issues = [_reproducer_issue("REPRO-15", labels=issue_labels)]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").never()
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "is_rh_employee, fields",
+    [
+        (False, {}),
+        (True, {"customfield_10669": None}),
+        (True, {"customfield_10669": "postgresql:16/postgis"}),
+        (True, {"customfield_10669": "nodejs", "summary": "CVE-2026-0002 nodejs:20/nodejs: flaw"}),
+    ],
+    ids=["not-rh-employee", "no-downstream-component", "modular-component", "modular-summary"],
+)
+async def test_push_todo_reproducer_skip_removes_label(fetcher, mock_redis_context, is_rh_employee, fields):
+    """An untrusted, package-less or modular trigger is dropped without queueing."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-4", **fields)]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(is_rh_employee)
+    flexmock(fetcher).should_receive("_edit_jira_labels").with_args(
+        "REPRO-4", add=[], remove=[JiraLabels.TODO_REPRODUCER.value]
+    ).once()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_dry_run_keeps_label(fetcher, mock_redis_context):
+    """Under DRY_RUN a skipped trigger only logs."""
+    mock_redis, _ = mock_redis_context
+    fetcher.dry_run = True
+    issues = [_reproducer_issue("REPRO-5", customfield_10669=None)]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_dry_run_pushes_and_keeps_label(fetcher, mock_redis_context):
+    """Under DRY_RUN the task is still pushed so the agent can be exercised."""
+    mock_redis, _ = mock_redis_context
+    fetcher.dry_run = True
+    issues = [_reproducer_issue("REPRO-12")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    _lock_calls(mock_redis)
+    mock_redis.should_receive("lpush").and_return(create_async_mock_return_value(1)).once()
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 1
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_label_removal_failure_skips_push(fetcher, mock_redis_context):
+    """A label that can't be removed queues nothing and frees the lock, or every sweep would queue a run."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-13")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    lock_calls = _lock_calls(mock_redis)
+    flexmock(fetcher).should_receive("_edit_jira_labels").and_raise(RuntimeError("jira down")).once()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+    assert [call[0] for call in lock_calls] == ["set", "release"], lock_calls
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_skips_already_queued_issue(fetcher, mock_redis_context):
+    """An issue already in a queue keeps its label and gets no second task."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-14")]
+    _no_queued_issues(fetcher, existing={"REPRO-14"}, pending={"REPRO-14"})
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").never()
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_redoes_errored_run(fetcher, mock_redis_context):
+    """An error_list or open-ended entry is a past run, not queued work: the trigger fires."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-16")]
+    _no_queued_issues(fetcher, existing={"REPRO-16"})
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    _lock_calls(mock_redis)
+    mock_redis.should_receive("lpush").with_args(RedisQueues.REPRODUCER_QUEUE_TODO.value, str).and_return(
+        create_async_mock_return_value(1)
+    ).once()
+    flexmock(fetcher).should_receive("_edit_jira_labels").once()
+
+    assert await fetcher.push_issues_to_queue(issues) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_pending_issue_keys_reads_input_queues_only(fetcher, mock_redis_context):
+    """Queued triage, reproducer and fix tasks count; error, open-ended and completed lists are not read."""
+    mock_redis, _ = mock_redis_context
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value({"TRIAGE-1"})
+    )
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value({"REPRO-1"})
+    )
+    backport_task = json.dumps({"metadata": {"jira_issue": "rhel-3"}, "attempts": 0})
+    read = []
+
+    async def _lrange(queue, start, end):
+        read.append(queue)
+        return [backport_task, "not json"] if queue == RedisQueues.BACKPORT_QUEUE_C9S.value else []
+
+    mock_redis.should_receive("lrange").replace_with(_lrange)
+
+    assert await fetcher._get_pending_issue_keys(mock_redis) == {"TRIAGE-1", "REPRO-1", "RHEL-3"}
+    assert RedisQueues.BACKPORT_QUEUE_C9S.value in read
+    assert not set(read) & RedisQueues.data_queues(), read
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_unexpected_error_keeps_sweep_going(fetcher, mock_redis_context):
+    """An unexpected error on one trigger leaves its label and doesn't stop the other issues."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-17"), _reproducer_issue("REPRO-18")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").with_args(
+        "REPRO-17", label=JiraLabels.TODO_REPRODUCER.value
+    ).and_raise(ValueError("unexpected changelog shape"))
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").with_args(
+        "REPRO-18", label=JiraLabels.TODO_REPRODUCER.value
+    ).and_return(True)
+    _lock_calls(mock_redis)
+    mock_redis.should_receive("lpush").and_return(create_async_mock_return_value(1)).once()
+    flexmock(fetcher).should_receive("_edit_jira_labels").with_args(
+        "REPRO-18", add=[], remove=[JiraLabels.TODO_REPRODUCER.value]
+    ).once()
+
+    assert await fetcher.push_issues_to_queue(issues) == 1
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_transient_auth_error_keeps_label(fetcher, mock_redis_context):
+    """If the author can't be checked, the trigger waits for the next sweep."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-6")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_raise(
+        requests.ConnectionError("jira down")
+    )
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_skipped_when_locked(fetcher, mock_redis_context):
+    """Only the fetcher run that takes the lock pushes; the label stays for it to remove."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-7")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    _lock_calls(mock_redis, acquired=False)
+    mock_redis.should_receive("lpush").never()
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_push_failure_releases_lock(fetcher, mock_redis_context):
+    """A failed push releases the lock; the label is already gone, as with ymir_todo."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-8")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    lock_calls = _lock_calls(mock_redis)
+
+    async def _push_fails(*_args):
+        raise RuntimeError("redis down")
+
+    mock_redis.should_receive("lpush").replace_with(_push_fails)
+    flexmock(fetcher).should_receive("_edit_jira_labels").once()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
+    assert lock_calls[-1] == ("release", "lock:reproducer_trigger:REPRO-8")
+
+
+@pytest.mark.asyncio
+async def test_push_todo_reproducer_respects_max_issues_cap(fetcher, mock_redis_context):
+    """Reproducer pushes count towards the per-cycle push cap."""
+    mock_redis, _ = mock_redis_context
+    issues = [_reproducer_issue("REPRO-9"), _reproducer_issue("REPRO-10")]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    _lock_calls(mock_redis)
+    mock_redis.should_receive("lpush").and_return(create_async_mock_return_value(1)).once()
+    flexmock(fetcher).should_receive("_edit_jira_labels").once()
+
+    assert await fetcher.push_issues_to_queue(issues, max_issues_override=1) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger_label", [JiraLabels.TODO.value, JiraLabels.TODO_TRIAGE.value])
+async def test_push_triage_trigger_leaves_todo_reproducer(fetcher, mock_redis_context, trigger_label):
+    """An authorized triage trigger runs first and leaves ymir_todo_reproducer for afterwards."""
+    mock_redis, _ = mock_redis_context
+    issues = [{"key": "REPRO-11", "fields": {"labels": [trigger_label, JiraLabels.TODO_REPRODUCER.value]}}]
+    _no_queued_issues(fetcher)
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").with_args(
+        "REPRO-11", label=trigger_label
+    ).and_return(True).once()
+    labels_to_add = [JiraLabels.TRIAGE_IN_PROGRESS.value]
+    if trigger_label == JiraLabels.TODO_TRIAGE.value:
+        labels_to_add.append(JiraLabels.TRIAGE_ONLY.value)
+    flexmock(fetcher).should_receive("_edit_jira_labels").with_args(
+        "REPRO-11", add=labels_to_add, remove=[trigger_label]
+    ).once()
+    mock_redis.should_receive("lpush").with_args(RedisQueues.TRIAGE_QUEUE_TODO.value, str).and_return(
+        create_async_mock_return_value(1)
+    ).once()
 
     assert await fetcher.push_issues_to_queue(issues) == 1

@@ -6,7 +6,7 @@ data:
   # label. Change this together with the current todo query so no issue is
   # fetched twice or lost. expat is intentionally not excluded here — SE
   # processes it — unlike the current todo query.
-  QUERY: 'project = RHEL AND (labels IN ("ymir_todo", "ymir_todo_triage") OR labels IN ("ymir_consolidate_base", "ymir_consolidate_next")) AND labels = "sustaining"'
+  QUERY: 'project = RHEL AND (labels IN ("ymir_todo", "ymir_todo_triage", "ymir_todo_reproducer") OR labels IN ("ymir_consolidate_base", "ymir_consolidate_next")) AND labels = "sustaining"'
 immutable: false
 kind: ConfigMap
 metadata:

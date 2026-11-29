@@ -22,6 +22,7 @@ from ymir.agents.triage_agent import (
     TriageState,
     _build_reproducer_input,
     _defers_fix,
+    _enqueue_reproducer,
     _is_rebase_sibling,
     _map_version_to_module_branch,
     _postponed_comment_exists,
@@ -118,6 +119,10 @@ def test_terminal_labels_still_block_duplicate_triage():
 
 def test_closed_mr_label_is_not_terminal():
     assert _terminal_ymir_labels([JiraLabels.MR_CLOSED.value]) == []
+
+
+def test_todo_reproducer_trigger_is_not_terminal():
+    assert _terminal_ymir_labels([JiraLabels.TODO_REPRODUCER.value]) == []
 
 
 @pytest.mark.parametrize(
@@ -1098,6 +1103,58 @@ async def test_held_primary_is_not_labeled_twice(_mock_env_vars_redis, monkeypat
 
     assert len(labels) == 1
     assert labels[0]["labels_to_add"] == [JiraLabels.TRIAGE_IN_PROGRESS.value]
+
+
+def _reproducer_eligible_state():
+    return TriageState(
+        jira_issue="RHEL-100",
+        triage_result=TriageOutputSchema(
+            resolution=Resolution.BACKPORT,
+            data=BackportData(
+                package="bind",
+                patch_urls=["https://example.com/a.patch"],
+                justification="fixes overflow",
+                triage_summary="Looked at upstream commit.",
+                jira_issue="RHEL-100",
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+async def test_enqueue_reproducer_removes_todo_reproducer(enabled):
+    """Queueing the reproducer answers a waiting ymir_todo_reproducer; without a run the label stays."""
+    pushed, label_edits = [], []
+
+    async def _config(*_args, **_kwargs):
+        return flexmock(enabled=enabled)
+
+    async def _set_labels(**kwargs):
+        label_edits.append(kwargs)
+
+    async def _lpush(queue, payload):
+        pushed.append(queue)
+
+    redis = flexmock()
+    redis.should_receive("lpush").replace_with(_lpush)
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").replace_with(_config)
+    flexmock(agent_tasks).should_receive("set_jira_labels").replace_with(_set_labels)
+
+    await _enqueue_reproducer(redis, _reproducer_eligible_state(), True, [], dry_run=False)
+
+    if enabled:
+        assert len(pushed) == 1, pushed
+        assert label_edits == [
+            {
+                "jira_issue": "RHEL-100",
+                "labels_to_remove": [JiraLabels.TODO_REPRODUCER.value],
+                "dry_run": False,
+                "user_triggered": True,
+            }
+        ], label_edits
+    else:
+        assert pushed == [] and label_edits == [], (pushed, label_edits)
 
 
 def test_build_reproducer_input_from_backport():

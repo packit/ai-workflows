@@ -245,6 +245,7 @@ def _terminal_ymir_labels(labels: list[str]) -> list[str]:
         JiraLabels.WAITING_FOR_SIBLINGS.value,
         JiraLabels.TODO.value,
         JiraLabels.TODO_TRIAGE.value,
+        JiraLabels.TODO_REPRODUCER.value,
         JiraLabels.TRIAGE_ONLY.value,
         JiraLabels.MR_CLOSED.value,
         JiraLabels.APPLICABILITY_CONFIDENCE_LOW.value,
@@ -469,7 +470,9 @@ def _build_reproducer_input(state) -> ReproducerInputSchema | None:
     )
 
 
-async def _enqueue_reproducer(redis, state, user_triggered: bool, gateway_tools) -> None:
+async def _enqueue_reproducer(
+    redis, state, user_triggered: bool, gateway_tools, dry_run: bool = False
+) -> None:
     """Push a reproducer job when triage resolution is eligible."""
     if state.triage_result is None:
         return
@@ -511,6 +514,14 @@ async def _enqueue_reproducer(redis, state, user_triggered: bool, gateway_tools)
     task = Task(metadata=reproducer_input.model_dump(), user_triggered=user_triggered)
     await fix_await(redis.lpush(queue, task.model_dump_json()))
     logger.info("Pushed %s to %s", state.jira_issue, queue)
+    # This run answers a ymir_todo_reproducer left on the issue (e.g. next to
+    # ymir_todo); otherwise the label would start a second run after this one.
+    await tasks.set_jira_labels(
+        jira_issue=state.jira_issue,
+        labels_to_remove=[JiraLabels.TODO_REPRODUCER.value],
+        dry_run=dry_run,
+        user_triggered=user_triggered,
+    )
 
 
 def _map_version_to_module_branch(version: str, summary: str, downstream_component: str) -> str | None:
@@ -3665,7 +3676,9 @@ async def main() -> None:
                         logger.info("Modular issue %s — skipping reproducer queue", input.issue)
                     elif enqueue_reproducer:
                         async with mcp_tools(os.environ["MCP_GATEWAY_URL"]) as gateway_tools:
-                            await _enqueue_reproducer(redis, state, user_triggered, gateway_tools)
+                            await _enqueue_reproducer(
+                                redis, state, user_triggered, gateway_tools, dry_run=dry_run
+                            )
                     else:
                         logger.info(
                             "TRIAGE_ENQUEUE_REPRODUCER disabled, skipping reproducer queue for %s",

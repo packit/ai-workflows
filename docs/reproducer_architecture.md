@@ -161,6 +161,75 @@ For `not-affected`, applicability overrides copy `package` / `cve_id` /
 `fix_version` / `triage_summary` / `patch_urls` from the prior resolution, and
 the N/A explanation is folded into `triage_summary` for the reproducer prompt.
 
+### Reproducer-only re-run (`ymir_todo_reproducer`)
+
+A maintainer adds `ymir_todo_reproducer` to re-run just the reproducer on an
+already-triaged issue, without the full re-triage `ymir_todo` does.
+
+1. Same Red Hat Employee check as `ymir_todo`; an untrusted label is removed.
+   The trigger waits while any `ymir_*_in_progress` label is present.
+2. `package` comes from `customfield_10669`; an issue without it, or a modular
+   issue (which triage never runs the reproducer for either), is skipped and
+   the label removed. `fix_version` comes from `fixVersions`, `target_branch`
+   is derived from it, and `cve_id` comes from the summary. `triage_summary`
+   comes from the triage result, see below. To retry an errored run with its
+   original task, use `make -C openshift requeue-error`.
+3. An authorized `ymir_todo` or `ymir_todo_triage` runs first and leaves
+   `ymir_todo_reproducer` on the issue. If triage queues the reproducer
+   itself, it removes the label; otherwise the label fires once triage and
+   any fix run are done, with the result they left.
+4. Only the fetcher of the issue's bucket handles it (a `sustaining` issue
+   goes to the sustaining fetcher); the other one leaves the label. Both
+   CronJobs of that deployment can see the issue, so the fetcher takes
+   `lock:reproducer_trigger:<issue>` for 20 minutes (`issue_lock`), removes
+   the label, then pushes a `user_triggered=True` task to
+   `reproducer_queue_todo`. As with the `ymir_todo` flip, a label that can't
+   be removed queues nothing (the lock is released and the next sweep
+   retries). An issue with a task still waiting in a queue keeps the label
+   until that task has run; entries in `error_list` or
+   `open_ended_analysis_list` don't block it, since redoing a failed run is
+   what the label is for. An unexpected error while preparing the task
+   leaves the label for the next sweep and doesn't stop the sweep.
+
+**Where the triage result comes from.** Triage hands `triage_summary` and
+`patch_urls` to the reproducer only in the live task; a later re-run has to
+find them again, and hands the text it finds over as it is in
+`triage_summary`: the reproducer reads the reasoning and the patch URLs
+there itself.
+
+1. **Ymir's newest triage result comment** (fetcher). Only comments posted
+   by Ymir's Jira accounts count (`JIRA_EMAIL`, plus the other deployments'
+   accounts in `JIRA_TRUSTED_COMMENTER_EMAILS`, as in the sweeps), and acks
+   and error results are skipped. A backport, rebase, rebuild or not-affected result is handed
+   over whole. A newer postponed, clarification-needed or open-ended result
+   supersedes an older fix result, so Jira has nothing usable then. The
+   task also carries when that newest result was posted
+   (`triage_result_created`), usable or not.
+2. **The issue's fix MR description** (reproducer agent), when it is newer
+   than that result: an automated fix triage on a package without the
+   reproducer posts no comment, so its MR can be newer than the last
+   comment; a postponed issue that the sweep later re-triaged to a fix
+   left only its MR. The fetcher sets `read_triage_from_fix_mr` on every
+   re-run. The agent searches the package's dist-git projects for the issue
+   key and takes the newest MR that carries a Ymir fix label
+   (`ymir_backport`, `ymir_rebase`, `ymir_rebuild`; fork authors can't set
+   labels), links the issue, and has exactly one "Triage Details" block,
+   which skips consolidated backport MRs. A closed MR is skipped unless
+   consolidation closed it (`ymir_consolidated`), and an MR opened before
+   the newest triage result in Jira was superseded by it. Its description
+   holds those details and, for a backport, the "Upstream patches" list. This covers
+   issues triaged before triage kept its result in Jira.
+3. **Neither:** the prompt's existing fallback (step 1.6) designs the test
+   from the Jira issue alone. Re-triaging with `ymir_todo_triage` instead
+   gives the reproducer a fresh triage result.
+
+Automated backport, rebase and rebuild runs post no triage comment because
+the fix MR carries the result, but no MR exists when the fix fails. So for
+packages with the reproducer enabled, triage posts its usual result comment
+on those runs too, restricted to the Red Hat Employee group like every Ymir
+comment. Each triage run posts a new one and the newest wins, so nothing is
+edited in place.
+
 ### Standalone / queue / test modes
 
 | Mode | Purpose | How |

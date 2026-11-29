@@ -181,7 +181,7 @@ def _should_update_jira(
 
 
 async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, available_tools) -> bool:
-    """Inspect the issue's existing comments for a Ymir Triage comment that already records ``resolution``.
+    """Whether the issue's newest Ymir Triage comment already records ``resolution``.
 
     Matching is on the marker plus the resolution's ``value`` (e.g.
     ``postponed_no_patch``) rather than the rendered ``*Resolution*:`` line:
@@ -189,7 +189,9 @@ async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, ava
     wiki markup is dropped and text nodes are space-joined by ``extract_text_from_adf`,
     but the snake_case value carries no markup and survives intact.
     A genuine resolution change (e.g. ``postponed_pr_pending`` -> ``postponed_no_patch``)
-    finds no match and is not suppressed.
+    finds no match and is not suppressed. Only the newest Triage comment counts:
+    after postponed -> backport -> postponed, the backport comment would
+    otherwise stay the newest result, which a ymir_todo_reproducer re-run reads.
     """
     details = await run_tool(
         "get_jira_details",
@@ -198,11 +200,26 @@ async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, ava
     )
     comments = details.get("fields", {}).get("comment", {}).get("comments", [])
     marker = YMIR_COMMENT_MARKER.substitute(AGENT_TYPE="Triage")
-    for comment in comments:
+    for comment in reversed(comments):
         body = extract_text_from_adf(comment.get("body", ""))
-        if marker in body and resolution.value in body:
-            return True
+        if marker in body:
+            return resolution.value in body
     return False
+
+
+async def _keep_result_for_reproducer(state, available_tools) -> bool:
+    """Whether to post an otherwise silent triage result so a later ymir_todo_reproducer can read it.
+
+    The fix MR carries the same result, but no MR exists when the fix fails.
+    Only packages with the reproducer enabled can use it.
+    """
+    if state.triage_result.resolution not in (Resolution.BACKPORT, Resolution.REBASE, Resolution.REBUILD):
+        return False
+    try:
+        config = await tasks.fetch_reproducer_config(state.triage_result.data.package, available_tools)
+    except InvalidReproducerConfigError:
+        return False
+    return config.enabled
 
 
 # Jira rejects comment bodies longer than ~32k characters; leave headroom for
@@ -2900,7 +2917,7 @@ async def run_workflow(
                 user_triggered=user_triggered,
                 requires_manual_branch_creation=state.hold_for_manual_branch_creation,
                 triage_only=state.triage_only,
-            ):
+            ) and not await _keep_result_for_reproducer(state, gateway_tools):
                 logger.info(
                     f"Skipping Jira comment for {state.jira_issue} "
                     f"(resolution={state.triage_result.resolution.value}, not user-triggered)"

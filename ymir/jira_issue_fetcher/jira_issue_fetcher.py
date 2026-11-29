@@ -35,6 +35,7 @@ import requests
 from ymir.common.base_utils import fix_await, get_jira_auth_headers, redis_client
 from ymir.common.constants import (
     JIRA_SEARCH_PATH,
+    YMIR_COMMENT_MARKER,
     JiraLabels,
     RedisQueues,
     is_sustaining_deployment,
@@ -67,6 +68,16 @@ logger = logging.getLogger(__name__)
 # Name of the Jira group that membership in identifies a Red Hat Employee.
 # Matches the value used by ymir/tools/privileged/jira.py.
 _RH_EMPLOYEE_GROUP = "Red Hat Employee"
+
+# A ymir_todo_reproducer re-run hands Ymir's newest triage result comment
+# (TriageOutputSchema.format_for_comment) to the reproducer as it is; these only
+# tell which result it is.
+_TRIAGE_COMMENT_MARKER = YMIR_COMMENT_MARKER.substitute(AGENT_TYPE="Triage")
+_TRIAGE_RESOLUTION_RE = re.compile(r"^\*Resolution\*: (\S+)$", re.MULTILINE)
+# Not-affected and open-ended results have no *Resolution* line.
+_TRIAGE_NOT_AFFECTED_RE = re.compile(r"^\*Recommendation: Not a Bug / ", re.MULTILINE)
+_TRIAGE_OPEN_ENDED_RE = re.compile(r"^\*Recommendation\*: ", re.MULTILINE)
+_FIX_RESOLUTIONS = ("backport", "rebase", "rebuild")
 
 
 def _issue_key_from_metadata(value: object) -> str | None:
@@ -114,6 +125,11 @@ class JiraIssueFetcher:
 
     def __init__(self):
         self.jira_url = os.environ["JIRA_URL"]
+        # Ymir triage comments from these accounts count, like in the sweeps.
+        self.trusted_commenter_emails = {
+            os.environ["JIRA_EMAIL"],
+            *filter(None, os.getenv("JIRA_TRUSTED_COMMENTER_EMAILS", "").split(",")),
+        }
         self.redis_url = os.environ["REDIS_URL"]
 
         # Allow query override from environment. Component exclusions live in the
@@ -1155,14 +1171,63 @@ class JiraIssueFetcher:
             self._remove_reproducer_label(issue_key)
             return None
 
-        logger.info(f"Issue {issue_key} has {label} added by an RH employee - marking for reproducer run")
+        try:
+            triage_context = self._latest_triage_context(issue_key)
+        except requests.RequestException as e:
+            logger.warning(
+                f"Transient error reading triage comments on {issue_key}: {e}; skipping this sweep"
+            )
+            return None
+        if triage_context is None:
+            source = "no usable triage result in Jira"
+        else:
+            source = "triage context from the latest triage result"
+        logger.info(
+            f"Issue {issue_key} has {label} added by an RH employee - marking for reproducer run ({source})"
+        )
         fix_versions = fields.get("fixVersions") or []
         return ReproducerInputSchema(
             jira_issue=issue_key,
             package=package,
             cve_id=extract_cve_ids(fields.get("summary")),
             fix_version=next((fv.get("name") for fv in fix_versions if fv.get("name")), None),
+            triage_summary=triage_context,
         )
+
+    def _latest_triage_context(self, issue_key: str) -> str | None:
+        """Return Ymir's newest triage result comment as the reproducer's triage context.
+
+        The newest result decides: a fix or not-affected result is handed over
+        whole, the reproducer reads its reasoning and patch URLs. None means
+        Jira has nothing usable: no result at all, or a newer postponed,
+        clarification-needed or open-ended one, which an automated fix triage
+        may have followed silently with an MR. Error results and acks are
+        skipped. Only comments posted by a trusted Ymir account count
+        (``JIRA_EMAIL`` or ``JIRA_TRUSTED_COMMENTER_EMAILS``): the reproducer
+        fetches the patch URLs and follows the reasoning.
+        """
+        url = urljoin(self.jira_url, f"rest/api/2/issue/{issue_key}/comment")
+        data = self._make_get_request_with_retries(url, params={"orderBy": "-created", "maxResults": 100})
+        for comment in data.get("comments", []):
+            body = comment.get("body") or ""
+            if _TRIAGE_COMMENT_MARKER not in body:
+                continue
+            if (comment.get("author") or {}).get("emailAddress") not in self.trusted_commenter_emails:
+                continue
+            context = f"Ymir's latest triage result comment on {issue_key}:\n\n{body.strip()}"
+            if _TRIAGE_NOT_AFFECTED_RE.search(body):
+                return context
+            resolution = _TRIAGE_RESOLUTION_RE.search(body)
+            if resolution is None:
+                if _TRIAGE_OPEN_ENDED_RE.search(body):
+                    return None
+                continue
+            if resolution.group(1) == "error":
+                continue
+            if resolution.group(1) not in _FIX_RESOLUTIONS:
+                return None
+            return context
+        return None
 
     async def _push_reproducer_trigger(
         self, redis_conn: redis.Redis, issue_key: str, reproducer_input: ReproducerInputSchema

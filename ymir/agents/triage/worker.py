@@ -12,19 +12,19 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
-from ymir.agents import temporal_triage_analysis as analysis
-from ymir.agents.pydantic_agent import configured_model
-from ymir.agents.temporal_package_coordination import (
+from ymir.agents.temporal_worker import serve_worker_pod
+from ymir.agents.temporal_worker_pods import PodProvisioner
+from ymir.agents.triage import analysis
+from ymir.agents.triage.ingress import INGRESS_ACTIVITIES, TriageIngressWorkflow
+from ymir.agents.triage.package_coordination import (
     PackageStreamActivities,
     PackageStreamWorkflow,
     plan_package_stream,
     release_coordinated_triage,
 )
-from ymir.agents.temporal_triage_ingress import INGRESS_ACTIVITIES, TriageIngressWorkflow
-from ymir.agents.temporal_triage_provisioning import TriagePodActivities
-from ymir.agents.temporal_triage_publication import PUBLICATION_ACTIVITIES, TriageRequestReceiptWorkflow
-from ymir.agents.temporal_worker import serve_worker_pod
-from ymir.agents.temporal_worker_pods import PodProvisioner
+from ymir.agents.triage.provisioning import TriagePodActivities
+from ymir.agents.triage.publication import PUBLICATION_ACTIVITIES, TriageRequestReceiptWorkflow
+from ymir.agents.triage.pydantic_agent import configured_model
 from ymir.agents.utils import resolve_chat_model_override
 from ymir.common.mock_repos import cleanup_mock_gitconfig, setup_mock_repos_from_env
 

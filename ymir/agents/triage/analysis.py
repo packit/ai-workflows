@@ -20,14 +20,15 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 
-from ymir.agents import triage_agent as triage
-from ymir.agents.cve_applicability_agent import APPLICABILITY_GATEWAY_TOOLS, create_triage_applicability_agent
-from ymir.agents.pydantic_agent import invoke_pydantic_tool
-from ymir.agents.triage_agent import PreparedApplicability, TriageRunContext, TriageState
+from ymir.agents.cve_applicability_agent import APPLICABILITY_GATEWAY_TOOLS
+from ymir.agents.triage import agent as triage
+from ymir.agents.triage.agent import PreparedApplicability, TriageRunContext, TriageState
+from ymir.agents.triage.applicability import create_triage_applicability_agent
+from ymir.agents.triage.client import triage_issue_workflow_id
+from ymir.agents.triage.pydantic_agent import invoke_pydantic_tool
 from ymir.common.config import rhel_config_override
 from ymir.common.mock_repos import get_mock_local_tool_env
 from ymir.common.models import AssessedApplicabilityResult, CVEEligibilityResult, TriageOutputSchema
-from ymir.common.temporal_triage import triage_issue_workflow_id
 from ymir.common.utils import mcp_tools
 from ymir.tools.privileged.jira import SetJiraFieldsToolInput
 from ymir.tools.unprivileged.commands import RunShellCommandTool

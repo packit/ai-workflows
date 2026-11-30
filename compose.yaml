@@ -281,7 +281,7 @@ services:
         target: /run/ymir-podman.sock
         bind:
           create_host_path: false
-    command: ["python3", "-m", "ymir.agents.temporal_triage_service"]
+    command: ["python3", "-m", "ymir.agents.triage.service"]
     profiles: ["agents"]
 
   triage-cli:
@@ -361,7 +361,7 @@ services:
     command:
       [
         "pytest",
-        "ymir/agents/tests/e2e/test_triage.py",
+        "ymir/agents/triage/tests/e2e/test_triage.py",
         "-o",
         "asyncio_default_test_loop_scope=session",
         "--log-disable=agent.trajectory",

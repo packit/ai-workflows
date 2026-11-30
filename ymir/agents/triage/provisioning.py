@@ -6,7 +6,7 @@ from ymir.agents.temporal_worker_pods import WorkerPod, WorkerPodActivities, Wor
 
 TRIAGE_WORKER_POD = WorkerPodConfig(
     workflow="triage",
-    module="ymir.agents.temporal_triage_worker",
+    module="ymir.agents.triage.worker",
     image="beeai-agent:c10s",
     jira_issue_env="YMIR_TRIAGE_ISSUE",
 )

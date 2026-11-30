@@ -14,8 +14,8 @@ import asyncio
 import logging
 import sys
 
+from ymir.agents.triage.client import connect_triage_ingress
 from ymir.common.http_utils import with_aiohttp_session, with_requests_session
-from ymir.common.temporal_triage import connect_triage_ingress
 from ymir.common.utils import init_sentry
 from ymir.sweep.dependency import DependencySweep
 from ymir.sweep.no_patch import NoPatchSweep

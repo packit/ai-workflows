@@ -7,14 +7,14 @@ import os
 import sys
 from uuid import uuid4
 
-from ymir.agents.temporal_package_coordination import recover_package_coordination
-from ymir.common.temporal_triage import (
+from ymir.agents.triage.client import (
     CONTROL_QUEUE,
     TriageIntent,
     connect_triage_ingress,
     submit_triage_intent,
     triage_issue_workflow_id,
 )
+from ymir.agents.triage.package_coordination import recover_package_coordination
 
 
 async def main(args: argparse.Namespace) -> None:

@@ -41,7 +41,6 @@ try:
         MergeRequestInputSchema,
         RebaseInputSchema,
         TitleInputSchema,
-        TriageInputSchema,
     )
 except ImportError:
     # Fallback stand-in schemas when ymir.common is not importable
@@ -119,13 +118,6 @@ except ImportError:
         comments: str
         fedora_clone: Path | None = None
         build_error: str | None = None
-
-    class TriageInputSchema(BaseModel):  # type: ignore[no-redef]
-        issue: str
-        is_older_zstream: bool = False
-        needs_internal_fix: bool = False
-        internal_target_branch: str | None = None
-        inherited_dependency_fix_version: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -612,84 +604,6 @@ class TestMergeRequestTemplate:
         )
         assert "retry" in result.lower()
         assert "build failed" in result
-
-
-class TestTriageTemplate:
-    def test_renders_basic(self):
-        result = render_template(
-            "triage/prompt.j2",
-            TriageInputSchema(issue="RHEL-12345", is_older_zstream=False),
-        )
-        assert "RHEL-12345" in result
-        assert "Fedora" in result
-        assert "zstream_search" not in result
-        assert "centos-stream" in result
-        assert "redhat/rhel/rpms" not in result
-
-    def test_renders_older_zstream(self):
-        result = render_template(
-            "triage/prompt.j2",
-            TriageInputSchema(issue="RHEL-12345", is_older_zstream=True),
-        )
-        assert "RHEL-12345" in result
-        assert "zstream_search" in result
-        assert "Do not use upstream patches for older z-streams" in result
-
-    def test_renders_needs_internal_fix(self):
-        result = render_template(
-            "triage/prompt.j2",
-            TriageInputSchema(
-                issue="RHEL-189361",
-                needs_internal_fix=True,
-                internal_target_branch="rhel-10.2",
-            ),
-        )
-        assert "RHEL-189361" in result
-        assert "clone_repository" in result
-        assert "redhat/rhel/rpms" in result
-        assert "rhel-10.2" in result
-        assert "centos-stream" in result
-        assert "clone_path" in result
-        assert "/git-repos/RHEL-189361/" in result
-
-    def test_renders_needs_internal_fix_modular_stream_branch(self):
-        result = render_template(
-            "triage/prompt.j2",
-            TriageInputSchema(
-                issue="RHEL-160675",
-                needs_internal_fix=True,
-                internal_target_branch="stream-squid-4-rhel-8.10.0",
-            ),
-        )
-        assert "clone_repository" in result
-        assert "redhat/rhel/rpms" in result
-        assert "stream-squid-4-rhel-8.10.0" in result
-        assert "/git-repos/RHEL-160675/" in result
-
-    def test_renders_needs_internal_fix_without_branch_falls_back(self):
-        result = render_template(
-            "triage/prompt.j2",
-            TriageInputSchema(
-                issue="RHEL-12345",
-                needs_internal_fix=True,
-                internal_target_branch=None,
-            ),
-        )
-        assert "centos-stream" in result
-        assert "redhat/rhel/rpms" not in result
-
-    def test_renders_inherited_dependency_fix_version(self):
-        result = render_template(
-            "triage/prompt.j2",
-            TriageInputSchema(issue="RHEL-12345", inherited_dependency_fix_version="rhel-9.9.z"),
-        )
-        assert "a dependency issue with fixVersion rhel-9.9.z" in result
-        assert 'fixVersion in ("<fixVersion>", "<fixVersion>.z", "rhel-9.9.z")' in result
-
-    def test_omits_inherited_dependency_fix_version_when_unset(self):
-        result = render_template("triage/prompt.j2", TriageInputSchema(issue="RHEL-12345"))
-        assert "Exception: a dependency issue" not in result
-        assert 'fixVersion in ("<fixVersion>", "<fixVersion>.z")' in result
 
 
 # Lightweight stand-in models to avoid importing modules with heavy deps (nitrate)

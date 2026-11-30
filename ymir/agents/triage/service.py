@@ -6,11 +6,11 @@ import signal
 import socket
 from pathlib import Path
 
-from ymir.agents.temporal_triage_provisioning import TRIAGE_WORKER_POD
-from ymir.agents.temporal_triage_worker import create_triage_control_worker
 from ymir.agents.temporal_worker import connect_worker_client
 from ymir.agents.temporal_worker_pods import InClusterPodAPI, OpenShiftPodProvisioner, PodmanPodProvisioner
-from ymir.common.temporal_triage import CONTROL_QUEUE
+from ymir.agents.triage.client import CONTROL_QUEUE
+from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD
+from ymir.agents.triage.worker import create_triage_control_worker
 
 
 async def main() -> None:
@@ -31,7 +31,7 @@ async def main() -> None:
         namespace = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace").read_text().strip()
         provisioner = OpenShiftPodProvisioner(
             namespace,
-            Path(__file__).resolve().parents[2] / "temporal-worker-pod.yml",
+            Path(__file__).resolve().parents[3] / "temporal-worker-pod.yml",
             address,
             client.namespace,
             TRIAGE_WORKER_POD,

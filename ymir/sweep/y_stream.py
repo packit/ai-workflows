@@ -8,7 +8,7 @@ Rather than reimplementing the shipping/dependency logic, this strategy
 re-runs the very check that produced the postponement in the first place:
 ``CheckCveTriageEligibilityTool``.  ``PENDING_DEPENDENCIES`` is the *only*
 eligibility verdict that maps to the ``ymir_postponed_y_stream`` label
-(see ``ymir/agents/triage_agent.py``), so the sweep is simply its inverse:
+(see ``ymir/agents/triage/agent.py``), so the sweep is simply its inverse:
 the issue stays blocked while eligibility is still ``PENDING_DEPENDENCIES``
 and is unblocked the moment it is anything else.
 

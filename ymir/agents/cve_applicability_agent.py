@@ -4,19 +4,15 @@ from textwrap import dedent
 from beeai_framework.memory import UnconstrainedMemory
 from beeai_framework.middleware.trajectory import GlobalTrajectoryMiddleware
 from beeai_framework.tools import Tool
-from pydantic_ai import Agent, PromptedOutput
-from pydantic_ai.capabilities import Instrumentation
 
-from ymir.agents.pydantic_agent import adapt_tool
 from ymir.agents.reasoning_agent import ReasoningAgent
 from ymir.agents.utils import (
-    get_agent_execution_config,
     get_chat_model,
     get_tool_call_checker_config,
     is_reasoning_enabled,
 )
 from ymir.common.logging_setup import get_trajectory_writeable
-from ymir.common.models import POSTPONED_RESOLUTIONS, AssessedApplicabilityResult, Resolution
+from ymir.common.models import POSTPONED_RESOLUTIONS, Resolution
 from ymir.tools.unprivileged.commands import RunShellCommandTool
 from ymir.tools.unprivileged.text import SearchTextTool, ViewTool
 
@@ -30,29 +26,6 @@ def _applicability_tools(gateway_tools: list[Tool], local_tool_options: dict) ->
         RunShellCommandTool(options=local_tool_options),
         *(tool for tool in gateway_tools if tool.name in APPLICABILITY_GATEWAY_TOOLS),
     ]
-
-
-def create_triage_applicability_agent(
-    gateway_tools: list[Tool],
-    local_tool_options: dict,
-    *,
-    model=None,
-    tools=None,
-    capabilities=(),
-    deps_type=None,
-) -> Agent:
-    return Agent(
-        model,
-        name="ApplicabilityAgent",
-        deps_type=deps_type,
-        output_type=PromptedOutput(AssessedApplicabilityResult),
-        instructions="You are a Red Hat security analyst.",
-        retries=get_agent_execution_config()["max_retries_per_step"],
-        capabilities=[Instrumentation(), *capabilities],
-        tools=tools
-        if tools is not None
-        else [adapt_tool(tool) for tool in _applicability_tools(gateway_tools, local_tool_options)],
-    )
 
 
 def create_applicability_agent(

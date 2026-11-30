@@ -61,7 +61,7 @@ run-triage-agent-standalone:
 		exit 1; \
 	fi
 	DRY_RUN=$(DRY_RUN) MOCK_JIRA=$(MOCK_JIRA) JIRA_DRY_RUN=$(JIRA_DRY_RUN) $(COMPOSE_AGENTS) up -d triage-controller
-	$(COMPOSE_AGENTS) exec -T triage-controller python3 -m ymir.agents.temporal_triage_admin submit "$(JIRA_ISSUE)" \
+	$(COMPOSE_AGENTS) exec -T triage-controller python3 -m ymir.agents.triage.admin submit "$(JIRA_ISSUE)" \
 		--wait --triage-only --user-triggered $(if $(filter true,$(DRY_RUN) $(JIRA_DRY_RUN)),--dry-run) \
 		$(if $(filter true,$(FORCE_CVE_TRIAGE)),--force-cve-triage)
 
@@ -91,7 +91,7 @@ list-triage-agent-e2e-tests:
 	MOCK_JIRA=true DRY_RUN=true ALLOW_RHEL_CONFIG_OVERRIDE=true scripts/run-compose-with-backend.py $(COMPOSE) -f $(COMPOSE_FILE) --profile=e2e-test run --rm \
 		-e MOCK_JIRA="true" \
 		-e DRY_RUN="true" \
-		triage-agent-e2e-tests pytest ymir/agents/tests/e2e/test_triage.py --collect-only
+		triage-agent-e2e-tests pytest ymir/agents/triage/tests/e2e/test_triage.py --collect-only
 
 .PHONY: run-backport-agent-e2e-tests
 run-backport-agent-e2e-tests:
@@ -414,7 +414,7 @@ trigger-pipeline:
 		exit 1; \
 	fi
 	@echo "Triggering pipeline for issue: $(JIRA_ISSUE) (force_cve_triage=$(FORCE_CVE_TRIAGE))"
-	$(COMPOSE_AGENTS) exec -T triage-controller python3 -m ymir.agents.temporal_triage_admin submit "$(JIRA_ISSUE)" \
+	$(COMPOSE_AGENTS) exec -T triage-controller python3 -m ymir.agents.triage.admin submit "$(JIRA_ISSUE)" \
 		$(if $(filter true,$(FORCE_CVE_TRIAGE)),--force-cve-triage) $(if $(filter true,$(DRY_RUN)),--dry-run)
 
 # Manually enqueue a reproducer job (also when TRIAGE_ENQUEUE_REPRODUCER=false).
@@ -461,7 +461,7 @@ triage-issue: run-triage-agent-standalone
 
 .PHONY: process
 process:
-	$(COMPOSE_AGENTS) exec -T triage-controller python3 -m ymir.agents.temporal_triage_admin submit "$(JIRA_ISSUE)" \
+	$(COMPOSE_AGENTS) exec -T triage-controller python3 -m ymir.agents.triage.admin submit "$(JIRA_ISSUE)" \
 		--wait $(if $(filter true,$(DRY_RUN)),--dry-run)
 
 .PHONY: run-issue-verification-agent-standalone

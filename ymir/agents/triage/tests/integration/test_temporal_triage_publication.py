@@ -19,15 +19,15 @@ from temporalio.api.workflowservice.v1 import ResetWorkflowExecutionRequest
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 
-from ymir.agents import temporal_package_coordination as coordination
-from ymir.agents import temporal_triage_ingress as ingress
-from ymir.agents import temporal_triage_publication as publication
-from ymir.agents.temporal_triage_ingress import TriageIngressWorkflow, prepare_triage_intent
-from ymir.agents.temporal_triage_worker import create_analysis_worker, create_triage_control_worker
+from ymir.agents.triage import ingress as ingress
+from ymir.agents.triage import package_coordination as coordination
+from ymir.agents.triage import publication as publication
+from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage.ingress import TriageIngressWorkflow, prepare_triage_intent
+from ymir.agents.triage.worker import create_analysis_worker, create_triage_control_worker
 from ymir.common.base_utils import fix_await, redis_client
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.models import Resolution, Task
-from ymir.common.temporal_triage import TriageIntent, submit_triage_intent, triage_issue_workflow_id
 
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
 REDIS_URL = os.getenv("TEMPORAL_TEST_REDIS_URL")

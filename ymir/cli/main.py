@@ -13,13 +13,13 @@ from uuid import uuid4
 import typer
 from dotenv import load_dotenv
 
-from ymir.cli.compose import start_services, stop_services, submit_triage
-from ymir.common.temporal_triage import (
+from ymir.agents.triage.client import (
     TriageIntent,
     connect_triage_ingress,
     submit_triage_intent,
     triage_issue_workflow_id,
 )
+from ymir.cli.compose import start_services, stop_services, submit_triage
 
 logger = logging.getLogger(__name__)
 

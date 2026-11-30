@@ -18,11 +18,12 @@ from temporalio.contrib.opentelemetry import TracingInterceptor
 from temporalio.testing import WorkflowEnvironment
 
 from ymir.agents.observability import setup_observability
-from ymir.agents.temporal_triage_ingress import TriageIngressWorkflow
-from ymir.agents.temporal_triage_provisioning import TRIAGE_WORKER_POD
-from ymir.agents.temporal_triage_worker import create_triage_control_worker
 from ymir.agents.temporal_worker_pods import PODMAN_LIMIT, PodmanPodProvisioner
-from ymir.agents.triage_agent import TriageState
+from ymir.agents.triage.agent import TriageState
+from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage.ingress import TriageIngressWorkflow
+from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD
+from ymir.agents.triage.worker import create_triage_control_worker
 from ymir.common.mock_repos import load_all_fixture_configs
 from ymir.common.models import (
     BackportData,
@@ -33,9 +34,8 @@ from ymir.common.models import (
     Resolution,
     TriageOutputSchema,
 )
-from ymir.common.temporal_triage import TriageIntent, submit_triage_intent, triage_issue_workflow_id
 
-DEFAULT_FIXTURES_DIR = Path(__file__).parent / "mock_repos" / "triage"
+DEFAULT_FIXTURES_DIR = Path(__file__).parents[3] / "tests" / "e2e" / "mock_repos" / "triage"
 
 
 @dataclass

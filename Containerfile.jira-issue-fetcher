@@ -22,9 +22,10 @@ RUN useradd -m -G wheel issuebot
 # Create working directory
 WORKDIR /home/issuebot
 
-# Copy issue fetcher and shared ymir.common module
+# Copy the issue fetcher, shared utilities, and its triage submission client
 COPY ymir/jira_issue_fetcher/ /home/issuebot/ymir/jira_issue_fetcher/
 COPY ymir/common/ /home/issuebot/ymir/common/
+COPY ymir/agents/triage/__init__.py ymir/agents/triage/client.py /home/issuebot/ymir/agents/triage/
 
 # Set proper permissions
 RUN chgrp -R root /home/issuebot && chmod -R g+rwX /home/issuebot

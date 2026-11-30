@@ -9,8 +9,8 @@ from beeai_framework.tools.mcp import MCPTool
 from mcp.types import CallToolResult
 from mcp.types import Tool as MCPToolInfo
 
-from ymir.agents.pydantic_agent import configured_model, pydantic_model_settings
-from ymir.agents.triage_agent import TriageRunContext, create_triage_agent
+from ymir.agents.triage.agent import TriageRunContext, create_triage_agent
+from ymir.agents.triage.pydantic_agent import configured_model, pydantic_model_settings
 from ymir.common.models import ErrorData, Resolution
 from ymir.common.utils import _MetaInjectingSession
 

@@ -18,7 +18,7 @@ spec:
         - name: recovery
           image: beeai-agent:c10s
           imagePullPolicy: Always
-          args: ["/usr/bin/python3", "-m", "ymir.agents.temporal_triage_admin", "recover-coordination"]
+          args: ["/usr/bin/python3", "-m", "ymir.agents.triage.admin", "recover-coordination"]
           envFrom:
             - configMapRef:
                 name: temporal-triage-env

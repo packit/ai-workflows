@@ -11,10 +11,6 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 
-from ymir.agents import temporal_triage_ingress as ingress
-from ymir.agents.temporal_triage_provisioning import TRIAGE_WORKER_POD
-from ymir.agents.temporal_triage_publication import PublicationInputs
-from ymir.agents.temporal_triage_worker import create_triage_control_worker
 from ymir.agents.temporal_worker_pods import (
     GATEWAY_URL,
     READY_FILE,
@@ -23,7 +19,11 @@ from ymir.agents.temporal_worker_pods import (
     WorkerPod,
     WorkerPodConfig,
 )
-from ymir.common.temporal_triage import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage import ingress as ingress
+from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD
+from ymir.agents.triage.publication import PublicationInputs
+from ymir.agents.triage.worker import create_triage_control_worker
 
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
 POD_TEMPLATE = Path("openshift/templates/temporal-worker-pod.yml")
@@ -89,7 +89,7 @@ def test_openshift_pod_shares_only_one_execution_workspace():
     assert worker["readinessProbe"]["exec"]["command"][-1] == READY_FILE
     assert {"name": "YMIR_TRIAGE_ISSUE", "value": pod.jira_issue} in worker["env"]
     assert worker["image"] == "beeai-agent:c10s"
-    assert worker["args"][-1] == "ymir.agents.temporal_triage_worker"
+    assert worker["args"][-1] == "ymir.agents.triage.worker"
 
 
 def test_shared_template_accepts_workflow_specific_settings():

@@ -343,6 +343,14 @@ class RebaseData(BaseModel):
         default=None,
     )
     fix_version: str | None = Field(description="Fix version in Jira (e.g., 'rhel-9.8')", default=None)
+    existing_build_nvr: str | None = Field(
+        default=None,
+        description="Completed build already at the rebase target version, when found",
+    )
+    existing_build_issue_key: str | None = Field(
+        default=None,
+        description="Completed Jira issue whose Fixed in Build names existing_build_nvr",
+    )
     consolidated_issues: list["ConsolidatedIssue"] = Field(
         default_factory=list,
         description="Sibling issues consolidated into this rebase task",
@@ -351,6 +359,14 @@ class RebaseData(BaseModel):
         default=None,
         description="Summary of sibling consolidation analysis",
     )
+
+    @model_validator(mode="after")
+    def validate_existing_build_evidence(self):
+        if bool(self.existing_build_nvr) != bool(self.existing_build_issue_key):
+            raise ValueError(
+                "existing_build_nvr and existing_build_issue_key must either both be set or both be null"
+            )
+        return self
 
     @property
     def all_jira_issues(self) -> list[str]:

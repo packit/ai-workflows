@@ -30,7 +30,6 @@ from urllib.parse import urljoin
 import backoff
 import redis.asyncio as redis
 import requests
-from pydantic import ValidationError
 
 from ymir.common.base_utils import fix_await, get_jira_auth_headers, redis_client
 from ymir.common.constants import JIRA_SEARCH_PATH, JiraLabels, RedisQueues
@@ -490,10 +489,22 @@ class JiraIssueFetcher:
         Get all existing issue keys from all Redis queues to avoid duplicates
         """
         try:
+            queued_triage_keys = await self._get_queued_triage_issue_keys(redis_conn)
+            queued_reproducer_keys = await self._get_queued_reproducer_issue_keys(redis_conn)
             # All Redis queues and lists to check
-            queue_names = list(RedisQueues.all_queues())
+            queue_names = [
+                queue_name
+                for queue_name in RedisQueues.all_queues()
+                if queue_name
+                not in (
+                    RedisQueues.TRIAGE_QUEUE.value,
+                    RedisQueues.TRIAGE_QUEUE_TODO.value,
+                    RedisQueues.REPRODUCER_QUEUE.value,
+                    RedisQueues.REPRODUCER_QUEUE_TODO.value,
+                )
+            ]
 
-            existing_keys = set()
+            existing_keys = set(queued_triage_keys) | queued_reproducer_keys
 
             for queue_name in queue_names:
                 try:
@@ -587,49 +598,12 @@ class JiraIssueFetcher:
                     logger.warning(f"Error checking {queue_name}: {e}")
                     continue
 
-            # Delayed ZSET queues hold Task payloads awaiting retry. Without
-            # scanning them, a task whose in-progress label goes stale while its
-            # retry is still delayed would be enqueued again by the fetcher and
-            # later run twice (once re-fetched, once promoted).
-            for queue_name in (
-                RedisQueues.TRIAGE_DELAYED_QUEUE.value,
-                RedisQueues.REPRODUCER_DELAYED_QUEUE.value,
-            ):
-                try:
-                    delayed_items = await fix_await(redis_conn.zrange(queue_name, 0, -1))
-                    queue_count = 0
-                    for item in delayed_items:
-                        try:
-                            task = Task.model_validate_json(item)
-                            issue_key = None
-                            if task.metadata:
-                                if queue_name == RedisQueues.TRIAGE_DELAYED_QUEUE.value:
-                                    try:
-                                        issue_key = TriageInputSchema.model_validate(
-                                            task.metadata
-                                        ).issue.upper()
-                                    except ValidationError:
-                                        issue_key = _issue_key_from_metadata(task.metadata.get("jira_issue"))
-                                else:
-                                    issue_key = _issue_key_from_metadata(task.metadata.get("jira_issue"))
-                            if issue_key:
-                                existing_keys.add(issue_key)
-                                queue_count += 1
-                        except (json.JSONDecodeError, ValueError) as e:
-                            logger.warning(f"Failed to parse item from {queue_name}: {e}")
-                            continue
-                    if queue_count > 0:
-                        logger.info(f"Found {queue_count} existing issues in {queue_name}")
-                except Exception as e:
-                    logger.warning(f"Error checking {queue_name}: {e}")
-                    continue
-
             logger.info(f"Found {len(existing_keys)} total existing issues across all queues")
             return existing_keys
 
         except Exception as e:
             logger.error(f"Error checking existing queue items: {e}")
-            return set()
+            raise
 
     async def _get_locked_issue_keys(self, redis_conn: redis.Redis) -> set[str]:
         """Return issue keys that currently have an active triage lock.
@@ -643,11 +617,74 @@ class JiraIssueFetcher:
             locked_keys.add(issue_key)
         return locked_keys
 
+    async def _get_queued_triage_issue_keys(self, redis_conn: redis.Redis) -> set[str]:
+        """Return issue keys with an actual queued or delayed triage task."""
+        issue_keys: set[str] = set()
+        items = await fix_await(
+            redis_conn.eval(
+                "local result = redis.call('LRANGE', KEYS[1], 0, -1); "
+                "for _, item in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do "
+                "table.insert(result, item); end; "
+                "for _, item in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do "
+                "table.insert(result, item); end; return result",
+                3,
+                RedisQueues.TRIAGE_QUEUE.value,
+                RedisQueues.TRIAGE_QUEUE_TODO.value,
+                RedisQueues.TRIAGE_DELAYED_QUEUE.value,
+            )
+        )
+        for item in items:
+            try:
+                task = Task.model_validate_json(item)
+                try:
+                    issue_key = TriageInputSchema.model_validate(task.metadata).issue
+                except ValueError:
+                    issue_key = _issue_key_from_metadata(task.metadata.get("jira_issue"))
+                if issue_key:
+                    issue_keys.add(issue_key.upper())
+            except ValueError as error:
+                logger.warning("Failed to parse queued triage task: %s", error)
+        return issue_keys
+
+    async def _get_queued_reproducer_issue_keys(self, redis_conn: redis.Redis) -> set[str]:
+        """Return reproducer issue keys from one atomic list/ZSET snapshot."""
+        items = await fix_await(
+            redis_conn.eval(
+                "local result = redis.call('LRANGE', KEYS[1], 0, -1); "
+                "for _, item in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do "
+                "table.insert(result, item); end; "
+                "for _, item in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do "
+                "table.insert(result, item); end; return result",
+                3,
+                RedisQueues.REPRODUCER_QUEUE.value,
+                RedisQueues.REPRODUCER_QUEUE_TODO.value,
+                RedisQueues.REPRODUCER_DELAYED_QUEUE.value,
+            )
+        )
+        issue_keys: set[str] = set()
+        for item in items:
+            try:
+                task = Task.model_validate_json(item)
+                issue_key = _issue_key_from_metadata(task.metadata.get("jira_issue"))
+                if issue_key:
+                    issue_keys.add(issue_key)
+            except ValueError as error:
+                logger.warning("Failed to parse queued reproducer task: %s", error)
+        return issue_keys
+
     async def _get_queue_depth(self, redis_conn: redis.Redis) -> int:
-        """Return the combined depth of the two queues this fetcher pushes to."""
-        triage_depth = await fix_await(redis_conn.llen(RedisQueues.TRIAGE_QUEUE.value))
-        todo_depth = await fix_await(redis_conn.llen(RedisQueues.TRIAGE_QUEUE_TODO.value))
-        return triage_depth + todo_depth
+        """Return queued and delayed triage work counted by backlog throttling."""
+        depth = await fix_await(
+            redis_conn.eval(
+                "return redis.call('LLEN', KEYS[1]) + redis.call('LLEN', KEYS[2]) "
+                "+ redis.call('ZCARD', KEYS[3])",
+                3,
+                RedisQueues.TRIAGE_QUEUE.value,
+                RedisQueues.TRIAGE_QUEUE_TODO.value,
+                RedisQueues.TRIAGE_DELAYED_QUEUE.value,
+            )
+        )
+        return int(depth)
 
     async def push_issues_to_queue(
         self, issues: list[dict[str, Any]], max_issues_override: int | None = None
@@ -670,6 +707,7 @@ class JiraIssueFetcher:
             user_triggered_keys = set()
             retry_needed_keys = set()
             triage_only_keys = set()
+            queued_triage_keys: set[str] | None = None
             # Extend existing_keys with issues that have Ymir labels (except ymir_retry_needed,
             # ymir_todo and ymir_todo_triage, which all signal a re-run is wanted).
             for issue in issues:
@@ -766,7 +804,12 @@ class JiraIssueFetcher:
                 # payload (package, patch_urls, target_branch, etc.) only ever
                 # existed in the now-unrecoverable Redis message.
                 stale_label = self._find_stale_in_flight_label(issue, ymir_labels)
+                task_still_queued = False
                 if stale_label and issue_key in existing_keys:
+                    if queued_triage_keys is None:
+                        queued_triage_keys = await self._get_queued_triage_issue_keys(redis_conn)
+                    task_still_queued = issue_key in queued_triage_keys
+                if stale_label and task_still_queued:
                     # The label looks abandoned, but its payload is still sitting in a
                     # live Redis queue (e.g. the SIGTERM handler already re-pushed it,
                     # or a downstream queue is simply backed up — ymir_triaged_backport

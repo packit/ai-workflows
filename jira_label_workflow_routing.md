@@ -249,3 +249,15 @@ lock is released. Brew and Jira verification retries wait 60 seconds per attempt
 failed in-progress label writes wait 60 seconds. Queue polling promotes due tasks
 atomically, retaining their attempt count and user-triggered priority, so backoff
 leaves worker slots free for other issues.
+
+Queue-depth throttling counts `triage_queue`, `triage_queue_todo`, and the
+`triage_queue_delayed` ZSET. Delayed retries therefore reserve backlog capacity
+before promotion and cannot cause the configured threshold to be exceeded by a
+full delayed batch. The three depths are read in one Redis Lua invocation so a
+concurrent delayed-task promotion cannot be omitted between separate reads.
+
+Stale `ymir_triage_in_progress` recovery checks only normal, priority, and
+delayed triage tasks. Reproducer retries are tracked separately and cannot
+suppress recovery of a missing triage task for the same issue. Normal, priority,
+and delayed triage payloads are read in one Lua snapshot, so delayed promotion
+cannot make a task disappear between separate list and ZSET reads.

@@ -1041,6 +1041,13 @@ def validate_triage_output(
             "postponed_y_stream is set by the eligibility check, not by triage. If you believe "
             "this issue is waiting on a Z-stream clone, use open-ended-analysis and explain why."
         )
+    if resolution == Resolution.ALREADY_FIXED:
+        raise ValueError(
+            "already-fixed is an internal verified outcome. Return the underlying required "
+            "action: rebase with existing_build_nvr/existing_build_issue_key only when the "
+            "issue satisfies the rebase criteria; rebuild for dependency fixes; or backport/"
+            "clarification-needed for targeted patches."
+        )
 
     data = payload.get("data")
     if not isinstance(data, dict):
@@ -1070,46 +1077,6 @@ def validate_triage_output(
             "postponed_pr_pending requires the upstream PR/MR URL(s) in `data.blocker_references`."
         )
 
-    # An already-fixed answer asks a human to add a build to errata; without the
-    # verified build reference that action cannot be carried out, and without
-    # the completed issue reference the claim cannot be substantiated in Jira.
-    if resolution == Resolution.ALREADY_FIXED:
-        if not validated_data.package_nvr:
-            raise ValueError(
-                "already-fixed requires the verified build NVR in `data.package_nvr` "
-                "(the Fixed in Build value of the completed issue you found). If you cannot "
-                "identify a matching completed build, use clarification-needed instead."
-            )
-        if not validated_data.package_issue_key:
-            raise ValueError(
-                "already-fixed requires the Jira issue key of the completed build in "
-                "`data.package_issue_key`, so the claim can be cross-checked against the "
-                "issue's status and Fixed in Build value. If you cannot identify the "
-                "completed issue, use clarification-needed instead."
-            )
-        if not validated_data.target_version:
-            raise ValueError(
-                "already-fixed requires the rebase target version in `data.target_version` "
-                "(the package version that contains the fix), so the named build can be "
-                "checked to be at that version or newer. If you cannot determine the target "
-                "version, use clarification-needed instead."
-            )
-
-    # For rebuilds (dependency fixes) the workflow verifies from build logs whether
-    # the package was already rebuilt with the fixed dependency; an LLM-produced
-    # already-fixed would skip that verification.
-    if resolution == Resolution.ALREADY_FIXED and (
-        validated_data.dependency_issue_key
-        or validated_data.required_dependency_nvr
-        or validated_data.used_dependency_nvr
-    ):
-        raise ValueError(
-            "already-fixed cannot be used for rebuilds (dependency fixes): whether the "
-            "package was already rebuilt with the fixed dependency is verified "
-            "automatically from build logs. Return `rebuild` instead and let the "
-            "verification run."
-        )
-
     # `data` is an untagged union, so stray keys (e.g. `version` in a rebuild answer)
     # could make the final parse pick another resolution's model. Keep only the
     # fields of the model chosen by `resolution`.
@@ -1127,6 +1094,45 @@ def validate_triage_output(
     return normalized
 
 
+def _convert_rebase_with_existing_build(output: OutputSchema) -> OutputSchema:
+    """Convert model-supplied existing-build evidence only after a REBASE decision."""
+    if output.resolution != Resolution.REBASE or not isinstance(output.data, RebaseData):
+        return output
+    if not output.data.existing_build_nvr:
+        return output
+    data = output.data
+    explanation = (
+        f"The requested rebase of {data.package} to {data.version} already has a "
+        f"completed build ({data.existing_build_nvr}, tracked by "
+        f"{data.existing_build_issue_key})."
+    )
+    if data.triage_summary:
+        explanation += f"\n\nTriage summary: {data.triage_summary}"
+    return OutputSchema(
+        confidence=output.confidence,
+        resolution=Resolution.ALREADY_FIXED,
+        data=AlreadyFixedData(
+            explanation=explanation,
+            jira_issue=data.jira_issue,
+            package=data.package,
+            package_nvr=data.existing_build_nvr,
+            package_issue_key=data.existing_build_issue_key,
+            target_version=data.version,
+            cve_id=data.cve_id,
+            fix_version=data.fix_version,
+        ),
+    )
+
+
+def _fix_versions_equivalent(left: str, right: str) -> bool:
+    """Compare canonical release identity while accepting equivalent Z-stream spellings."""
+    left_parsed = parse_rhel_version(left)
+    right_parsed = parse_rhel_version(right)
+    if left_parsed is not None and right_parsed is not None:
+        return left_parsed == right_parsed
+    return left.casefold() == right.casefold()
+
+
 def _request_clarification(state, findings: str, additional_info_needed: str) -> None:
     """Replace the triage result with a clarification, preserving confidence.
 
@@ -1142,6 +1148,19 @@ def _request_clarification(state, findings: str, additional_info_needed: str) ->
             jira_issue=state.jira_issue,
         ),
     )
+
+
+def _clarify_existing_rebase_if_applicability_unavailable(state: TriageState) -> bool:
+    """Prevent an existing-build rebase from bypassing an unavailable CVE check."""
+    data = state.triage_result.data
+    if state.triage_result.resolution != Resolution.REBASE or not getattr(data, "existing_build_nvr", None):
+        return False
+    _request_clarification(
+        state,
+        "The rebase already has existing-build evidence, but CVE applicability could not be verified.",
+        "Please verify applicability manually before using the existing build for errata processing.",
+    )
+    return True
 
 
 def _jira_issue_not_accessible(error: Exception) -> bool:
@@ -1650,6 +1669,12 @@ async def run_workflow(
                 Resolution.REBUILD,
             ]:
                 return "determine_target_branch"
+            # Existing-build evidence from a REBASE decision names a build the
+            # workflow has not verified. Resolve and cross-check it against Brew
+            # before publishing, so a stray non-empty NVR cannot route a ticket to
+            # ALREADY_FIXED. (Rebuild already-fixed results are set directly by
+            # verify_rebuild_buildroot, which returns comment_result() and never
+            # reaches this router.)
             if state.triage_result.resolution == Resolution.ALREADY_FIXED:
                 return "verify_already_fixed"
             if state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED:
@@ -1738,6 +1763,9 @@ async def run_workflow(
             if state.triage_result.resolution == Resolution.REBUILD:
                 return "consolidate_rebuild_siblings"
             if state.triage_result.resolution == Resolution.REBASE:
+                state.triage_result = _convert_rebase_with_existing_build(state.triage_result)
+                if state.triage_result.resolution == Resolution.ALREADY_FIXED:
+                    return "verify_already_fixed"
                 return "consolidate_rebase_siblings"
             return "comment_in_jira"
 
@@ -1792,7 +1820,7 @@ async def run_workflow(
                 # The model value is normalized in run_triage_analysis; compare
                 # case-insensitively so a differently-cased but equal release
                 # (e.g. RHEL-9.8 vs rhel-9.8) is not a data inconsistency.
-                if fix_version and fix_version.lower() != ticket_fix_version.lower():
+                if fix_version and not _fix_versions_equivalent(fix_version, ticket_fix_version):
                     logger.warning(
                         f"Model fix version {fix_version!r} disagrees with ticket fix "
                         f"version {ticket_fix_version!r} for {state.jira_issue}"
@@ -1812,6 +1840,8 @@ async def run_workflow(
                     )
                     return "comment_in_jira"
                 fix_version = ticket_fix_version
+                if hasattr(data, "fix_version"):
+                    data.fix_version = ticket_fix_version
             else:
                 # No authoritative fix version even after the re-fetch: do not
                 # silently trust the model's value. An empty fix version makes
@@ -1926,6 +1956,8 @@ async def run_workflow(
 
             if not state.target_branch:
                 logger.warning("No target branch — skipping applicability check")
+                if _clarify_existing_rebase_if_applicability_unavailable(state):
+                    return "comment_in_jira"
                 if resolution == Resolution.CLARIFICATION_NEEDED:
                     state.applicability_check_skipped = True
                 return "comment_in_jira"
@@ -1983,6 +2015,8 @@ async def run_workflow(
                             f"skipping applicability check"
                         )
                         state.applicability_check_skipped = True
+                        if _clarify_existing_rebase_if_applicability_unavailable(state):
+                            return "comment_in_jira"
                         if state.triage_result.resolution == Resolution.REBUILD:
                             return "consolidate_rebuild_siblings"
                         if state.triage_result.resolution == Resolution.REBASE:
@@ -2007,6 +2041,8 @@ async def run_workflow(
             except Exception as e:
                 logger.warning(f"Could not prep sources for applicability check: {e}")
                 state.applicability_check_skipped = True
+                if _clarify_existing_rebase_if_applicability_unavailable(state):
+                    return "comment_in_jira"
                 if state.triage_result.resolution == Resolution.REBUILD:
                     return "verify_rebuild_buildroot"
                 if state.triage_result.resolution == Resolution.REBASE:
@@ -2109,10 +2145,15 @@ async def run_workflow(
             except Exception as e:
                 logger.warning(f"Applicability check failed: {e}")
                 state.applicability_check_skipped = True
+                if _clarify_existing_rebase_if_applicability_unavailable(state):
+                    return "comment_in_jira"
 
             if state.triage_result.resolution == Resolution.REBUILD:
                 return "verify_rebuild_buildroot"
             if state.triage_result.resolution == Resolution.REBASE:
+                state.triage_result = _convert_rebase_with_existing_build(state.triage_result)
+                if state.triage_result.resolution == Resolution.ALREADY_FIXED:
+                    return "verify_already_fixed"
                 return "consolidate_rebase_siblings"
             return "comment_in_jira"
 
@@ -2798,30 +2839,36 @@ async def run_workflow(
                 auto_chain=auto_chain,
                 triage_only=_defers_fix(state.triage_result.resolution, state.triage_only),
             )
+            suffix = ""
             if state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED:
                 if state.applicability_findings:
-                    comment_text += f"\n\n*CVE applicability findings*: {state.applicability_findings}"
+                    suffix += f"\n\n*CVE applicability findings*: {state.applicability_findings}"
                 if state.applicability_check_skipped:
-                    comment_text += (
+                    suffix += (
                         "\n\n_Note: CVE applicability check could not be performed; "
                         "manual applicability review is needed._"
                     )
             elif state.applicability_check_skipped:
-                comment_text += (
+                suffix += (
                     "\n\n_Note: CVE applicability check could not be performed "
                     f"({state.applicability_skip_reason})._"
                 )
             if state.hold_for_manual_branch_creation:
-                comment_text += "\n\n---\n" + tasks.manual_branch_creation_comment(
+                suffix += "\n\n---\n" + tasks.manual_branch_creation_comment(
                     state.triage_result.data.package, state.target_branch, state.jira_issue
                 )
+            comment_text += suffix
             if len(comment_text) > _JIRA_COMMENT_MAX_CHARS:
                 logger.warning(
-                    "Truncating oversized Jira comment for %s by %d characters",
+                    "Truncating oversized Jira comment body for %s by %d characters",
                     state.jira_issue,
                     len(comment_text) - _JIRA_COMMENT_MAX_CHARS,
                 )
-                comment_text = comment_text[:_JIRA_COMMENT_MAX_CHARS]
+                available_body = max(0, _JIRA_COMMENT_MAX_CHARS - len(suffix))
+                comment_text = comment_text[:available_body] + suffix
+                if len(comment_text) > _JIRA_COMMENT_MAX_CHARS:
+                    # A pathological suffix must still respect Jira's hard limit.
+                    comment_text = comment_text[:_JIRA_COMMENT_MAX_CHARS]
             logger.info(f"Result to be put in Jira comment: {comment_text}")
             if dry_run:
                 return Workflow.END
@@ -3108,7 +3155,16 @@ async def main() -> None:
                 requeue = await _process_triage_locked(task, input)
             if requeue is not None:
                 if len(requeue) > 2:
-                    await schedule_task(redis, RedisQueues.TRIAGE_DELAYED_QUEUE.value, requeue[1], requeue[2])
+                    try:
+                        await schedule_task(
+                            redis,
+                            RedisQueues.TRIAGE_DELAYED_QUEUE.value,
+                            requeue[1],
+                            requeue[2],
+                        )
+                    except Exception:
+                        logger.exception("Failed to schedule delayed triage retry; preserving task in queue")
+                        await fix_await(redis.lpush(requeue[0], requeue[1]))
                 else:
                     await fix_await(redis.lpush(requeue[0], requeue[1]))
 

@@ -256,10 +256,19 @@ async def test_get_existing_issue_keys(fetcher, mock_redis_context):
     )
 
     mock_redis, _ = mock_redis_context
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value({"EXISTING-1", "EXISTING-TODO-1"})
+    )
     # Dynamically mock every queue so the test stays robust against future
     # additions to RedisQueues. The two triage queues return seeded tasks;
     # everything else is empty.
-    for queue in RedisQueues.all_queues():
+    for queue in RedisQueues.all_queues() - {
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+    }:
         if queue == RedisQueues.TRIAGE_QUEUE.value:
             mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
                 create_async_mock_return_value([triage_task_json])
@@ -280,6 +289,18 @@ async def test_get_existing_issue_keys(fetcher, mock_redis_context):
 
 
 @pytest.mark.asyncio
+async def test_get_existing_issue_keys_fails_closed_when_atomic_snapshot_fails(fetcher, mock_redis_context):
+    mock_redis, _ = mock_redis_context
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_raise(
+        ConnectionError("Redis unavailable")
+    )
+    mock_redis.should_receive("lrange").never()
+
+    with pytest.raises(ConnectionError, match="Redis unavailable"):
+        await fetcher._get_existing_issue_keys(mock_redis)
+
+
+@pytest.mark.asyncio
 async def test_get_existing_issue_keys_includes_reproducer_queues(fetcher, mock_redis_context):
     """Queued reproducer tasks must be visible to the duplicate/stale guard.
 
@@ -287,31 +308,22 @@ async def test_get_existing_issue_keys_includes_reproducer_queues(fetcher, mock_
     ymir_reproducer_in_progress would be flipped even while work is still
     sitting in Redis.
     """
-    reproducer_task_json = json.dumps(
-        {"metadata": {"jira_issue": "RHEL-REPRO-1", "package": "bind"}, "attempts": 0}
-    )
-    reproducer_todo_json = json.dumps(
-        {
-            "metadata": {"jira_issue": "RHEL-REPRO-TODO", "package": "bind"},
-            "attempts": 0,
-            "user_triggered": True,
-        }
-    )
-
     mock_redis, _ = mock_redis_context
-    for queue in RedisQueues.all_queues():
-        if queue == RedisQueues.REPRODUCER_QUEUE.value:
-            mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
-                create_async_mock_return_value([reproducer_task_json])
-            )
-        elif queue == RedisQueues.REPRODUCER_QUEUE_TODO.value:
-            mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
-                create_async_mock_return_value([reproducer_todo_json])
-            )
-        else:
-            mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
-                create_async_mock_return_value([])
-            )
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value({"RHEL-REPRO-1", "RHEL-REPRO-TODO"})
+    )
+    for queue in RedisQueues.all_queues() - {
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.REPRODUCER_QUEUE.value,
+        RedisQueues.REPRODUCER_QUEUE_TODO.value,
+    }:
+        mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
+            create_async_mock_return_value([])
+        )
 
     result = await fetcher._get_existing_issue_keys(mock_redis)
 
@@ -336,7 +348,16 @@ async def test_get_existing_issue_keys_handles_error_list_entry_wrapper(fetcher,
     )
 
     mock_redis, _ = mock_redis_context
-    for queue in RedisQueues.all_queues():
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    for queue in RedisQueues.all_queues() - {
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+    }:
         if queue == RedisQueues.ERROR_LIST.value:
             mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
                 create_async_mock_return_value([wrapped_entry_json])
@@ -355,6 +376,9 @@ async def test_get_existing_issue_keys_handles_error_list_entry_wrapper(fetcher,
 async def test_push_issues_to_queue(fetcher, mock_redis_context):
     """Test pushing new issues to the triage queue."""
     mock_redis, _ = mock_redis_context
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
     # Create a real task and get its JSON representation
     task = Task.from_issue("NEW-1")
     task_json = task.to_json()
@@ -570,20 +594,21 @@ async def test_push_issues_to_queue_skip_ignored_components(fetcher, mock_redis_
 
 
 @pytest.mark.asyncio
-async def test_get_queue_depth_sums_both_queues(fetcher, mock_redis_context):
-    """_get_queue_depth returns the combined depth of triage_queue and triage_queue_todo."""
+async def test_get_queue_depth_includes_delayed_retries(fetcher, mock_redis_context):
+    """Delayed tasks consume backlog capacity before they are promoted."""
     mock_redis, _ = mock_redis_context
 
-    mock_redis.should_receive("llen").with_args(RedisQueues.TRIAGE_QUEUE.value).and_return(
-        create_async_mock_return_value(7)
-    )
-    mock_redis.should_receive("llen").with_args(RedisQueues.TRIAGE_QUEUE_TODO.value).and_return(
-        create_async_mock_return_value(3)
-    )
+    mock_redis.should_receive("eval").with_args(
+        "return redis.call('LLEN', KEYS[1]) + redis.call('LLEN', KEYS[2]) + redis.call('ZCARD', KEYS[3])",
+        3,
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_DELAYED_QUEUE.value,
+    ).and_return(create_async_mock_return_value(15))
 
     depth = await fetcher._get_queue_depth(mock_redis)
 
-    assert depth == 10
+    assert depth == 15
 
 
 @pytest.mark.asyncio
@@ -864,6 +889,12 @@ async def test_run_tops_up_when_below_threshold(fetcher, mock_redis_context):
 async def test_run_full_workflow_with_labeled_issues(fetcher, mock_redis_context):
     """Test the complete run workflow with issues that have different label states."""
     mock_redis, _ = mock_redis_context
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
 
     # Create test issues with different label states. All of these are
     # *already known to Redis* (added to lists/queues below), so the
@@ -993,7 +1024,10 @@ async def test_run_full_workflow_with_labeled_issues(fetcher, mock_redis_context
         RedisQueues.CLARIFICATION_NEEDED_QUEUE.value,
         RedisQueues.ERROR_LIST.value,
     }
-    for queue in RedisQueues.all_queues():
+    for queue in RedisQueues.all_queues() - {
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+    }:
         if queue not in seeded_queues:
             mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
                 create_async_mock_return_value([])
@@ -1678,7 +1712,12 @@ async def test_push_stale_triage_in_progress_reenqueued(fetcher, mock_redis_cont
         }
     ]
 
+    # A reproducer task may exist for the same issue, but only an actual triage
+    # task suppresses stale triage recovery.
     flexmock(fetcher).should_receive("_get_existing_issue_keys").and_return(
+        create_async_mock_return_value({"STUCK-REPRO"})
+    )
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
         create_async_mock_return_value(set())
     )
 
@@ -1704,6 +1743,30 @@ async def test_push_stale_triage_in_progress_reenqueued(fetcher, mock_redis_cont
     result = await fetcher.push_issues_to_queue(issues)
 
     assert result == 1
+
+
+@pytest.mark.asyncio
+async def test_push_stale_triage_still_skips_when_triage_task_exists(fetcher, mock_redis_context):
+    mock_redis, _ = mock_redis_context
+    issues = [
+        {
+            "key": "STUCK-TRIAGE",
+            "fields": {
+                "labels": [JiraLabels.TRIAGE_IN_PROGRESS.value],
+                "updated": _STALE_UPDATED,
+            },
+        }
+    ]
+    flexmock(fetcher).should_receive("_get_existing_issue_keys").and_return(
+        create_async_mock_return_value({"STUCK-TRIAGE"})
+    )
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value({"STUCK-TRIAGE"})
+    )
+    flexmock(fetcher).should_receive("_edit_jira_labels").never()
+    mock_redis.should_receive("lpush").never()
+
+    assert await fetcher.push_issues_to_queue(issues) == 0
 
 
 @pytest.mark.asyncio
@@ -1809,6 +1872,9 @@ async def test_push_stale_label_skipped_when_still_queued_in_redis(fetcher, mock
     flexmock(fetcher).should_receive("_get_existing_issue_keys").and_return(
         create_async_mock_return_value({"STUCK-QUEUED"})
     )
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value({"STUCK-QUEUED"})
+    )
     flexmock(fetcher).should_receive("_edit_jira_labels").never()
     mock_redis.should_receive("lpush").never()
 
@@ -1885,6 +1951,9 @@ async def test_push_stale_reenqueue_skips_when_flip_fails(fetcher, mock_redis_co
     flexmock(fetcher).should_receive("_get_existing_issue_keys").and_return(
         create_async_mock_return_value(set())
     )
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
     flexmock(fetcher).should_receive("_edit_jira_labels").and_raise(
         requests.HTTPError("Jira write failed")
     ).once()
@@ -1920,6 +1989,9 @@ async def test_push_stale_reenqueue_dry_run_skips_flip_but_still_pushes(monkeypa
     ]
 
     flexmock(fetcher).should_receive("_get_existing_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
         create_async_mock_return_value(set())
     )
     flexmock(fetcher).should_receive("_edit_jira_labels").never()
@@ -2095,27 +2167,43 @@ async def test_get_existing_issue_keys_includes_delayed_queues(fetcher, mock_red
     scanning the ZSETs, a stale in-progress label would make the fetcher
     enqueue a duplicate while the original task is still scheduled.
     """
-    triage_delayed_json = json.dumps({"metadata": {"issue": "RHEL-DELAYED-1"}, "attempts": 1})
-    reproducer_delayed_json = json.dumps(
-        {"metadata": {"jira_issue": "RHEL-DELAYED-REPRO", "package": "bind"}, "attempts": 1}
-    )
-
     mock_redis, _ = mock_redis_context
-    for queue in RedisQueues.all_queues():
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value({"RHEL-DELAYED-1"})
+    )
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value({"RHEL-DELAYED-REPRO"})
+    )
+    for queue in RedisQueues.all_queues() - {
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+    }:
         mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
             create_async_mock_return_value([])
         )
-    mock_redis.should_receive("zrange").with_args(RedisQueues.TRIAGE_DELAYED_QUEUE.value, 0, -1).and_return(
-        create_async_mock_return_value([triage_delayed_json])
-    )
-    mock_redis.should_receive("zrange").with_args(
-        RedisQueues.REPRODUCER_DELAYED_QUEUE.value, 0, -1
-    ).and_return(create_async_mock_return_value([reproducer_delayed_json]))
 
     result = await fetcher._get_existing_issue_keys(mock_redis)
 
     assert "RHEL-DELAYED-1" in result
     assert "RHEL-DELAYED-REPRO" in result
+
+
+@pytest.mark.asyncio
+async def test_get_queued_triage_issue_keys_excludes_reproducer_delays(fetcher, mock_redis_context):
+    triage_task = Task.from_issue("RHEL-TRIAGE-DELAYED").model_dump_json()
+    mock_redis, _ = mock_redis_context
+    mock_redis.should_receive("eval").with_args(
+        str,
+        3,
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_DELAYED_QUEUE.value,
+    ).and_return(create_async_mock_return_value([triage_task]))
+    mock_redis.should_receive("zrange").with_args(RedisQueues.REPRODUCER_DELAYED_QUEUE.value, 0, -1).never()
+
+    result = await fetcher._get_queued_triage_issue_keys(mock_redis)
+
+    assert result == {"RHEL-TRIAGE-DELAYED"}
 
 
 @pytest.mark.asyncio
@@ -2126,22 +2214,20 @@ async def test_get_existing_issue_keys_skips_invalid_delayed_metadata(fetcher, m
     and abort the scan of the remaining delayed tasks, so the valid key
     queued after the invalid one was never deduplicated.
     """
-    invalid_json = json.dumps({"metadata": {"jira_issue": 12345}, "attempts": 1})
-    valid_json = json.dumps(
-        {"metadata": {"jira_issue": "RHEL-AFTER-INVALID", "package": "bind"}, "attempts": 1}
-    )
-
     mock_redis, _ = mock_redis_context
-    for queue in RedisQueues.all_queues():
+    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value({"RHEL-AFTER-INVALID"})
+    )
+    for queue in RedisQueues.all_queues() - {
+        RedisQueues.TRIAGE_QUEUE.value,
+        RedisQueues.TRIAGE_QUEUE_TODO.value,
+    }:
         mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
             create_async_mock_return_value([])
         )
-    mock_redis.should_receive("zrange").with_args(RedisQueues.TRIAGE_DELAYED_QUEUE.value, 0, -1).and_return(
-        create_async_mock_return_value([])
-    )
-    mock_redis.should_receive("zrange").with_args(
-        RedisQueues.REPRODUCER_DELAYED_QUEUE.value, 0, -1
-    ).and_return(create_async_mock_return_value([invalid_json, valid_json]))
 
     result = await fetcher._get_existing_issue_keys(mock_redis)
 

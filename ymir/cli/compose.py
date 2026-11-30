@@ -67,7 +67,7 @@ def submit_triage(compose_file: Path, issue: str, *, dry_run: bool, force_cve_tr
         "triage-cli",
         "python3",
         "-m",
-        "ymir.agents.temporal_triage_admin",
+        "ymir.agents.triage.admin",
         "submit",
         issue,
         "--wait",

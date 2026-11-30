@@ -196,7 +196,7 @@ process:
 		echo "ERROR: ISSUE parameter is required. Usage: make process ISSUE=RHEL-XXXX [SUSTAINING=true]"; \
 		exit 1; \
 	fi
-	oc exec deployment/triage-controller -- python3 -m ymir.agents.temporal_triage_admin submit "$(ISSUE)" \
+	oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin submit "$(ISSUE)" \
 		$(if $(filter true,$(FORCE_CVE_TRIAGE)),--force-cve-triage)
 
 # Manually enqueue a reproducer job (also when TRIAGE_ENQUEUE_REPRODUCER=false).

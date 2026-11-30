@@ -1,6 +1,5 @@
 import json
 import re
-from pathlib import Path
 
 import pytest
 from beeai_framework.tools import ToolError
@@ -9,15 +8,13 @@ from pydantic import BaseModel
 from pydantic_ai.messages import ModelResponse, RetryPromptPart, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from ymir.agents import pydantic_agent
 from ymir.agents import (
     tasks as agent_tasks,
 )
-from ymir.agents import (
-    triage_agent as t_agent,
-)
 from ymir.agents.constants import JIRA_COMMENT_TEMPLATE
-from ymir.agents.triage_agent import (
+from ymir.agents.triage import agent as t_agent
+from ymir.agents.triage import pydantic_agent
+from ymir.agents.triage.agent import (
     TriageState,
     _build_reproducer_input,
     _defers_fix,
@@ -1937,7 +1934,7 @@ def test_validate_triage_output_keeps_resolution_model_despite_extra_keys():
 
 
 def _output_format_examples() -> list[dict]:
-    template = Path(t_agent.__file__).parent / "prompts" / "triage" / "output_format.j2"
+    template = t_agent.PROMPTS_DIR / "output_format.j2"
     return [json.loads(block) for block in re.findall(r"```json\n(.*?)```", template.read_text(), re.DOTALL)]
 
 

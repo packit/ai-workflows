@@ -1,6 +1,7 @@
 TEST_IMAGE ?= beeai-tests
 TEST_IMAGE_C9S ?= beeai-tests-c9s
 TEST_TARGET ?= ./tests/unit
+AGENT_TEST_PATHS = $(foreach target,$(TEST_TARGET),$(or $(wildcard ymir/agents/$(target) ymir/agents/triage/$(target)),ymir/agents/$(target)))
 
 CONTAINER_ENGINE ?= $(shell command -v podman 2>/dev/null || echo "docker")
 
@@ -25,11 +26,11 @@ build-test-image-c9s:
 	check-deployment-scripts-in-container check-mr-cleanup-in-container check-api-in-container
 
 define RUN_TESTS
-	PYTHONPATH=$(CURDIR) PYTHONDONTWRITEBYTECODE=1 python3 -m pytest --verbose --showlocals $(addprefix $(1),$(TEST_TARGET))
+	PYTHONPATH=$(CURDIR) PYTHONDONTWRITEBYTECODE=1 python3 -m pytest --verbose --showlocals $(or $(2),$(addprefix $(1),$(TEST_TARGET)))
 endef
 
 check-agents:
-	$(call RUN_TESTS,ymir/agents/)
+	$(call RUN_TESTS,ymir/agents/,$(AGENT_TEST_PATHS))
 check-cli:
 	$(call RUN_TESTS,ymir/cli/)
 check-tools-general:

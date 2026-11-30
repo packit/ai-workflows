@@ -72,8 +72,9 @@ while True:
 IMPORT_PROBE = """
 import importlib
 
-for agent in ('backport', 'rebase', 'rebuild', 'mr_consolidation', 'triage', 'reproducer'):
+for agent in ('backport', 'rebase', 'rebuild', 'mr_consolidation', 'reproducer'):
     importlib.import_module(f'ymir.agents.{agent}_agent')
+importlib.import_module('ymir.agents.triage.agent')
 print('Agent modules imported successfully')
 """
 

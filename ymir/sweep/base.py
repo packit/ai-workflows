@@ -17,11 +17,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal
 
+from ymir.agents.triage.client import TriageIntent, submit_triage_intent
 from ymir.common.base_utils import fix_await
 from ymir.common.constants import JiraLabels
 from ymir.common.jira_api import add_issue_label, get_current_issues, remove_issue_label
 from ymir.common.models import FullIssue
-from ymir.common.temporal_triage import TriageIntent, submit_triage_intent
 from ymir.sweep.comment_parser import CommentData, parse_ymir_comment
 
 

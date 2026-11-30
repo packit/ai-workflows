@@ -13,16 +13,17 @@ from temporalio.common import RetryPolicy, WorkflowIDReusePolicy
 from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
 
 from ymir.agents import tasks
-from ymir.agents import triage_agent as triage
-from ymir.agents.temporal_triage_analysis import (
+from ymir.agents.temporal_worker_pods import WorkerPod, run_in_worker_pod
+from ymir.agents.triage import agent as triage
+from ymir.agents.triage.agent import TriageState
+from ymir.agents.triage.analysis import (
     TriageAnalysisRequest,
     TriageAnalysisResult,
     TriageAnalysisWorkflow,
     _gateway,
 )
-from ymir.agents.temporal_triage_provisioning import TriagePodActivities
-from ymir.agents.temporal_worker_pods import WorkerPod, run_in_worker_pod
-from ymir.agents.triage_agent import TriageState
+from ymir.agents.triage.client import triage_issue_workflow_id
+from ymir.agents.triage.provisioning import TriagePodActivities
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.models import (
@@ -34,7 +35,6 @@ from ymir.common.models import (
     Resolution,
     Task,
 )
-from ymir.common.temporal_triage import triage_issue_workflow_id
 from ymir.common.utils import run_tool
 from ymir.common.version_utils import detect_modular_issue, parse_rhel_version
 from ymir.tools.privileged.jira import SetJiraFieldsToolInput

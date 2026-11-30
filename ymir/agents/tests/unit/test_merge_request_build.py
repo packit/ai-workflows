@@ -21,7 +21,7 @@ from mcp.types import Tool as MCPToolInfo
 
 from ymir.agents import merge_request_agent
 from ymir.agents.package_update_steps import build_mr_note
-from ymir.agents.triage_agent import _map_version_to_module_branch
+from ymir.agents.triage.agent import _map_version_to_module_branch
 from ymir.common.models import BuildOutputSchema, MergeRequestOutputSchema
 
 

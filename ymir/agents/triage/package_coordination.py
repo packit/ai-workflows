@@ -13,8 +13,10 @@ from temporalio.common import WorkflowIDConflictPolicy
 from temporalio.exceptions import ApplicationError, FailureError
 from temporalio.service import RPCError, RPCStatusCode
 
-from ymir.agents.temporal_triage_analysis import _gateway
-from ymir.agents.temporal_triage_publication import (
+from ymir.agents.triage.agent import TriageState, read_rebuild_buildroot
+from ymir.agents.triage.analysis import _gateway
+from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage.publication import (
     PackageStream,
     RedisHandoff,
     TriagePublicationRequest,
@@ -24,12 +26,10 @@ from ymir.agents.temporal_triage_publication import (
     enqueue_triage_handoff,
     stream_rank,
 )
-from ymir.agents.triage_agent import TriageState, read_rebuild_buildroot
 from ymir.common.base_utils import redis_client
 from ymir.common.constants import JiraLabels
 from ymir.common.jira_api import jira_api_get, jira_api_post
 from ymir.common.models import ConsolidatedIssue, RebaseData, RebuildData, Resolution, Task
-from ymir.common.temporal_triage import TriageIntent, submit_triage_intent, triage_issue_workflow_id
 from ymir.common.version_utils import get_fix_version_variants
 
 WAIT_INTERVAL = timedelta(minutes=15)

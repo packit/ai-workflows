@@ -27,6 +27,9 @@ so missing Python dependencies fail before the image is published.
 
 ### Triage runtime
 
+The triage agent, its submission client, and the Temporal controller and
+execution worker live in [ymir.agents.triage](ymir/agents/triage/).
+
 Triage runs its eligibility, analysis, applicability, policy and Jira steps in
 Python. Pydantic AI runs the two model conversations and returns validated
 results. The workflow includes the main Jira issue in the prompt when prefetch
@@ -521,7 +524,7 @@ Valkey instance. The tests use the actual downstream queue names.
 ```bash
 TEMPORAL_TEST_ADDRESS=127.0.0.1:7233 TEMPORAL_TEST_REDIS_URL=redis://127.0.0.1:6389/0 \
   uv run --extra test pytest \
-  ymir/agents/tests/integration/test_temporal_triage_publication.py
+  ymir/agents/triage/tests/integration/test_temporal_triage_publication.py
 ```
 
 ### Run triage through Temporal
@@ -621,7 +624,7 @@ and Jira credentials:
 
 ```bash
 oc exec deployment/triage-controller -- \
-  python3 -m ymir.agents.temporal_triage_admin recover-coordination
+  python3 -m ymir.agents.triage.admin recover-coordination
 ```
 
 For rollback, suspend the fetcher and sweep CronJobs and stop other triage

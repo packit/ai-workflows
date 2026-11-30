@@ -142,7 +142,7 @@ class TestSubmitTriage:
             "triage-cli",
             "python3",
             "-m",
-            "ymir.agents.temporal_triage_admin",
+            "ymir.agents.triage.admin",
             "submit",
             "RHEL-12345",
             "--wait",

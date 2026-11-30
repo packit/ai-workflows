@@ -31,6 +31,7 @@ import backoff
 import redis.asyncio as redis
 import requests
 
+from ymir.agents.triage.client import TriageIntent, connect_triage_ingress, submit_triage_intent
 from ymir.common.base_utils import fix_await, get_jira_auth_headers, redis_client
 from ymir.common.constants import JIRA_SEARCH_PATH, JiraLabels, RedisQueues
 from ymir.common.issue_lock import WORKFLOW_LOCK_PREFIXES
@@ -44,7 +45,6 @@ from ymir.common.models import (
     RebaseOutputSchema,
     Task,
 )
-from ymir.common.temporal_triage import TriageIntent, connect_triage_ingress, submit_triage_intent
 from ymir.common.version_utils import construct_internal_branch_name, parse_rhel_version
 
 logger = logging.getLogger(__name__)

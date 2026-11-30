@@ -71,9 +71,10 @@ apply configmap-service-ca.yml
 
 # Shared ConfigMaps
 apply configmap-agents-env.yml
-apply configmap-agents-env-sustaining.yml
 apply configmap-chat-env.yml
-apply configmap-chat-env-sustaining.yml
+# Sustaining config is applied manually during the testing period.
+# apply configmap-agents-env-sustaining.yml
+# apply configmap-chat-env-sustaining.yml
 apply configmap-endpoints-env.yml
 apply configmap-jira-env.yml
 apply configmap-kerberos-env.yml
@@ -148,15 +149,16 @@ apply deployment-reproducer-agent.yml
 apply deployment-mr-consolidation-agent-c9s.yml
 apply deployment-mr-consolidation-agent-c10s.yml
 
-# Sustaining bucket (SUSTAINING=true). Created at 0 replicas: scale them up
-# when enabling sustaining routing.
-apply deployment-triage-agent-sustaining.yml
-apply deployment-backport-agent-c9s-sustaining.yml
-apply deployment-backport-agent-c10s-sustaining.yml
-apply deployment-rebase-agent-c9s-sustaining.yml
-apply deployment-rebase-agent-c10s-sustaining.yml
-apply deployment-rebuild-agent-c9s-sustaining.yml
-apply deployment-rebuild-agent-c10s-sustaining.yml
+# Sustaining bucket (SUSTAINING=true). Applied manually during the testing
+# period so a regular deploy can't reset scaled-up replicas; uncomment when
+# the manifests carry the target replica counts.
+# apply deployment-triage-agent-sustaining.yml
+# apply deployment-backport-agent-c9s-sustaining.yml
+# apply deployment-backport-agent-c10s-sustaining.yml
+# apply deployment-rebase-agent-c9s-sustaining.yml
+# apply deployment-rebase-agent-c10s-sustaining.yml
+# apply deployment-rebuild-agent-c9s-sustaining.yml
+# apply deployment-rebuild-agent-c10s-sustaining.yml
 
 # Jira Issue Fetcher
 apply imagestream-jira-issue-fetcher.yml
@@ -167,11 +169,12 @@ apply configmap-jira-issue-fetcher-todo-env.yml
 apply cronjob-jira-issue-fetcher.yml
 apply cronjob-jira-issue-fetcher-todo.yml
 
-# Sustaining fetchers (suspended until sustaining routing is enabled).
-apply configmap-jira-issue-fetcher-filter-env-sustaining.yml
-apply configmap-jira-issue-fetcher-todo-env-sustaining.yml
-apply cronjob-jira-issue-fetcher-sustaining.yml
-apply cronjob-jira-issue-fetcher-todo-sustaining.yml
+# Sustaining fetchers: applied manually during the testing period, then
+# uncomment together with the deployments.
+# apply configmap-jira-issue-fetcher-filter-env-sustaining.yml
+# apply configmap-jira-issue-fetcher-todo-env-sustaining.yml
+# apply cronjob-jira-issue-fetcher-sustaining.yml
+# apply cronjob-jira-issue-fetcher-todo-sustaining.yml
 
 # MR Cleanup
 apply imagestream-mr-cleanup.yml

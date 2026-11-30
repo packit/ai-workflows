@@ -1,6 +1,7 @@
 """Shared, host-validated GitLab REST API helpers."""
 
 import os
+import re
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -69,6 +70,19 @@ async def gitlab_api_get(
     return await aiohttp_api_get(url, params=params, headers=gitlab_headers(auth_url), session=session)
 
 
+def _search_matched_as_identifier(needle: str, merge_request: dict[str, Any]) -> bool:
+    """Whether *needle* appears in the MR title/description as a whole identifier.
+
+    ``RHEL-123`` must not match ``RHEL-1234``: alphanumeric boundaries
+    provide the delimiting, separators like ``-`` or ``/`` still count (a
+    branch or directory name legitimately references the issue). Computed
+    programmatically so callers can trust the match without feeding raw
+    contributor text to a model.
+    """
+    haystack = (f"{merge_request.get('title') or ''}\n{merge_request.get('description') or ''}").upper()
+    return re.search(rf"(?<![A-Z0-9]){re.escape(needle.upper())}(?![A-Z0-9])", haystack) is not None
+
+
 async def search_gitlab_project_mrs(
     project: str,
     search: str,
@@ -92,6 +106,16 @@ async def search_gitlab_project_mrs(
             "description": mr.get("description", ""),
             "state": mr["state"],
             "merged_at": mr.get("merged_at"),
+            # Commit SHAs let callers verify changed paths from a local clone
+            # without extra API calls (merge_commit_sha for merge commits,
+            # squash_commit_sha when GitLab squashed the MR).
+            "merge_commit_sha": mr.get("merge_commit_sha"),
+            "squash_commit_sha": mr.get("squash_commit_sha"),
+            "sha": mr.get("sha"),
+            # Programmatic whole-identifier check of the needle (see
+            # _search_matched_as_identifier) so callers can decide relevance
+            # without model-reading raw contributor text.
+            "search_matched_as_identifier": _search_matched_as_identifier(search, mr),
         }
         for mr in data
     ]

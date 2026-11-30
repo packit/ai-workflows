@@ -43,6 +43,7 @@ from ymir.tools.privileged.gitlab import (
     ResolveQeReviewersTool,
     ResolveReviewersTool,
     RetryPipelineJobTool,
+    SearchGitlabProjectMrsTool,
     SetMergeRequestReviewersTool,
     _get_api_diff_url,
     _get_git_auth_args,
@@ -630,6 +631,147 @@ async def test_get_gitlab_project_id_resolves_repository_url():
 
     assert captured_urls == ["https://gitlab.com/api/v4/projects/redhat-ymir-agent%2Frpms%2Fbash"]
     assert output.result == {"id": 4242, "path": "redhat-ymir-agent/rpms/bash"}
+
+
+@pytest.mark.asyncio
+async def test_list_project_merge_requests_filters_by_update_time():
+    """Merged-MR discovery needs a bounded lookback window and merge commit metadata."""
+    captured_requests = []
+
+    @asynccontextmanager
+    async def fake_get(url, **kwargs):
+        captured_requests.append((url, kwargs["params"]))
+
+        async def json_response():
+            return [
+                {
+                    "iid": 7,
+                    "web_url": "https://gitlab.com/redhat/rhel/tests/shared/-/merge_requests/7",
+                    "title": "shared: add regression test",
+                    "state": "merged",
+                    "updated_at": "2026-11-20T10:00:00.000Z",
+                    "merged_at": "2026-11-20T09:55:00.000Z",
+                    "merge_commit_sha": "a" * 40,
+                    "squash_commit_sha": None,
+                    "sha": "b" * 40,
+                }
+            ]
+
+        yield flexmock(json=json_response, raise_for_status=lambda: None, status=200)
+
+    flexmock(aiohttp.ClientSession).should_receive("get").replace_with(fake_get)
+
+    output = await ListProjectMergeRequestsTool().run(
+        input={
+            "project": "redhat/rhel/tests/shared",
+            "state": "merged",
+            "updated_after": "2026-11-13T00:00:00Z",
+            "merged_after": "2026-11-13T00:00:00Z",
+            "order_by": "updated_at",
+            "sort": "desc",
+        }
+    )
+
+    _, params = captured_requests[0]
+    assert params["state"] == "merged"
+    assert params["updated_after"] == "2026-11-13T00:00:00Z"
+    assert params["merged_after"] == "2026-11-13T00:00:00Z"
+    assert params["order_by"] == "updated_at"
+    assert params["sort"] == "desc"
+
+    merge_request = output.result[0]
+    assert merge_request["merged_at"] == "2026-11-20T09:55:00.000Z"
+    assert merge_request["updated_at"] == "2026-11-20T10:00:00.000Z"
+    assert merge_request["merge_commit_sha"] == "a" * 40
+    assert merge_request["squash_commit_sha"] is None
+    assert merge_request["sha"] == "b" * 40
+
+
+@pytest.mark.asyncio
+async def test_list_project_merge_requests_omits_unset_update_filter():
+    """Existing open-MR callers must keep their current query parameters."""
+    captured_requests = []
+
+    @asynccontextmanager
+    async def fake_get(url, **kwargs):
+        captured_requests.append((url, kwargs["params"]))
+
+        async def json_response():
+            return []
+
+        yield flexmock(json=json_response, raise_for_status=lambda: None, status=200)
+
+    flexmock(aiohttp.ClientSession).should_receive("get").replace_with(fake_get)
+
+    await ListProjectMergeRequestsTool().run(
+        input={"project": "redhat/rhel/tests/shared", "labels": ["ymir_reproducer"]}
+    )
+
+    _, params = captured_requests[0]
+    assert "updated_after" not in params
+    assert "merged_after" not in params
+    assert params["labels"] == "ymir_reproducer"
+
+
+@pytest.mark.asyncio
+async def test_search_gitlab_project_mrs_returns_commit_shas():
+    """The agent verifies merged-MR delivery from clone SHAs, so search
+    results must carry them through normalization."""
+    captured_requests = []
+
+    @asynccontextmanager
+    async def fake_get(url, **kwargs):
+        captured_requests.append((url, kwargs["params"]))
+
+        async def json_response():
+            return [
+                {
+                    "iid": 9,
+                    "web_url": "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/9",
+                    "title": "bind: add test",
+                    "description": "for RHEL-77",
+                    "state": "merged",
+                    "merged_at": "2026-11-20T09:55:00.000Z",
+                    "merge_commit_sha": "a" * 40,
+                    "squash_commit_sha": "c" * 40,
+                    "sha": "b" * 40,
+                }
+            ]
+
+        yield flexmock(json=json_response, raise_for_status=lambda: None, status=200)
+
+    flexmock(aiohttp.ClientSession).should_receive("get").replace_with(fake_get)
+
+    output = await SearchGitlabProjectMrsTool().run(
+        input={"project": "redhat/rhel/tests/bind", "search": "RHEL-77", "state": "merged"}
+    )
+
+    _, params = captured_requests[0]
+    assert params["search"] == "RHEL-77"
+    assert params["state"] == "merged"
+
+    merge_request = output.result[0]
+    assert merge_request["merged_at"] == "2026-11-20T09:55:00.000Z"
+    assert merge_request["merge_commit_sha"] == "a" * 40
+    assert merge_request["squash_commit_sha"] == "c" * 40
+    assert merge_request["sha"] == "b" * 40
+    # The needle appears in the description: matched programmatically.
+    assert merge_request["search_matched_as_identifier"] is True
+    assert merge_request["description"] == "for RHEL-77"
+
+    # Feeding a model: descriptions (untrusted contributor text) stay out
+    # while the identifier check and title remain for relevance decisions.
+    stripped = await SearchGitlabProjectMrsTool().run(
+        input={
+            "project": "redhat/rhel/tests/bind",
+            "search": "RHEL-77",
+            "state": "merged",
+            "include_description": False,
+        }
+    )
+    assert "description" not in stripped.result[0]
+    assert stripped.result[0]["search_matched_as_identifier"] is True
+    assert stripped.result[0]["title"] == "bind: add test"
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,7 @@ from specfile import Specfile
 from ymir.agents.constants import BRANCH_PREFIX, JIRA_COMMENT_TEMPLATE, trace_viewer_issue_url
 from ymir.agents.utils import check_subprocess, mcp_tools, run_subprocess, run_tool
 from ymir.common.base_utils import find_spec, is_cs_branch, is_modular_branch, resolve_dist_git_namespace
+from ymir.common.brew import get_latest_candidate_build, get_latest_z_pending_build
 from ymir.common.config import load_rhel_config
 from ymir.common.constants import JiraLabels
 from ymir.common.merge_queue import (  # noqa: F401 — re-exported for agents and tests
@@ -49,7 +50,7 @@ from ymir.common.models import (
     Task,
 )
 from ymir.common.reproducer_lock import resolve_clone_root
-from ymir.common.utils import get_all_sources, get_latest_candidate_build, get_latest_z_pending_build
+from ymir.common.utils import get_all_sources
 from ymir.common.version_utils import (
     construct_internal_branch_name,
     is_older_zstream,

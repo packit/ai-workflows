@@ -67,6 +67,37 @@ async def test_search_jira_issues_follows_next_page_token():
     assert tokens == [None, "next"]
 
 
+@pytest.mark.asyncio
+async def test_search_jira_issues_follows_valid_pagination_beyond_ten_thousand_results():
+    page = 0
+
+    @asynccontextmanager
+    async def post(url, json, headers):
+        nonlocal page
+        page += 1
+        last = page == 201
+        payload = {"issues": [{"key": f"RHEL-{page}-{index}"} for index in range(50)]}
+        if not last:
+            payload["nextPageToken"] = f"page-{page}"
+        else:
+            payload["isLast"] = True
+
+        async def response_json():
+            return payload
+
+        yield flexmock(json=response_json, raise_for_status=lambda: None, status=200)
+
+    flexmock(aiohttp.ClientSession).should_receive("post").replace_with(post)
+
+    tool_input = SearchJiraIssuesToolInput.model_construct(
+        jql="project = RHEL", fields=None, max_results=50, fetch_all=True
+    )
+    result = await SearchJiraIssuesTool()._run(tool_input, None, None)
+
+    assert len(result.result) == 10050
+    assert page == 201
+
+
 @pytest.fixture(autouse=True)
 def mocked_env():
     """Mock Jira settings while preserving unrelated environment reads."""

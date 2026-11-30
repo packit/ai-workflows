@@ -25,12 +25,12 @@ from ymir.common import (
     load_rhel_config,
 )
 from ymir.common.base_utils import get_jira_auth_headers
+from ymir.common.brew import _get_koji_build
 from ymir.common.constants import AIOHTTP_TIMEOUT, CENTOS_STREAM_KOJIHUB_URL
 from ymir.common.cve import CVE_ID_PATTERN
 from ymir.common.cve import extract_cve_ids as extract_cve_ids
 from ymir.common.http_utils import aiohttp_get_with_retries
 from ymir.common.jira_api import JiraRateLimitError, jira_api_get, jira_api_post, jira_api_put
-from ymir.common.utils import _get_koji_build
 from ymir.common.version_utils import (
     get_fix_version_variants,
     get_maintenance_majors,
@@ -1907,7 +1907,7 @@ class SearchJiraIssuesTool(
                         if data.get("isLast") is False:
                             raise ValueError("Jira search omitted the next page token")
                         break
-                    if token in seen_tokens or len(issues) >= 10000:
+                    if token in seen_tokens:
                         raise ValueError("Jira search pagination did not make progress")
                     seen_tokens.add(token)
                     json_payload["nextPageToken"] = token

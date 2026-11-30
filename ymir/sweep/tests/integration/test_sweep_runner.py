@@ -18,9 +18,9 @@ import requests
 from flexmock import flexmock
 
 from ymir.common import CVEEligibilityResult, TriageEligibility
+from ymir.common.brew import BrewBuild
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.models import Issue, IssueStatus
-from ymir.common.utils import BrewBuild
 from ymir.sweep.dependency import DependencySweep
 from ymir.sweep.no_patch import NoPatchSweep
 from ymir.sweep.pr_pending import PRPendingSweep

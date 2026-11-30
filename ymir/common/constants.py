@@ -45,6 +45,10 @@ GIT_SUBPROCESS_RETRY_BACKOFF_BASE = 2
 BREWHUB_URL = "https://brewhub.engineering.redhat.com/brewhub"
 CENTOS_STREAM_KOJIHUB_URL = "https://kojihub.stream.centos.org/kojihub"
 
+FIXED_IN_BUILD_CUSTOM_FIELD = "customfield_10578"
+FIXED_IN_BUILD_JQL_FIELD = "cf[10578]"
+DOWNSTREAM_COMPONENT_CUSTOM_FIELD = "customfield_10669"
+
 JIRA_SEARCH_PATH = "rest/api/3/search/jql"
 
 # Prefix Ymir agents put on every Jira comment; the sweep matches on it to find

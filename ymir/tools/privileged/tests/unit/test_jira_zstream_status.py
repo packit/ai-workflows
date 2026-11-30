@@ -55,7 +55,7 @@ async def test_get_applicable_zstream_variants_upcoming_wins():
 
     variants = await _get_applicable_zstream_variants("9")
     # get_fix_version_variants returns both Y and Z forms for GA transitions
-    assert variants == {"rhel-9.7", "rhel-9.7.z"}
+    assert variants == {"rhel-9.7", "rhel-9.7.z", "rhel-9.7.0.z"}
 
 
 @pytest.mark.asyncio
@@ -67,7 +67,7 @@ async def test_get_applicable_zstream_variants_current_fallback():
 
     variants = await _get_applicable_zstream_variants("11")
     # get_fix_version_variants returns both Y and Z forms
-    assert variants == {"rhel-11.1", "rhel-11.1.z"}
+    assert variants == {"rhel-11.1", "rhel-11.1.z", "rhel-11.1.0.z"}
 
 
 @pytest.mark.asyncio

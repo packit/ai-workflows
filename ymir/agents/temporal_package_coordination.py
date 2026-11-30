@@ -29,7 +29,7 @@ from ymir.common.base_utils import redis_client
 from ymir.common.constants import JiraLabels
 from ymir.common.jira_api import jira_api_get, jira_api_post
 from ymir.common.models import ConsolidatedIssue, RebaseData, RebuildData, Resolution, Task
-from ymir.common.temporal_triage import TriageIntent, submit_triage_intent
+from ymir.common.temporal_triage import TriageIntent, submit_triage_intent, triage_issue_workflow_id
 from ymir.common.version_utils import get_fix_version_variants
 
 WAIT_INTERVAL = timedelta(minutes=15)
@@ -462,8 +462,19 @@ class PackageStreamActivities:
         )
 
 
+async def _running_workflow(client, workflow_id: str):
+    handle = client.get_workflow_handle(workflow_id)
+    try:
+        status = (await handle.describe()).status
+    except RPCError as error:
+        if error.status == RPCStatusCode.NOT_FOUND:
+            return None
+        raise
+    return handle if status == WorkflowExecutionStatus.RUNNING else None
+
+
 async def recover_package_coordination(client, queue: str) -> dict[str, str]:
-    """Recover waiting issue intent from Jira in a fresh Temporal namespace."""
+    """Resubmit waiting Jira issues that have no active triage or coordination run."""
     account = (await jira_api_get("myself"))["accountId"]
     recovered = {}
     waiting = await _search_members(
@@ -486,16 +497,17 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
         }.intersection(labels) or any(label.endswith("_in_progress") for label in labels):
             recovered[issue] = "Check Jira and GitLab for a downstream handoff before resubmitting"
             continue
+        # Ingress can still be cleaning up its pod before signaling the coordinator.
+        if await _running_workflow(client, triage_issue_workflow_id(issue)):
+            continue
         findings = await _triage_findings(issue, account)
         if not findings or not (workflow_id := findings[0].get("coordination_workflow_id")):
             recovered[issue] = "Waiting issue has no package-stream finding"
             continue
         try:
-            status = await client.get_workflow_handle(workflow_id).describe()
-            if status.status == WorkflowExecutionStatus.RUNNING:
-                owner = client.get_workflow_handle(workflow_id)
-                if issue in (await owner.query("status"))["pending"]:
-                    continue
+            owner = await _running_workflow(client, workflow_id)
+            if owner is not None and issue in (await owner.query("status"))["pending"]:
+                continue
         except RPCError as error:
             if error.status != RPCStatusCode.NOT_FOUND:
                 raise

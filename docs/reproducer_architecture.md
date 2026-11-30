@@ -120,6 +120,21 @@ basic task values such as `package`, `jira_issue`, `fix_version`, and
 owns the test entrypoint, framework, Jira verification link, summary, and
 description. Unsupported FMF keys are rejected as malformed configuration.
 
+Package rules can also point the agent at the repository layout and the
+canonical conventions example:
+
+```yaml
+reproducer:
+  enabled: true
+  test_repository: https://gitlab.com/redhat/rhel/tests/shared
+  test_directory_prefix: packages/bind
+  reference_test: packages/bind/Security/CVE-2025-1234
+```
+
+`reference_test` names the test that best represents this repository's
+conventions; the agent reads it first when creating a new test. See
+[Reference tests](#reference-tests).
+
 Triage enqueue also skips when config is disabled or invalid. Manual
 `make trigger-reproducer` bypasses triage enqueue but the queue worker still
 checks config before acquiring the lock.
@@ -246,11 +261,121 @@ Before the LLM runs (when `package` is known), orchestration:
 2. Lists open MRs with label `ymir_reproducer`.
 3. Matches an open MR for this CVE or Jira issue (see [MR matching](#mr-matching) below).
 4. If matched: fetches and checks out the MR source branch; discovers
-   `existing_test_directory` on that branch.
-5. Passes bootstrap context into the prompt (`tests_clone_ready`,
+   `existing_test_directory` on that branch. A matched MR whose branch
+   carries no usable test for this issue is **rejected** — bootstrap returns
+   to the default branch and continues with step 5 as if no MR had matched.
+5. If no open MR matched (or a matching one was rejected): searches the
+   default branch for an existing test, then checks recently **merged** MRs
+   within the lookback window (see
+   [Merged-MR discovery](#merged-mr-discovery) below).
+6. When a new test will be created, selects up to three recent repository tests
+   as reference examples (see [Reference tests](#reference-tests) below).
+7. Passes bootstrap context into the prompt (`tests_clone_ready`,
    `tests_clone_path`, `existing_mr_url`, `mr_source_branch`,
-   `existing_test_directory`) so the agent adapts in place and does not
+   `existing_test_directory`, `merged_mr_url`,
+   `reference_test_directories`) so the agent adapts in place and does not
    re-clone over the checked-out branch.
+
+### Merged-MR discovery
+
+The clone-and-search finds tests whose files reference the Jira issue or
+CVE id, plus tests reachable through conventional directory names
+(`Security/<CVE>`, `Regression/<jira>`), including a lone conventional
+regression directory when the clone carries none of its own. Tests written
+without any of these signals (common for human-written MRs) are missed,
+which leads to duplicate reproducers. When the clone-based search finds
+nothing, bootstrap therefore also inspects MRs **merged** within the
+lookback window (default 14 days, `REPRODUCER_MERGED_MR_LOOKBACK_DAYS`):
+
+- All merged MRs of the configured tests repository are listed (no
+  `ymir_reproducer` label filter, all authors), newest first. The window is
+  bounded server-side with `merged_after` (so older merges that merely got
+  new comments cannot crowd a recent merge out of the scanned pages) and
+  `merged_at` is still enforced client-side afterwards for gateways that
+  ignore the parameter. MRs without a readable `merged_at` (an older gateway
+  without the field) stay subject to the `updated_after` bound only.
+- An MR correlates when its title or description mentions the Jira issue, its
+  Cloners-chain root, or the CVE id.
+- The MR's changed paths are computed **locally** from the clone via the
+  commit SHAs returned by the listing (`squash_commit_sha` /
+  `merge_commit_sha`); no per-MR API calls are needed.
+- Changed paths map onto test directories (closest parent with a `main.fmf`).
+  Because the clone sits on the default branch, a mapped directory exists
+  there exactly when the merged MR delivered it.
+- In scoped repositories (custom `test_repository` or configured
+  `test_directory_prefix`) a match that relies on the **CVE id alone**
+  additionally needs package evidence: a `<package>:` title prefix or a
+  changed directory under the configured prefix. Unprefixed titles — typical
+  for human-written MRs — carry no title evidence, so a CVE-only match
+  reuses such an MR only when it also changed a directory under the
+  configured prefix; in a scoped repository without a prefix, CVE-only
+  reuse therefore requires an explicit `<package>:` title prefix. Matches
+  via the Jira issue key (or clone root) are globally unique and trusted on
+  their own, even when the job also carries a CVE.
+
+A match sets `existing_test_directory` plus `merged_mr_url` in the bootstrap
+context: the agent verifies/reuses the merged test (`test_already_exists`)
+instead of creating a duplicate, and adapts it in place when it fails on this
+stream — adaptation publishes to a **new** MR branch because the merged MR
+can no longer be updated. Missing or failing MR history is non-fatal;
+discovery falls back to the previous clone-based behavior.
+
+### Reference tests
+
+When bootstrap concludes a **new** test will be created, it scans the whole
+clone for tracked `main.fmf` directories and passes up to three as
+`reference_test_directories` into the prompt. Candidates containing
+symlinks are skipped: the agent's file reads must stay inside the clone, so
+a contributor-planted link cannot point at workspace data or mounted keys.
+
+Package rules can name the canonical example explicitly:
+
+```yaml
+reproducer:
+  enabled: true
+  reference_test: Security/CVE-2025-1234
+```
+
+A configured `reference_test` is the maintainer's authoritative conventions
+example: it is always the **first** entry and the prompt marks it as such,
+with automatic selection filling the remaining slot. The path is validated
+(relative, no `..`) at config load and re-checked against the clone at
+bootstrap — a stale path (renamed or deleted test, or a directory without
+`main.fmf`) is logged and ignored so the agent never reads a dead path.
+
+Automatic selection prefers the target category (`Security/` for CVEs,
+`Regression/` for bugs), the configured `test_directory_prefix`, and the most
+recently touched directories (bounded git history). The prompt instructs the
+agent to read the examples before writing any file and to follow their
+framework, helpers, FMF metadata, and layout — repository conventions over
+the default template. The directory the new test will occupy is never offered
+as an example. When no references are available (empty repository, or
+discovery failed), the prompt falls back to the default templates — but it
+still asks the agent to inspect the clone for relevant examples first; the
+agent picks examples itself freely only when bootstrap did not run at all.
+
+Bootstrap also reports **shared test libraries** shipped inside the
+repository (`shared_test_libraries`): the beakerlib `Library/<name>/lib.sh`
+layout, plain `lib.sh` scripts, and `libraries/` / `common/` / `helpers/`
+directories. Helpers inside a test directory are the test's own and are
+skipped, as are entries containing symlinks (the agent's reads must stay
+inside the clone), and with a configured `test_directory_prefix` only
+repository-root
+and prefix-local libraries are reported (prefix-local first), so a shared
+repository does not steer the agent towards other packages' helpers. The
+prompt tells the agent to always prefer their functions over custom code
+(the repository convention, mirroring MOKOSH's test preparation rules), to
+copy the exact usage pattern from reference tests, and to verify the
+library path resolves under tmt on the Testing Farm machine. When
+reference tests demonstrably use a shared library, that convention wins over
+the agent's "self-contained" design principle. Shell reproducers default to
+the **BeakerLib framework** (the harness from the default template); when
+the repository's tests are written differently, the reference tests'
+convention wins. When the pre-selected
+references do not cover the bug's failure mode, the prompt directs the agent
+to grep the clone for similar tests itself and read up to three more —
+on-demand discovery keeps the token cost proportional to what is actually
+needed.
 
 ### Agent behavior (prompt)
 
@@ -259,15 +384,27 @@ the prompt workflow:
 
 1. Look for an existing test directory and grep for issue/CVE references.
 2. List open MRs with label `ymir_reproducer` via `list_project_merge_requests`.
-3. **If found:** reserve Testing Farm for **this** stream’s compose and run the
+3. Search merged MRs by correlation needle (`search_gitlab_project_mrs`
+   with `state="merged"`, `include_description=false`, one search per
+   Jira/CVE/clone-root key), keep only results merged within the configured
+   lookback window (default 14 days) and marked
+   `search_matched_as_identifier` (a programmatic whole-identifier check),
+   and verify delivery with the MR's commit SHA (`git merge-base
+   --is-ancestor` plus `git diff` in the clone) — the server-side search
+   keeps unrelated MR content out of the model context and raw MR
+   descriptions (untrusted contributor text) are never returned to the
+   model at all.
+4. **If found:** reserve Testing Farm for **this** stream’s compose and run the
    existing test.
    - Works → `success=true`, `test_already_exists=true`,
      `adapted_existing=false` (no new MR); still set `test_directory`.
    - Fails on this stream → adapt the test in the **same directory path** on the
      open MR branch, re-verify, set `adapted_existing=true`, `existing_mr_url`,
      and `test_directory`.
-4. **If not found:** create a new test and set `test_directory` to its relative
-   path under the clone.
+5. **If not found:** read one or two existing repository tests as reference
+   examples (when bootstrap supplied `reference_test_directories`, use those),
+   then create a new test following their conventions and set
+   `test_directory` to its relative path under the clone.
 
 The agent does not set `test_mr_url` or `lock_deferred`; orchestration owns MR
 URLs and lock scheduling.
@@ -299,9 +436,13 @@ truth for which files to `git add`. Rejects absolute paths and `..` segments.
 | `retryable_error` | Skip MR; do not write terminal Jira labels (delayed retry) |
 | Missing/invalid `test_directory` when MR needed | Fail; skip MR |
 
-When bootstrap found `existing_test_directory` and the agent reports
-`adapted_existing`, `test_directory` must match that path; otherwise MR creation
-is skipped.
+When the agent reports `adapted_existing`, `test_directory` must point at a
+test directory that existed before the agent ran: the one bootstrap matched,
+or any tracked `main.fmf` directory recorded from the default branch (the
+agent's own merged-MR search may surface a test bootstrap missed). Directories
+that did not exist before the run are rejected — this also gates the
+`test_directory_prefix` exception, which only applies to adaptations of
+pre-existing tests.
 
 For **new** MRs, orchestration may call `request_mr_qe_reviews` when
 `target_branch` or `fix_version` resolves a dist-git branch and
@@ -467,6 +608,7 @@ See also [jira_label_workflow_routing.md](../jira_label_workflow_routing.md).
 | `MAX_RETRIES` | `3` | Queue task retries before `ymir_reproducer_errored` |
 | `MAX_CONCURRENT_TASKS` | `1` | Reproducer worker concurrency |
 | `STALE_LABEL_THRESHOLD_HOURS` | `24` | Fetcher abandoned in-flight detection |
+| `REPRODUCER_MERGED_MR_LOOKBACK_DAYS` | `14` | Merged-MR discovery window (see [Merged-MR discovery](#merged-mr-discovery)) |
 | `ASSIGN_MR_REVIEWERS` | `true` (OpenShift) | QE reviewer on new test MRs |
 | `GIT_REPO_BASEPATH` | `/git-repos` | Per-issue Reproducer working dirs |
 | `DRY_RUN` | `false` | Skip MR and Jira finalization |

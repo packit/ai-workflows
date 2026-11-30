@@ -283,6 +283,12 @@ class ReproducerAgentTestCase:
         call_meta = {"jira_issue": self.jira_issue}
         if package:
             call_meta["package"] = package
+        # Per-request TF mode, so -e TESTING_FARM_DRY_RUN=... on the runner
+        # reaches the gateway without re-creating it (same meta override the
+        # workflow session uses).
+        tf_dry_run = os.getenv("TESTING_FARM_DRY_RUN")
+        if tf_dry_run is not None:
+            call_meta["testing_farm_dry_run"] = tf_dry_run
 
         async with mcp_tools(gateway_url, call_meta=call_meta) as tools:
             for phase in ("unfixed", "fixed"):

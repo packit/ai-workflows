@@ -6,6 +6,7 @@ import pytest
 from ymir.common.constants import ALLOWED_GITLAB_HOSTS
 from ymir.common.github_api import github_headers
 from ymir.common.gitlab_api import (
+    _search_matched_as_identifier,
     gitlab_api_get,
     gitlab_api_url,
     gitlab_headers,
@@ -101,9 +102,12 @@ async def test_gitlab_search_uses_common_request_and_response_mapping(monkeypatc
                 {
                     "iid": 4,
                     "web_url": "https://gitlab.com/redhat/group/repo/-/merge_requests/4",
-                    "title": "Fix issue",
+                    "title": "Fix RHEL-1",
                     "state": "locked",
                     "merged_at": None,
+                    "merge_commit_sha": "a" * 40,
+                    "squash_commit_sha": None,
+                    "sha": None,
                 }
             ]
 
@@ -125,12 +129,36 @@ async def test_gitlab_search_uses_common_request_and_response_mapping(monkeypatc
             "project": "redhat/group/repo",
             "iid": 4,
             "url": "https://gitlab.com/redhat/group/repo/-/merge_requests/4",
-            "title": "Fix issue",
+            "title": "Fix RHEL-1",
             "description": "",
             "state": "locked",
             "merged_at": None,
+            "merge_commit_sha": "a" * 40,
+            "squash_commit_sha": None,
+            "sha": None,
+            # Whole-identifier needle check, computed programmatically.
+            "search_matched_as_identifier": True,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("needle", "title", "description", "expected"),
+    [
+        ("RHEL-123", "fix RHEL-123", "", True),
+        # Longer identifiers must not match a shorter needle.
+        ("RHEL-123", "fix RHEL-1234", "", False),
+        # The needle can appear in the description only.
+        ("CVE-2026-9", "unrelated title", "covers CVE-2026-9 for bind", True),
+        # Separators still delimit a legitimate reference.
+        ("RHEL-123", "reproducer/RHEL-123 backport", "", True),
+        ("RHEL-123", "(RHEL-123) tracked", "", True),
+        # Missing text never matches.
+        ("RHEL-123", "", None, False),
+    ],
+)
+def test_gitlab_search_identifier_check_bounds_the_needle(needle, title, description, expected):
+    assert _search_matched_as_identifier(needle, {"title": title, "description": description}) is expected
 
 
 @pytest.mark.asyncio

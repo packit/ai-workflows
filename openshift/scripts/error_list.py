@@ -35,6 +35,10 @@ the issue key. If the lookup fails, a warning is printed and nothing is
 hidden and no components are shown. Pass `--include-closed` to skip the
 lookup.
 
+Structure: `ErrorEntry` parses one list element, `JiraEnricher` attaches live
+Jira state (status category, RHEL component) and filters closed issues with
+fail-open semantics, and `ErrorListReport` renders the table or JSON output.
+
 Read-only: it never mutates the queue.
 """
 
@@ -44,46 +48,302 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
 
-RHEL_RE = re.compile(r"RHEL-\d+")
-RC_LINE = re.compile(r'^\s*\d+\)\s+"(.*)"\s*$')  # valkey-cli interactive line
-TOOL_ERR_RE = re.compile(r"Error executing tool ([\w.]+): (.+?)(?:\\n|\n|\"|$)")
-AGENT_ERR_RE = re.compile(r"(AgentError: [^\"\\\n]+)")
-REASON_FIELDS = ("details", "error", "message", "status", "traceback", "reason", "text")
 ISSUE_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")
+RC_LINE = re.compile(r'^\s*\d+\)\s+"(.*)"\s*$')  # valkey-cli interactive line
 
-# Run in the gateway so Jira credentials stay in the cluster. Receives the issue
-# keys as a JSON list in sys.argv[1] and prints {key: {status, components}}.
-# Keys Jira can't resolve (deleted, no permission) are simply absent.
-_FETCH_ISSUE_INFO_PYTHON = """
-import json
-import os
-import sys
 
-import requests
+@dataclass
+class ErrorEntry:
+    """One parsed element of the error_list dump.
 
-from ymir.common.base_utils import get_jira_auth_headers
+    Knows where an issue key and a human-readable reason hide in the various
+    payload shapes (triage tasks, agent tasks, ErrorListEntry wrappers, legacy
+    bare ErrorData objects, and unparsable raw text) — all of that parsing
+    knowledge lives in the static helpers below.
+    """
 
-keys = json.loads(sys.argv[1])
-url = os.environ["JIRA_URL"].rstrip("/") + "/rest/api/3/issue/bulkfetch"
-headers = get_jira_auth_headers()
-result = {}
-for i in range(0, len(keys), 100):
-    response = requests.post(
-        url,
-        json={"issueIdsOrKeys": keys[i : i + 100], "fields": ["status", "components"]},
-        headers=headers,
-        timeout=60,
-    )
-    response.raise_for_status()
-    for issue in response.json().get("issues", []):
-        fields = issue.get("fields") or {}
-        category = ((fields.get("status") or {}).get("statusCategory") or {}).get("key")
-        components = [c.get("name") for c in (fields.get("components") or []) if c.get("name")]
-        if category or components:
-            result[issue["key"]] = {"status": category, "components": components}
-print(json.dumps(result))
-"""
+    _ISSUE_RE = re.compile(r"RHEL-\d+")
+    _TOOL_ERR_RE = re.compile(r"Error executing tool ([\w.]+): (.+?)(?:\\n|\n|\"|$)")
+    _AGENT_ERR_RE = re.compile(r"(AgentError: [^\"\\\n]+)")
+    _REASON_FIELDS = ("details", "error", "message", "status", "traceback", "reason", "text")
+
+    issue: str
+    reason: str
+    parsed: bool
+    error_id: int | None = None
+    timestamp: str | None = None
+    requeueable: bool = False
+    # RHEL components from the Jira lookup; None when the lookup was skipped
+    # or failed, [] when Jira knows the issue but it has no components.
+    components: list[str] | None = None
+
+    @classmethod
+    def from_element(cls, raw: str) -> "ErrorEntry":
+        obj = try_json(raw)
+        return cls(
+            issue=cls._issue_of(obj, raw),
+            reason=cls._reason_of(obj, raw),
+            parsed=obj is not None,
+            **cls._meta_of(obj),
+        )
+
+    @property
+    def signature(self) -> str:
+        """Tool-error signature used for the per-error-type breakdown."""
+        m = re.match(r"([\w.]+):", self.reason)
+        return m.group(1) if m else self.reason[:40]
+
+    @property
+    def component_str(self) -> str:
+        """Render the issue's components, or '-' when unknown (no lookup/failed)."""
+        return ", ".join(self.components) if self.components else "-"
+
+    def to_dict(self) -> dict:
+        """JSON shape of the entry; omits components when they were never fetched."""
+        out = {
+            "issue": self.issue,
+            "reason": self.reason,
+            "parsed": self.parsed,
+            "error_id": self.error_id,
+            "timestamp": self.timestamp,
+            "requeueable": self.requeueable,
+        }
+        if self.components is not None:
+            out["components"] = self.components
+        return out
+
+    @staticmethod
+    def _issue_str(val) -> str:
+        """Coerce an issue value to a string key (Jira sometimes nests it as {"key": ...})."""
+        if isinstance(val, dict) and "key" in val:
+            return str(val["key"])
+        return str(val)
+
+    @classmethod
+    def _issue_of(cls, obj, raw: str) -> str:
+        if isinstance(obj, dict):
+            meta = obj.get("metadata")
+            if isinstance(meta, dict) and meta.get("issue"):
+                return cls._issue_str(meta["issue"])
+            for key in ("jira_issue", "issue", "issue_key"):
+                if obj.get(key):
+                    return cls._issue_str(obj[key])
+            # ErrorListEntry wrapper: the real ErrorData is nested under "error".
+            err = obj.get("error")
+            if isinstance(err, dict):
+                for key in ("jira_issue", "issue", "issue_key"):
+                    if err.get(key):
+                        return cls._issue_str(err[key])
+        m = cls._ISSUE_RE.search(raw)
+        return m.group(0) if m else "?"
+
+    @classmethod
+    def _reason_of(cls, obj, raw: str) -> str:
+        m = cls._TOOL_ERR_RE.search(raw)
+        if m:
+            return f"{m.group(1)}: {m.group(2).strip()[:90]}"
+        a = cls._AGENT_ERR_RE.search(raw)
+        if a:
+            return a.group(1)[:100]
+        if isinstance(obj, dict):
+            # ErrorListEntry wrapper: look at the top level, then the nested ErrorData.
+            candidates = [obj]
+            if isinstance(obj.get("error"), dict):
+                candidates.append(obj["error"])
+            for candidate in candidates:
+                for f in cls._REASON_FIELDS:
+                    v = candidate.get(f)
+                    if isinstance(v, dict):
+                        continue  # the wrapper's own "error" key — handled via `candidates`
+                    if v:
+                        lines = str(v).splitlines()
+                        first = lines[0] if lines else ""
+                        if first.strip():
+                            return first[:100]
+            if "attempts" in obj or "metadata" in obj:
+                return f"(Task, attempts={obj.get('attempts', '?')}, no error field)"
+        line = next((ln for ln in raw.splitlines() if ln.strip()), "")
+        return line[:100] or "(empty)"
+
+    @staticmethod
+    def _meta_of(obj) -> dict:
+        """Extract error_id/timestamp/requeueable from an ErrorListEntry wrapper.
+
+        Older entries pushed before ErrorListEntry existed are bare ErrorData
+        objects with no "error_id" key — treated as legacy/non-requeueable.
+        """
+        if isinstance(obj, dict) and "error_id" in obj:
+            return {
+                "error_id": obj.get("error_id"),
+                "timestamp": obj.get("timestamp"),
+                "requeueable": bool(obj.get("queue") and obj.get("task")),
+            }
+        return {"error_id": None, "timestamp": None, "requeueable": False}
+
+
+class JiraEnricher:
+    """Attach live Jira state to entries and filter closed issues.
+
+    Looks up each issue's status category and RHEL components through the MCP
+    gateway deployment (so Jira credentials stay in the cluster). Fail-open:
+    when the lookup fails, :meth:`enrich` returns None and the caller shows
+    every entry without components. Moved issues (key changed) are treated
+    as unknown on purpose — see jira_issue_info.py.
+    """
+
+    # The gateway-side lookup lives in jira_issue_info.py, piped to
+    # `oc exec ... -- python3 -` so Jira credentials stay in the cluster AND
+    # the executed code always comes from the local checkout (no deployment
+    # skew against the gateway image).
+    _SCRIPT_PATH = Path(__file__).resolve().with_name("jira_issue_info.py")
+    # oc exec outer timeout for the gateway-side lookup.
+    _OUTER_TIMEOUT_S = 120
+
+    def __init__(self, deployment: str = "mcp-gateway"):
+        self._deployment = deployment
+
+    def fetch(self, keys: list[str]) -> dict[str, dict] | None:
+        """Return {issue_key: {status, components}} via the gateway, or None on failure."""
+        if not keys:
+            return {}
+        cmd = ["oc", "exec", "-i", f"deployment/{self._deployment}", "--", "python3", "-", json.dumps(keys)]
+        try:
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                input=self._SCRIPT_PATH.read_bytes(),
+                capture_output=True,
+                timeout=self._OUTER_TIMEOUT_S,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"warning: could not query Jira issue info ({e}); showing all entries.", file=sys.stderr)
+            return None
+        if proc.returncode != 0:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
+            print(
+                f"warning: Jira info lookup via {self._deployment} failed "
+                f"(exit {proc.returncode}): {stderr}; showing all entries.",
+                file=sys.stderr,
+            )
+            return None
+        try:
+            result = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            print("warning: unexpected Jira info lookup output; showing all entries.", file=sys.stderr)
+            return None
+        return result if isinstance(result, dict) else None
+
+    def enrich(self, entries: list[ErrorEntry]) -> tuple[list[ErrorEntry], list[ErrorEntry]] | None:
+        """Filter closed entries and attach components to the kept ones.
+
+        Returns (kept, closed); issues with unknown status are kept. Returns
+        None when the Jira lookup failed, so the caller can show everything.
+        """
+        keys = sorted({e.issue for e in entries if ISSUE_KEY_RE.fullmatch(e.issue)})
+        info = self.fetch(keys)
+        if info is None:
+            return None
+        kept: list[ErrorEntry] = []
+        closed: list[ErrorEntry] = []
+        for entry in entries:
+            issue_info = info.get(entry.issue) or {}
+            if issue_info.get("status") == "done":
+                closed.append(entry)
+            else:
+                entry.components = issue_info.get("components")
+                kept.append(entry)
+        return kept, closed
+
+
+class ErrorListReport:
+    """Aggregated view over the kept entries (plus the hidden closed ones)."""
+
+    def __init__(self, queue: str, entries: list[ErrorEntry], closed: list[ErrorEntry]):
+        self.queue = queue
+        self.entries = entries
+        self.closed = closed
+
+    @property
+    def total(self) -> int:
+        return len(self.entries)
+
+    @property
+    def parsed_count(self) -> int:
+        return sum(1 for e in self.entries if e.parsed)
+
+    @property
+    def requeueable_count(self) -> int:
+        return sum(1 for e in self.entries if e.requeueable)
+
+    def by_issue(self) -> dict[str, Counter]:
+        grouped: dict[str, Counter] = {}
+        for e in self.entries:
+            grouped.setdefault(e.issue, Counter())[e.reason] += 1
+        return grouped
+
+    def by_signature(self) -> Counter:
+        return Counter(e.signature for e in self.entries)
+
+    def render_json(self) -> None:
+        print(
+            json.dumps(
+                {
+                    "queue": self.queue,
+                    "total": self.total,
+                    "parsed": self.parsed_count,
+                    "hidden_closed": len(self.closed),
+                    "by_issue": dict(Counter(e.issue for e in self.entries).most_common()),
+                    "by_error": dict(self.by_signature().most_common()),
+                    "entries": [e.to_dict() for e in self.entries],
+                },
+                indent=2,
+            )
+        )
+
+    def render_table(self) -> None:
+        hidden = (
+            f", {len(self.closed)} hidden for closed issues — use --include-closed to show"
+            if self.closed
+            else ""
+        )
+        print(
+            f"\n{self.queue}: {self.total} entr{'y' if self.total == 1 else 'ies'} "
+            f"({self.parsed_count} parsed{hidden})\n"
+        )
+        grouped = self.by_issue()
+        # One pass over the entries: entries sharing an issue share its components.
+        components = {e.issue: e.component_str for e in self.entries}
+        width = max((len(k) for k in grouped), default=4)
+        print("By issue:")
+        for issue, reasons in sorted(grouped.items(), key=lambda kv: -sum(kv[1].values())):
+            n = sum(reasons.values())
+            tag = f" (x{n})" if n > 1 else ""
+            component = components.get(issue, "-")
+            print(f"  {issue:<{width}}{tag}  [{component}]  {reasons.most_common(1)[0][0][:90]}")
+        print("\nBy error type:")
+        for sig, n in self.by_signature().most_common():
+            print(f"  {n:>3}x  {sig}")
+
+        if self.total:
+            print(
+                f"\n{self.requeueable_count}/{self.total} entries are requeueable "
+                "(have error_id + queue + task)."
+            )
+            print("\nEntries (use `make requeue-error ERROR_ID=<id>` on [requeueable] rows):")
+            for e in self.entries:
+                if e.error_id is None:
+                    id_str, status = "id=-", "legacy"
+                elif e.requeueable:
+                    id_str, status = f"id={e.error_id}", "requeueable"
+                else:
+                    id_str, status = f"id={e.error_id}", "non-requeueable"
+                ts = e.timestamp or "-"
+                print(
+                    f"  [{id_str:<10}] [{status:<15}] {ts}  {e.issue:<{width}}  [{e.component_str}]  "
+                    f"{e.reason[:80]}"
+                )
 
 
 def fetch_via_oc(queue: str, deployment: str) -> str:
@@ -130,47 +390,6 @@ def fetch_via_oc(queue: str, deployment: str) -> str:
     return stdout
 
 
-def fetch_issue_info(keys: list[str], deployment: str) -> dict[str, dict] | None:
-    """Return {issue_key: {status, components}} via the gateway, or None on failure."""
-    if not keys:
-        return {}
-    cmd = ["oc", "exec", "-i", f"deployment/{deployment}", "--", "python3", "-", json.dumps(keys)]
-    try:
-        proc = subprocess.run(  # noqa: S603
-            cmd, input=_FETCH_ISSUE_INFO_PYTHON.encode(), capture_output=True, timeout=120
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        print(f"warning: could not query Jira issue info ({e}); showing all entries.", file=sys.stderr)
-        return None
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
-        print(
-            f"warning: Jira info lookup via {deployment} failed (exit {proc.returncode}): {stderr}; "
-            "showing all entries.",
-            file=sys.stderr,
-        )
-        return None
-    try:
-        result = json.loads(proc.stdout.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        print("warning: unexpected Jira info lookup output; showing all entries.", file=sys.stderr)
-        return None
-    return result if isinstance(result, dict) else None
-
-
-def drop_closed(entries: list[dict], info: dict[str, dict]) -> tuple[list[dict], list[dict]]:
-    """Split entries into (kept, closed). Issues with unknown status are kept."""
-    kept, closed = [], []
-    for e in entries:
-        (closed if (info.get(e["issue"]) or {}).get("status") == "done" else kept).append(e)
-    return kept, closed
-
-
-def _component_str(components: list[str] | None) -> str:
-    """Render an issue's components, or '-' when unknown (lookup skipped/failed)."""
-    return ", ".join(components) if components else "-"
-
-
 def _unescape_rediscli(s: str) -> str:
     """Undo valkey-cli/redis-cli C-style escaping of a quoted bulk string.
 
@@ -209,6 +428,25 @@ def _unescape_rediscli(s: str) -> str:
             out.extend(c.encode("utf-8", "replace"))
             i += 1
     return out.decode("utf-8", errors="replace")
+
+
+def try_json(s: str):
+    """Decode a possibly double-JSON-encoded element into a dict, or None.
+
+    Shared with requeue_error.py, which decodes the same elements to find
+    and re-push the stored task payload.
+    """
+    v = s
+    for _ in range(3):
+        try:
+            v = json.loads(v)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if isinstance(v, dict):
+            return v
+        if not isinstance(v, str):
+            return None
+    return None
 
 
 def to_elements(blob: str) -> list[str]:
@@ -251,103 +489,6 @@ def to_elements(blob: str) -> list[str]:
     return elems
 
 
-def _try_json(s: str):
-    v = s
-    for _ in range(3):
-        try:
-            v = json.loads(v)
-        except (json.JSONDecodeError, TypeError):
-            return None
-        if isinstance(v, dict):
-            return v
-        if not isinstance(v, str):
-            return None
-    return None
-
-
-def _issue_str(val) -> str:
-    """Coerce an issue value to a string key (Jira sometimes nests it as {"key": ...})."""
-    if isinstance(val, dict) and "key" in val:
-        return str(val["key"])
-    return str(val)
-
-
-def issue_of(obj, raw: str) -> str:
-    if isinstance(obj, dict):
-        meta = obj.get("metadata")
-        if isinstance(meta, dict) and meta.get("issue"):
-            return _issue_str(meta["issue"])
-        for key in ("jira_issue", "issue", "issue_key"):
-            if obj.get(key):
-                return _issue_str(obj[key])
-        # ErrorListEntry wrapper: the real ErrorData is nested under "error".
-        err = obj.get("error")
-        if isinstance(err, dict):
-            for key in ("jira_issue", "issue", "issue_key"):
-                if err.get(key):
-                    return _issue_str(err[key])
-    m = RHEL_RE.search(raw)
-    return m.group(0) if m else "?"
-
-
-def reason_of(obj, raw: str) -> str:
-    m = TOOL_ERR_RE.search(raw)
-    if m:
-        return f"{m.group(1)}: {m.group(2).strip()[:90]}"
-    a = AGENT_ERR_RE.search(raw)
-    if a:
-        return a.group(1)[:100]
-    if isinstance(obj, dict):
-        # ErrorListEntry wrapper: look at the top level, then the nested ErrorData.
-        candidates = [obj]
-        if isinstance(obj.get("error"), dict):
-            candidates.append(obj["error"])
-        for candidate in candidates:
-            for f in REASON_FIELDS:
-                v = candidate.get(f)
-                if isinstance(v, dict):
-                    continue  # e.g. the wrapper's own "error" key — recurse via `candidates`, don't stringify
-                if v:
-                    lines = str(v).splitlines()
-                    first = lines[0] if lines else ""
-                    if first.strip():
-                        return first[:100]
-        if "attempts" in obj or "metadata" in obj:
-            return f"(Task, attempts={obj.get('attempts', '?')}, no error field)"
-    line = next((ln for ln in raw.splitlines() if ln.strip()), "")
-    return line[:100] or "(empty)"
-
-
-def meta_of(obj) -> dict:
-    """Extract error_id/timestamp/requeueable from an ErrorListEntry wrapper.
-
-    Older entries pushed before ErrorListEntry existed are bare ErrorData
-    objects with no "error_id" key — treated as legacy/non-requeueable.
-    """
-    if isinstance(obj, dict) and "error_id" in obj:
-        return {
-            "error_id": obj.get("error_id"),
-            "timestamp": obj.get("timestamp"),
-            "requeueable": bool(obj.get("queue") and obj.get("task")),
-        }
-    return {"error_id": None, "timestamp": None, "requeueable": False}
-
-
-def signature(reason: str) -> str:
-    m = re.match(r"([\w.]+):", reason)
-    return m.group(1) if m else reason[:40]
-
-
-def analyze(blob: str) -> list[dict]:
-    out = []
-    for elem in to_elements(blob):
-        obj = _try_json(elem)
-        entry = {"issue": issue_of(obj, elem), "reason": reason_of(obj, elem), "parsed": obj is not None}
-        entry.update(meta_of(obj))
-        out.append(entry)
-    return out
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--queue", default="error_list", help="Valkey list name (default: error_list)")
@@ -381,69 +522,18 @@ def main() -> None:
     else:
         blob = fetch_via_oc(args.queue, args.deployment)
 
-    entries = analyze(blob)
-    closed: list[dict] = []
+    entries = [ErrorEntry.from_element(elem) for elem in to_elements(blob)]
+    closed: list[ErrorEntry] = []
     if not args.include_closed:
-        keys = sorted({e["issue"] for e in entries if ISSUE_KEY_RE.fullmatch(e["issue"])})
-        info = fetch_issue_info(keys, args.jira_deployment)
-        if info is not None:
-            entries, closed = drop_closed(entries, info)
-            for e in entries:
-                e["components"] = (info.get(e["issue"]) or {}).get("components")
-    total = len(entries)
-    parsed = sum(1 for e in entries if e["parsed"])
-    by_sig = Counter(signature(e["reason"]) for e in entries)
+        result = JiraEnricher(args.jira_deployment).enrich(entries)
+        if result is not None:
+            entries, closed = result
 
+    report = ErrorListReport(args.queue, entries, closed)
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "queue": args.queue,
-                    "total": total,
-                    "parsed": parsed,
-                    "hidden_closed": len(closed),
-                    "by_issue": dict(Counter(e["issue"] for e in entries).most_common()),
-                    "by_error": dict(by_sig.most_common()),
-                    "entries": entries,
-                },
-                indent=2,
-            )
-        )
-        return
-
-    hidden = f", {len(closed)} hidden for closed issues — use --include-closed to show" if closed else ""
-    print(f"\n{args.queue}: {total} entr{'y' if total == 1 else 'ies'} ({parsed} parsed{hidden})\n")
-    print("By issue:")
-    grouped: dict[str, Counter] = {}
-    for e in entries:
-        grouped.setdefault(e["issue"], Counter())[e["reason"]] += 1
-    width = max((len(k) for k in grouped), default=4)
-    for issue, reasons in sorted(grouped.items(), key=lambda kv: -sum(kv[1].values())):
-        n = sum(reasons.values())
-        tag = f" (x{n})" if n > 1 else ""
-        component = _component_str(next((e.get("components") for e in entries if e["issue"] == issue), None))
-        print(f"  {issue:<{width}}{tag}  [{component}]  {reasons.most_common(1)[0][0][:90]}")
-    print("\nBy error type:")
-    for sig, n in by_sig.most_common():
-        print(f"  {n:>3}x  {sig}")
-
-    requeueable = sum(1 for e in entries if e["requeueable"])
-    if total:
-        print(f"\n{requeueable}/{total} entries are requeueable (have error_id + queue + task).")
-        print("\nEntries (use `make requeue-error ERROR_ID=<id>` on [requeueable] rows):")
-        for e in entries:
-            if e["error_id"] is None:
-                id_str, status = "id=-", "legacy"
-            elif e["requeueable"]:
-                id_str, status = f"id={e['error_id']}", "requeueable"
-            else:
-                id_str, status = f"id={e['error_id']}", "non-requeueable"
-            ts = e["timestamp"] or "-"
-            component = _component_str(e.get("components"))
-            print(
-                f"  [{id_str:<10}] [{status:<15}] {ts}  {e['issue']:<{width}}  [{component}]  "
-                f"{e['reason'][:80]}"
-            )
+        report.render_json()
+    else:
+        report.render_table()
 
 
 if __name__ == "__main__":

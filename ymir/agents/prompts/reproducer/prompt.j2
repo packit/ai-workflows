@@ -126,7 +126,12 @@ Execute the following steps in order.
    do NOT create a parallel directory or call `clone_repository` for this path{% else %}.
    Do NOT call `clone_repository` for this path — it would destroy the checked-out
    branch{% endif %}.{% if not existing_mr_url %} Bootstrap did not validate a
-   reusable MR; do not select another open MR branch.{% endif %}
+   reusable MR; do not select another open MR branch.{% endif %}{% if merged_mr_url %}
+   Bootstrap correlated a recently merged MR ({{ merged_mr_url }}) with this issue:
+   its test is already on the default branch at `{{ existing_test_directory }}/`.
+   Verify and reuse it — do **not** create a duplicate test. There is no open MR
+   to update: if the test needs changes for this stream, adapt it in place in
+   the same directory and orchestration will publish a new MR.{% endif %}
    {% else %}
    * Clone the configured tests repository using `clone_repository`:
      - URL: `{{ test_repository_url }}`
@@ -177,6 +182,20 @@ Execute the following steps in order.
     `redhat` namespace. Other GitLab hosts and providers are rejected by
     configuration validation; automatic MR discovery and publishing are only
     supported for GitLab.com.
+
+    * **Also check recently merged MRs** (bounded lookback): when no existing
+      test or open MR was found, list recently merged MRs of the tests
+      repository with `list_project_merge_requests` using `state="merged"`,
+      `order_by="updated_at"`, `sort="desc"`, and `updated_after` set to
+      {{ merged_mr_lookback_days }} days ago. A merged MR counts as relevant
+      when its title or description mentions `{{ jira_issue }}`{% if cve_id %},
+      `{{ cve_id }}`,{% endif %} or the clone-root Jira key, and its changed
+      paths added a test directory that now exists on the default branch. This
+      finds tests whose files never mention the issue/CVE id — the MR metadata
+      carries the reference. If such a test exists, treat it exactly like an
+      existing test found in the clone (verify/reuse, adapt only if it fails
+      on this stream) and set `test_already_exists`. If the merged-MR listing
+      fails or nothing matches, continue with a new test as normal.
 
    * **If an existing test directory / matching test / open MR is found:**
      1. Continue to steps 3–6 to reserve a Testing Farm machine for **this**
@@ -295,6 +314,61 @@ Execute the following steps in order.
    The tests repository was prepared by orchestration at `{{ tests_clone_path }}`{% if mr_source_branch %} on branch `{{ mr_source_branch }}`{% endif %}{% if existing_test_directory %} with the canonical test at `{{ existing_test_directory }}/`{% endif %}. Do NOT call `clone_repository` for this path.
    {% else %}
    The tests repository was already cloned in step 1.7 at `{{ reproducer_working_dir }}/tests-<package_name>`. If for any reason the clone is missing, re-clone it using `clone_repository` with URL `{{ test_repository_url }}` (no `branch` parameter) to `{{ reproducer_working_dir }}/tests-<package_name>`.
+   {% endif %}
+
+   4.1.1. Learn From Existing Repository Tests (before writing any file)
+
+   {% if reference_test_directories %}
+   Orchestration selected recent tests from this repository as **reference
+   examples**{% if reference_test %}; the first one is the conventions example
+   the package maintainers configured in `ymir.yaml` — treat it as the
+   authoritative pattern for this repository{% endif %}. Before creating any
+   test file, read them (use `view` and `search_text` on the directories and
+   their `runtest.sh`, `main.fmf`, and test scripts):
+   {% for reference_directory in reference_test_directories %}
+   - `{{ tests_clone_path }}/{{ reference_directory }}/`
+   {% endfor %}
+   Follow their conventions everywhere they do not conflict with this
+   workflow's requirements:
+   * test framework and `runtest.sh` harness structure (phases, `rlRun` usage)
+     — you MUST match the framework used by existing tests in the repository
+   * shared helpers, imports, and reusable setup/teardown patterns
+   * `main.fmf` metadata style (tag naming, `link` format, `duration`, `tier`,
+     `require` lists)
+   * directory layout and file naming
+   Do **not** copy their test logic — reuse only their conventions. When a
+   reference convention conflicts with this workflow (e.g. mandatory
+   `ai-test-description`, pass/fail criteria), this workflow wins.
+   {% endif %}
+   {% if shared_test_libraries %}
+   **Shared test libraries — always prefer them over custom code.** This
+   repository ships shared helper libraries that existing tests use:
+   {% for shared_library in shared_test_libraries %}
+   - `{{ tests_clone_path }}/{{ shared_library }}`
+   {% endfor %}
+   Read the relevant library files to learn the available functions and use
+   them instead of writing custom code — that is the repository convention.
+   Copy the **exact** usage pattern from the reference tests (source path,
+   `rlImport` call, or import), and verify the path resolves under tmt on the
+   Testing Farm machine (tmt copies the test directory; paths outside it must
+   follow the same pattern the existing tests use).
+   {% endif %}
+   {% if reference_test_directories or shared_test_libraries %}
+   If the references above do not cover this bug's failure mode, find more
+   similar tests yourself: grep the tests clone for the package name and
+   failure-mode keywords (`run_shell_command`), read one to three best
+   matches, and follow their conventions too. When reference tests
+   demonstrably use a shared library, that convention wins over the
+   "self-contained" design principle; when the repository ships no library,
+   keep tests self-contained.
+   {% else %}
+   No reference tests were selected. Before creating files, list the tests
+   clone and read one or two existing tests for the same package (or under the
+   same parent directory / configured prefix); follow their framework,
+   helpers, FMF metadata, and layout where possible — check for shared
+   libraries (a `Library/` directory, `lib.sh`, `common/`) and prefer their
+   functions over custom code. If the repository has no relevant tests, use
+   the default templates in the steps below.
    {% endif %}
 
    * Create the test directory under the tests clone. For a new test, prepend

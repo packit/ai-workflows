@@ -1929,6 +1929,13 @@ class ListProjectMergeRequestsToolInput(BaseModel):
         default=None,
         description="Filter by MR author username",
     )
+    updated_after: str | None = Field(
+        default=None,
+        description=(
+            "Only return MRs updated after this ISO 8601 timestamp "
+            "(e.g. '2026-11-13T00:00:00Z'); used to bound merged-MR lookbacks"
+        ),
+    )
     order_by: str = Field(
         default="created_at",
         description="Order by field: 'created_at' or 'updated_at'",
@@ -1983,6 +1990,8 @@ class ListProjectMergeRequestsTool(
             params["labels"] = ",".join(tool_input.labels)
         if tool_input.author_username is not None:
             params["author_username"] = tool_input.author_username
+        if tool_input.updated_after is not None:
+            params["updated_after"] = tool_input.updated_after
 
         headers = gitlab_headers(f"https://gitlab.com/{tool_input.project}")
         logger.info(
@@ -2020,6 +2029,14 @@ class ListProjectMergeRequestsTool(
                     "target_branch": mr.get("target_branch", ""),
                     "author": mr.get("author", {}).get("username", ""),
                     "created_at": mr.get("created_at"),
+                    "updated_at": mr.get("updated_at"),
+                    "merged_at": mr.get("merged_at"),
+                    # Commit SHAs let callers compute changed paths from a local
+                    # clone without extra API calls (merge_commit_sha for merge
+                    # commits, squash_commit_sha when GitLab squashed the MR).
+                    "merge_commit_sha": mr.get("merge_commit_sha"),
+                    "squash_commit_sha": mr.get("squash_commit_sha"),
+                    "sha": mr.get("sha"),
                     "labels": mr.get("labels", []),
                 }
                 for mr in data

@@ -752,6 +752,9 @@ class _ReproducerPromptInput(BaseModel):
     existing_mr_url: str | None = None
     mr_source_branch: str | None = None
     existing_test_directory: str | None = None
+    merged_mr_url: str | None = None
+    reference_test_directories: list[str] = []
+    merged_mr_lookback_days: int = 14
 
 
 class _FixTmtLintPromptInput(BaseModel):

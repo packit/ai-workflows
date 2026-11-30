@@ -120,6 +120,21 @@ basic task values such as `package`, `jira_issue`, `fix_version`, and
 owns the test entrypoint, framework, Jira verification link, summary, and
 description. Unsupported FMF keys are rejected as malformed configuration.
 
+Package rules can also point the agent at the repository layout and the
+canonical conventions example:
+
+```yaml
+reproducer:
+  enabled: true
+  test_repository: https://gitlab.com/redhat/rhel/tests/shared
+  test_directory_prefix: packages/bind
+  reference_test: packages/bind/Security/CVE-2025-1234
+```
+
+`reference_test` names the test that best represents this repository's
+conventions; the agent reads it first when creating a new test. See
+[Reference tests](#reference-tests).
+
 Triage enqueue also skips when config is disabled or invalid. Manual
 `make trigger-reproducer` bypasses triage enqueue but the queue worker still
 checks config before acquiring the lock.
@@ -247,10 +262,95 @@ Before the LLM runs (when `package` is known), orchestration:
 3. Matches an open MR for this CVE or Jira issue (see [MR matching](#mr-matching) below).
 4. If matched: fetches and checks out the MR source branch; discovers
    `existing_test_directory` on that branch.
-5. Passes bootstrap context into the prompt (`tests_clone_ready`,
+5. If no open MR matched: searches the default branch for an existing test,
+   then checks recently **merged** MRs within the lookback window (see
+   [Merged-MR discovery](#merged-mr-discovery) below).
+6. When a new test will be created, selects up to two recent repository tests
+   as reference examples (see [Reference tests](#reference-tests) below).
+7. Passes bootstrap context into the prompt (`tests_clone_ready`,
    `tests_clone_path`, `existing_mr_url`, `mr_source_branch`,
-   `existing_test_directory`) so the agent adapts in place and does not
+   `existing_test_directory`, `merged_mr_url`,
+   `reference_test_directories`) so the agent adapts in place and does not
    re-clone over the checked-out branch.
+
+### Merged-MR discovery
+
+The clone-and-search only finds tests whose files reference the Jira issue or
+CVE id. Tests written without such references (common for human-written MRs)
+are missed, which leads to duplicate reproducers. When the clone-based search
+finds nothing, bootstrap therefore also inspects MRs **merged** within the
+lookback window (default 14 days, `REPRODUCER_MERGED_MR_LOOKBACK_DAYS`):
+
+- All merged MRs of the configured tests repository are listed (no
+  `ymir_reproducer` label filter, all authors), newest first. `merged_at` is
+  enforced client-side afterwards: GitLab's `updated_at` also moves on
+  comments and label changes, so an old merge could otherwise re-enter the
+  window. MRs without a readable `merged_at` (an older gateway without the
+  field) stay subject to the `updated_after` bound only.
+- An MR correlates when its title or description mentions the Jira issue, its
+  Cloners-chain root, or the CVE id.
+- The MR's changed paths are computed **locally** from the clone via the
+  commit SHAs returned by the listing (`squash_commit_sha` /
+  `merge_commit_sha`); no per-MR API calls are needed.
+- Changed paths map onto test directories (closest parent with a `main.fmf`).
+  Because the clone sits on the default branch, a mapped directory exists
+  there exactly when the merged MR delivered it.
+- In scoped repositories (custom `test_repository` or configured
+  `test_directory_prefix`) a CVE-only correlation additionally needs package
+  evidence: a `<package>:` title prefix or a changed directory under the
+  configured prefix. Jira-issue needles are globally unique and trusted alone.
+
+A match sets `existing_test_directory` plus `merged_mr_url` in the bootstrap
+context: the agent verifies/reuses the merged test (`test_already_exists`)
+instead of creating a duplicate, and adapts it in place when it fails on this
+stream — adaptation publishes to a **new** MR branch because the merged MR
+can no longer be updated. Missing or failing MR history is non-fatal;
+discovery falls back to the previous clone-based behavior.
+
+### Reference tests
+
+When bootstrap concludes a **new** test will be created, it scans the whole
+clone for tracked `main.fmf` directories and passes up to two as
+`reference_test_directories` into the prompt.
+
+Package rules can name the canonical example explicitly:
+
+```yaml
+reproducer:
+  enabled: true
+  reference_test: Security/CVE-2025-1234
+```
+
+A configured `reference_test` is the maintainer's authoritative conventions
+example: it is always the **first** entry and the prompt marks it as such,
+with automatic selection filling the remaining slot. The path is validated
+(relative, no `..`) at config load and re-checked against the clone at
+bootstrap — a stale path (renamed or deleted test, or a directory without
+`main.fmf`) is logged and ignored so the agent never reads a dead path.
+
+Automatic selection prefers the target category (`Security/` for CVEs,
+`Regression/` for bugs), the configured `test_directory_prefix`, and the most
+recently touched directories (bounded git history). The prompt instructs the
+agent to read the examples before writing any file and to follow their
+framework, helpers, FMF metadata, and layout — repository conventions over
+the default template. The directory the new test will occupy is never offered
+as an example. When no references are available (empty repository, or
+discovery failed), the prompt falls back to the default templates; the agent
+may still pick examples itself when bootstrap did not run at all.
+
+Bootstrap also reports **shared test libraries** shipped inside the
+repository (`shared_test_libraries`): the beakerlib `Library/<name>/lib.sh`
+layout, plain `lib.sh` scripts, and `libraries/` / `common/` / `helpers/`
+directories. The prompt tells the agent to always prefer their functions over
+custom code (the repository convention, mirroring MOKOSH's test preparation
+rules), to copy the exact usage pattern from reference tests, and to verify
+the library path resolves under tmt on the Testing Farm machine. When
+reference tests demonstrably use a shared library, that convention wins over
+the agent's "self-contained" design principle. When the pre-selected
+references do not cover the bug's failure mode, the prompt directs the agent
+to grep the clone for similar tests itself and read up to three more —
+on-demand discovery keeps the token cost proportional to what is actually
+needed.
 
 ### Agent behavior (prompt)
 
@@ -259,15 +359,20 @@ the prompt workflow:
 
 1. Look for an existing test directory and grep for issue/CVE references.
 2. List open MRs with label `ymir_reproducer` via `list_project_merge_requests`.
-3. **If found:** reserve Testing Farm for **this** stream’s compose and run the
+3. List recently merged MRs (bounded lookback, all authors) and correlate them
+   with the issue/CVE by title/description and changed test paths — the
+   agent-side mirror of [Merged-MR discovery](#merged-mr-discovery).
+4. **If found:** reserve Testing Farm for **this** stream’s compose and run the
    existing test.
    - Works → `success=true`, `test_already_exists=true`,
      `adapted_existing=false` (no new MR); still set `test_directory`.
    - Fails on this stream → adapt the test in the **same directory path** on the
      open MR branch, re-verify, set `adapted_existing=true`, `existing_mr_url`,
      and `test_directory`.
-4. **If not found:** create a new test and set `test_directory` to its relative
-   path under the clone.
+5. **If not found:** read one or two existing repository tests as reference
+   examples (when bootstrap supplied `reference_test_directories`, use those),
+   then create a new test following their conventions and set
+   `test_directory` to its relative path under the clone.
 
 The agent does not set `test_mr_url` or `lock_deferred`; orchestration owns MR
 URLs and lock scheduling.
@@ -467,6 +572,7 @@ See also [jira_label_workflow_routing.md](../jira_label_workflow_routing.md).
 | `MAX_RETRIES` | `3` | Queue task retries before `ymir_reproducer_errored` |
 | `MAX_CONCURRENT_TASKS` | `1` | Reproducer worker concurrency |
 | `STALE_LABEL_THRESHOLD_HOURS` | `24` | Fetcher abandoned in-flight detection |
+| `REPRODUCER_MERGED_MR_LOOKBACK_DAYS` | `14` | Merged-MR discovery window (see [Merged-MR discovery](#merged-mr-discovery)) |
 | `ASSIGN_MR_REVIEWERS` | `true` (OpenShift) | QE reviewer on new test MRs |
 | `GIT_REPO_BASEPATH` | `/git-repos` | Per-issue Reproducer working dirs |
 | `DRY_RUN` | `false` | Skip MR and Jira finalization |

@@ -573,6 +573,11 @@ pod restarts. The Temporal namespace retains closed workflow history for
 seven days. Jira and GitLab remain the durable records for recovery after
 cluster loss.
 
+Each deploy runs a one-shot `triage-coordination-recovery` Job after the
+controller becomes ready. It resubmits orphaned waiting issues from Jira and
+prints any handoffs that need inspection in Jira and GitLab. Ordinary worker
+pod restarts rely on Temporal history.
+
 1. Publish the updated C10S agent, fetcher, and sweep images.
 2. For an existing Redis installation, suspend the old fetcher and sweep
    CronJobs and let outstanding Jobs finish. Stop any other legacy triage

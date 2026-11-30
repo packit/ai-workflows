@@ -10,6 +10,7 @@ from flexmock import flexmock
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowExecutionStatus
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
@@ -250,27 +251,38 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(use
         return {"fields": {"labels": labels, "status": {"name": "New"}, "updated": "1"}}
 
     async def findings(issue, account):
-        assert issue == "RHEL-1" and account == "bot"
+        assert account == "bot"
+        assert issue != "RHEL-2"
         return [{"coordination_workflow_id": "package-stream/fixture", "user_triggered": user_triggered}]
 
     async def submit(_client, intent, *, task_queue):
         accepted.append((intent, task_queue))
         return "accepted"
 
-    async def describe():
-        return flexmock(status=WorkflowExecutionStatus.COMPLETED)
+    def workflow_handle(workflow_id):
+        async def describe():
+            if workflow_id in {"triage/RHEL-3", "package-stream/fixture"}:
+                return flexmock(status=WorkflowExecutionStatus.RUNNING)
+            raise RPCError("Workflow absent", RPCStatusCode.NOT_FOUND, b"")
+
+        async def query(name):
+            assert workflow_id == "package-stream/fixture" and name == "status"
+            return {"pending": ["RHEL-4"]}
+
+        return flexmock(describe=describe, query=query)
 
     async def waiting(_jql):
-        return [JiraMember(key, [WAITING], "New", []) for key in ("RHEL-1", "RHEL-2")]
+        return [JiraMember(f"RHEL-{number}", [WAITING], "New", []) for number in range(1, 5)]
 
     flexmock(coordination).should_receive("_search_members").replace_with(waiting)
-    client = flexmock(get_workflow_handle=lambda _key: flexmock(describe=describe))
+    client = flexmock(get_workflow_handle=workflow_handle)
     flexmock(coordination).should_receive("jira_api_get").replace_with(jira)
     flexmock(coordination).should_receive("_triage_findings").replace_with(findings)
     flexmock(coordination).should_receive("submit_triage_intent").replace_with(submit)
     result = await coordination.recover_package_coordination(client, "control")
     assert result["RHEL-1"] == "accepted"
     assert "Jira and GitLab" in result["RHEL-2"]
+    assert set(result) == {"RHEL-1", "RHEL-2"}
     [(intent, queue)] = accepted
     assert queue == "control"
     assert intent.triggered_by == triggered_by and intent.retry_label == WAITING and not intent.dry_run

@@ -612,11 +612,12 @@ blockers remain visible while independent fixes proceed after the sibling triage
 barrier. The bridge still dispatches individual backport tasks and uses the
 existing downstream MR consolidation path.
 
-After recreating the cluster, start the shared controller. Run the recovery
-command there so it uses the deployment's Temporal settings and Jira
-credentials. Recovery reads Jira
-findings and resubmits waiting issues that lack an active owner. For a partly
-delivered handoff, inspect the existing Jira state and GitLab MR before retrying.
+OpenShift deployment runs a one-shot coordination recovery job after the shared
+controller becomes ready. The job reads Jira findings and resubmits waiting
+issues that lack active triage and coordination workflows. It reports potentially
+partly delivered handoffs in the deploy log for Jira and GitLab inspection.
+To run the same recovery scan manually, use the controller's Temporal settings
+and Jira credentials:
 
 ```bash
 oc exec deployment/triage-controller -- \

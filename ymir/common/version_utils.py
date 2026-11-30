@@ -17,7 +17,7 @@ import subprocess
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from specfile.utils import NEVR
+    pass
 
 _DIST_TAG_RE = re.compile(r"\.el(\d+)(_\d+)?")
 
@@ -326,10 +326,11 @@ def nvr_to_cs_nvr(nvr: str) -> str | None:
 
 def get_fix_version_variants(fix_version: str) -> list[str]:
     """
-    Return both Y-stream and Z-stream forms for a given fixVersion.
+    Return the original, Y-stream, and canonical Z-stream fixVersion forms.
 
     During GA transitions, the same release may appear as either
-    rhel-X.Y or rhel-X.Y.z. Returns both so JQL queries can match either.
+    rhel-X.Y, rhel-X.Y.z, or rhel-X.Y.0.z. Always include all canonical forms
+    so a normalized input still matches Jira issues using explicit ``.0.z``.
 
     Returns [fix_version] unchanged if parsing fails.
     """
@@ -338,45 +339,16 @@ def get_fix_version_variants(fix_version: str) -> list[str]:
         return [fix_version]
 
     major, minor, _is_zstream = parsed
-    return [f"rhel-{major}.{minor}", f"rhel-{major}.{minor}.z"]
-
-
-def nevr_matches_fix_version_stream(nevr: NEVR, fix_version: str) -> bool:
-    """Return whether a build's dist tag belongs to the fix_version's release stream.
-
-    Jira ``fixVersion`` queries intentionally match both the Y-stream (``rhel-9.8``)
-    and Z-stream (``rhel-9.8.z``) forms of a release (see ``get_fix_version_variants``).
-
-    For a **Z-stream** fix version (``rhel-9.8.z``) only builds whose dist tag carries
-    the minor (``.el9_8``) match: a z-stream fix ships exclusively through the
-    ``rhel-9.8.0`` maintenance branch, and a plain ``.el9`` (CentOS Stream / Y-stream)
-    build cannot contain it. Accepting a higher-EVR cross-stream build could mask a
-    missing z-stream build and skip a needed rebuild.
-
-    For a **Y-stream** fix version (``rhel-9.8``) any build of the same major matches,
-    with or without the minor in the dist tag: fixes developed in CentOS Stream produce
-    ``.el9`` builds, while fixes that shipped as part of the 9.8 GA itself are built on
-    the ``rhel-9.8.0`` branch and carry ``.el9_8``. Both legitimately back a Y-stream
-    ticket, so neither may be discarded.
-
-    The dist tag is read from the parsed ``NEVR.release`` so it cannot be confused with
-    look-alike text elsewhere in the NVR. Returns True when the stream cannot be
-    determined from either input, so callers do not drop builds they can't classify.
-    """
-    parsed = parse_rhel_version(fix_version)
-    if not parsed:
-        return True
-    major, minor, is_zstream = parsed
-    match = _DIST_TAG_RE.search(nevr.release)
-    if not match:
-        return True
-    build_major, build_minor = match.group(1), match.group(2)  # build_minor is "_8" or None
-    if build_major != major:
-        return False
-    if is_zstream:
-        return build_minor == f"_{minor}"
-    # Y-stream: accept both .elX (CentOS Stream) and .elX_Y (RHEL branch) builds.
-    return True
+    return list(
+        dict.fromkeys(
+            (
+                f"rhel-{major}.{minor}",
+                f"rhel-{major}.{minor}.z",
+                f"rhel-{major}.{minor}.0.z",
+                fix_version,
+            )
+        )
+    )
 
 
 async def is_older_zstream(

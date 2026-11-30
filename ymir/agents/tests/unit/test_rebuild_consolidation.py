@@ -1,20 +1,60 @@
 import pytest
+from beeai_framework.tools import ToolError
 from flexmock import flexmock
 
 from ymir.agents import rebuild_consolidation
 from ymir.agents.rebuild_agent import _clear_rebuild_resolved_errors
-from ymir.agents.rebuild_consolidation import (
-    _build_sibling_analysis_prompt,
-    build_rebuild_siblings_jql,
-    find_rebuild_siblings,
+from ymir.agents.rebuild_consolidation import SiblingRebuildAnalysis, build_rebuild_siblings_jql
+from ymir.common.brew import BrewBuild, TransientInfrastructureError
+from ymir.common.constants import FIXED_IN_BUILD_CUSTOM_FIELD
+from ymir.common.models import (
+    ConsolidatedIssue,
+    CVEEligibilityResult,
+    RebuildData,
+    TriageEligibility,
 )
-from ymir.common.models import ConsolidatedIssue, RebuildData
+
+
+def _stub_sibling_candidate(monkeypatch, fixed_in_build):
+    async def run_tool(name, **kwargs):
+        if name == "search_jira_issues":
+            return [{"key": "RHEL-200", "fields": {"summary": "CVE-2026-1234 sibling"}}]
+        if name == "check_cve_triage_eligibility":
+            return CVEEligibilityResult(
+                is_cve=True,
+                eligibility=TriageEligibility.IMMEDIATELY,
+                reason="eligible",
+            ).model_dump()
+        if name == "get_jira_details":
+            return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build}}
+        raise AssertionError(f"Unexpected tool: {name}")
+
+    class SiblingAgent:
+        async def run(self, *_args, **_kwargs):
+            analysis = SiblingRebuildAnalysis(
+                include_in_rebuild=True,
+                dependency_issue="RHEL-DEP",
+                dependency_component="golang",
+                cve_id="CVE-2026-1234",
+            )
+            return flexmock(last_message=flexmock(text=analysis.model_dump_json()))
+
+    monkeypatch.setattr(rebuild_consolidation, "run_tool", run_tool)
+    monkeypatch.setattr(rebuild_consolidation, "ReasoningAgent", lambda **_kwargs: SiblingAgent())
+    monkeypatch.setattr(rebuild_consolidation, "get_chat_model", lambda: object())
+
+    return RebuildData(
+        package="git-lfs",
+        jira_issue="RHEL-100",
+        fix_version="rhel-9.8.z",
+        dependency_component="golang",
+    )
 
 
 def test_build_rebuild_siblings_jql():
     jql = build_rebuild_siblings_jql("RHEL-100", "git-lfs", "rhel-9.8")
     assert 'component = "git-lfs"' in jql
-    assert 'fixVersion in ("rhel-9.8", "rhel-9.8.z")' in jql
+    assert 'fixVersion in ("rhel-9.8", "rhel-9.8.z", "rhel-9.8.0.z")' in jql
     assert 'key != "RHEL-100"' in jql
     assert 'labels = "SecurityTracking"' in jql
     assert "labels not in" in jql
@@ -77,84 +117,97 @@ async def test_successful_consolidated_rebuild_clears_primary_and_distinct_sibli
 def test_build_rebuild_siblings_jql_escapes_component_quotes():
     jql = build_rebuild_siblings_jql("RHEL-100", 'comp"name', "rhel-9.8.z")
     assert r'component = "comp\"name"' in jql
-    assert 'fixVersion in ("rhel-9.8", "rhel-9.8.z")' in jql
-
-
-def test_sibling_analysis_prompt_accepts_inherited_fix_version():
-    prompt = _build_sibling_analysis_prompt(
-        candidate_key="RHEL-200",
-        jira_issue="RHEL-100",
-        package="git-lfs",
-        dependency_component="golang",
-        inherited_dependency_fix_version="rhel-9.9.z",
-    )
-    assert "Exception: a dependency issue with fixVersion rhel-9.9.z" in prompt
-    # Rendered at the same indentation as the neighbouring list items.
-    assert "\n   - Exception:" in prompt
-    assert "\n   - If no matching CVE tracker found" in prompt
-
-
-def test_sibling_analysis_prompt_without_inherited_fix_version():
-    prompt = _build_sibling_analysis_prompt(
-        candidate_key="RHEL-200",
-        jira_issue="RHEL-100",
-        package="git-lfs",
-        dependency_component="golang",
-    )
-    assert "Exception:" not in prompt
-
-
-def _mock_sibling_search(rhel_config):
-    async def mock_run_tool(name, **_kwargs):
-        if name == "search_jira_issues":
-            return [{"key": "RHEL-200", "fields": {"summary": "CVE-2026-1234 git-lfs"}}]
-        if name == "check_cve_triage_eligibility":
-            return {"is_cve": True, "eligibility": "immediately", "reason": "ok"}
-        raise AssertionError(f"unexpected tool call {name}")
-
-    async def mock_load_rhel_config():
-        if isinstance(rhel_config, Exception):
-            raise rhel_config
-        return rhel_config
-
-    flexmock(rebuild_consolidation).should_receive("run_tool").replace_with(mock_run_tool)
-    flexmock(rebuild_consolidation).should_receive("load_rhel_config").replace_with(mock_load_rhel_config)
-
-
-def _rebuild_data():
-    return RebuildData(
-        package="git-lfs",
-        jira_issue="RHEL-100",
-        fix_version="rhel-9.10",
-        dependency_component="golang",
-    )
+    assert 'fixVersion in ("rhel-9.8", "rhel-9.8.z", "rhel-9.8.0.z")' in jql
 
 
 @pytest.mark.asyncio
-async def test_find_rebuild_siblings_passes_inherited_fix_version():
-    _mock_sibling_search({"current_y_streams": {"9": "rhel-9.10"}})
-    captured = {}
-
-    def mock_build_prompt(**kwargs):
-        captured.update(kwargs)
-        raise RuntimeError("stop after the prompt inputs are captured")
-
-    flexmock(rebuild_consolidation).should_receive("ReasoningAgent").and_return(flexmock())
-    flexmock(rebuild_consolidation).should_receive("get_chat_model").and_return(flexmock())
-    flexmock(rebuild_consolidation).should_receive("_build_sibling_analysis_prompt").replace_with(
-        mock_build_prompt
+async def test_rebuild_sibling_missing_fixed_in_build_is_excluded(monkeypatch):
+    data = _stub_sibling_candidate(monkeypatch, fixed_in_build=None)
+    monkeypatch.setattr(
+        rebuild_consolidation,
+        "resolve_brew_build",
+        lambda *_args: pytest.fail("missing Fixed in Build must not be resolved"),
     )
 
-    consolidated, summary = await find_rebuild_siblings("RHEL-100", _rebuild_data(), available_tools=[])
+    siblings, summary = await rebuild_consolidation.find_rebuild_siblings(
+        "RHEL-100", data, [], target_branch="rhel-9.8"
+    )
 
-    assert captured["inherited_dependency_fix_version"] == "rhel-9.9.z"
-    assert consolidated == []
-    assert "RHEL-200 — excluded (analysis failed)" in summary
+    assert siblings == []
+    assert "dependency has no valid Fixed in Build" in summary
 
 
 @pytest.mark.asyncio
-async def test_find_rebuild_siblings_skips_consolidation_when_config_fails():
-    _mock_sibling_search(RuntimeError("config unavailable"))
-    flexmock(rebuild_consolidation).should_receive("_build_sibling_analysis_prompt").never()
+async def test_rebuild_sibling_transient_dependency_verification_propagates(monkeypatch):
+    data = _stub_sibling_candidate(monkeypatch, fixed_in_build="golang-1.22-1.el9")
 
-    assert await find_rebuild_siblings("RHEL-100", _rebuild_data(), available_tools=[]) == ([], "")
+    async def resolve(_nvr):
+        return BrewBuild({"name": "golang", "version": "1.22", "release": "1.el9"})
+
+    async def check_buildroot(*_args, **_kwargs):
+        raise TransientInfrastructureError("Brew unavailable")
+
+    monkeypatch.setattr(rebuild_consolidation, "resolve_brew_build", resolve)
+    monkeypatch.setattr(rebuild_consolidation, "check_build_in_buildroot", check_buildroot)
+
+    with pytest.raises(TransientInfrastructureError, match="Brew unavailable"):
+        await rebuild_consolidation.find_rebuild_siblings("RHEL-100", data, [], target_branch="rhel-9.8")
+
+
+@pytest.mark.asyncio
+async def test_rebuild_sibling_transient_jira_lookup_propagates(monkeypatch):
+    data = _stub_sibling_candidate(monkeypatch, fixed_in_build="golang-1.22-1.el9")
+    base_run_tool = rebuild_consolidation.run_tool
+
+    async def run_tool(name, **kwargs):
+        if name == "get_jira_details":
+            raise ConnectionError("Jira unavailable")
+        return await base_run_tool(name, **kwargs)
+
+    monkeypatch.setattr(rebuild_consolidation, "run_tool", run_tool)
+
+    with pytest.raises(TransientInfrastructureError, match="Jira unavailable"):
+        await rebuild_consolidation.find_rebuild_siblings("RHEL-100", data, [], target_branch="rhel-9.8")
+
+
+@pytest.mark.asyncio
+async def test_rebuild_sibling_unexpected_dependency_verification_never_includes(monkeypatch):
+    data = _stub_sibling_candidate(monkeypatch, fixed_in_build="golang-1.22-1.el9")
+
+    async def resolve(_nvr):
+        return BrewBuild({"name": "golang", "version": "1.22", "release": "1.el9"})
+
+    async def check_buildroot(*_args, **_kwargs):
+        raise RuntimeError("unexpected verifier failure")
+
+    monkeypatch.setattr(rebuild_consolidation, "resolve_brew_build", resolve)
+    monkeypatch.setattr(rebuild_consolidation, "check_build_in_buildroot", check_buildroot)
+
+    siblings, summary = await rebuild_consolidation.find_rebuild_siblings(
+        "RHEL-100", data, [], target_branch="rhel-9.8"
+    )
+
+    assert siblings == []
+    assert "dependency verification failed" in summary
+
+
+@pytest.mark.asyncio
+async def test_rebuild_sibling_inaccessible_dependency_issue_is_excluded(monkeypatch):
+    data = _stub_sibling_candidate(monkeypatch, fixed_in_build="golang-1.22-1.el9")
+    inaccessible = ToolError("dependency issue not found")
+    inaccessible.context = {"additional_context": {"exception": "ClientResponseError: 404"}}
+    base_run_tool = rebuild_consolidation.run_tool
+
+    async def run_tool(name, **kwargs):
+        if name == "get_jira_details" and kwargs.get("issue_key") == "RHEL-DEP":
+            raise inaccessible
+        return await base_run_tool(name, **kwargs)
+
+    monkeypatch.setattr(rebuild_consolidation, "run_tool", run_tool)
+
+    siblings, summary = await rebuild_consolidation.find_rebuild_siblings(
+        "RHEL-100", data, [], target_branch="rhel-9.8"
+    )
+
+    assert siblings == []
+    assert "dependency issue not accessible" in summary

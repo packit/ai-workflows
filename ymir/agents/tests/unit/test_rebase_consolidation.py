@@ -246,7 +246,7 @@ async def test_successful_consolidated_rebase_clears_primary_and_distinct_siblin
 def test_build_rebase_siblings_jql():
     jql = build_rebase_siblings_jql("RHEL-100", "dotnet10.0", "rhel-10.2")
     assert 'component = "dotnet10.0"' in jql
-    assert 'fixVersion in ("rhel-10.2", "rhel-10.2.z")' in jql
+    assert 'fixVersion in ("rhel-10.2", "rhel-10.2.z", "rhel-10.2.0.z")' in jql
     assert 'key != "RHEL-100"' in jql
     assert 'labels = "SecurityTracking"' in jql
     assert "labels not in" in jql
@@ -264,7 +264,7 @@ def test_build_rebase_siblings_jql():
 def test_build_rebase_siblings_jql_escapes_component_quotes():
     jql = build_rebase_siblings_jql("RHEL-100", 'comp"name', "rhel-9.8.z")
     assert r'component = "comp\"name"' in jql
-    assert 'fixVersion in ("rhel-9.8", "rhel-9.8.z")' in jql
+    assert 'fixVersion in ("rhel-9.8", "rhel-9.8.z", "rhel-9.8.0.z")' in jql
 
 
 def test_build_rebase_siblings_jql_filters_modular_stream():

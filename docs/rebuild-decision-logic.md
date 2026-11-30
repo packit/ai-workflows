@@ -1,85 +1,116 @@
 # Rebuild Decision Logic
 
-How Ymir determines whether a package needs to be rebuilt for a CVE dependency fix.
+How Ymir determines whether a package needs to be rebuilt for a dependency fix.
 
 ## Decision Flow
 
-1. **Search Jira** for builds with "Fixed in Build" set (closed + active)
-   - Closed query failure → `TransientInfrastructureError` (retry)
-   - Active query failure → `TransientInfrastructureError` (retry)
-   - Follow Jira's `nextPageToken` to fetch every page before selecting a build
-2. **Select highest EVR** from closed builds via Koji metadata
-   - Any Koji lookup failure → `TransientInfrastructureError` (retry)
-   - Prevents selecting from an incomplete candidate set
-3. **Verify the release stream** of the selected build
-   - Dist-tag pre-filter on the parsed NVR (z-stream fix versions require the minor, e.g. `.el9_8`; y-stream fix versions accept both `.el9` and `.el9_8`; unclassifiable inputs are kept)
-   - Authoritative Brew tag membership: any tag under the stream's branch prefix (e.g. `rhel-9.8.0`) proves the build is part of that stream's pipeline
-   - No stream tag → clarification (`build_not_tagged_in_stream`)
-   - Only candidate/gate-stage tags → fix in progress → clarification (`fix_in_progress_in_stream`)
-   - Unperformable tag check (missing build id, Brew failure) → fail open
-4. **Determine built architectures** from Koji RPM list
-   - Noarch builds: fetch from noarch/ directory
-5. **Fetch installed_pkgs.log** for each built architecture
-   - Read installed RPM records in `name-[epoch:]version-release.arch timestamp size digest installed` format
-   - 404/410 → log genuinely absent (retention policy or very old build), fall back to timestamp comparison
-   - 5xx/401/403/429 → `TransientInfrastructureError` (retry)
-   - Transport errors → `TransientInfrastructureError` (retry)
-   - Server, authorization, transport, or decoding failures → retry
-6. **Compare dependency versions**:
-   - **installed_pkgs.log available**: Compare EVRs (used vs fixed)
-     - Used >= Fixed, **single installable binary** (component produces only one binary RPM after filtering out debuginfo/debugsource, regardless of whether its name matches the source component) → Already Fixed
-     - Used >= Fixed, **multiple installable binaries** (component produces more than one binary RPM after filtering out debuginfo/debugsource) → Clarification (cannot determine which binary carries the fix)
-     - Used < Fixed → Check for active builds, else Rebuild
-   - **installed_pkgs.log unavailable**: Compare build timestamps
-     - Built before fix → Check for active builds, else Rebuild
-     - Built after fix → Clarification (cannot prove fix without installed_pkgs.log)
+1. Search Jira for closed and active issues with **Fixed in Build** set.
+2. Parse each Jira value once, then resolve it against Brew.
+3. Query the target stream's explicit Brew tags with inheritance enabled.
+4. Select the highest authoritative NEVR among accepted closed builds.
+5. Fetch `installed_pkgs.log` for every architecture produced by that build.
+6. Resolve matching installed binary RPM NEVRAs to their source-package NEVRs.
+7. Compare the observed source NEVR with the required dependency NEVR.
 
-## Active Build Handling
+Jira values are references, not authoritative package identities. Brew metadata
+supplies the epoch used for ordering and comparison. NVR strings are produced
+again only at API and display boundaries.
 
-Before returning "rebuild needed", checks if active (in-progress) builds exist:
-- If active builds exist → Clarification (might be newer rebuild in progress)
-- Otherwise → Rebuild
+## Release Stream Membership
 
-## Multi-Architecture Verification
+Dist tags do not establish release-stream membership. A build can be available
+through a target tag regardless of its dist tag, including through tag
+inheritance.
 
-- Fetches installed_pkgs.log only for architectures actually built (from Koji RPM list)
-- Noarch builds: fetches from the noarch/ directory only (accepting whichever logs are present)
-- Normalizes epoch values (explicit `0:` equals omitted epoch)
-- Verifies all architectures agree on dependency version
-- Requests clarification on conflicts
+For a branch `B`, Ymir queries these explicit tags:
 
-## Result contract
+| Fix Version | Accepted | In Progress |
+|-------------|----------|-------------|
+| Y-stream | `B`, `B-pending` | `B-candidate` |
+| Z-stream | `B`, `B-z-pending` | `B-z-candidate` |
 
-`check_package_built_with_fixed_dependency` returns a `VerificationOutcome`:
-`already_fixed` (True/False/None), the selected build's issue key and NEVR, a
-`VerificationReason` enum (string-comparable with the reasons below) whose
-details live in a structured `payload` (issue keys, tags, subpackages), and the
-full `BuildVerificationReport` evidence for clarifications.
+Each query uses `listTagged(package=..., inherit=True, latest=False)`. The exact
+Brew build ID, not an NVR substring or tag-name prefix, determines membership.
+`latest=False` is required because a Jira reference can legitimately identify a
+build that is no longer latest.
 
-## Clarification Reasons
+Candidate selection follows these rules:
 
-| Reason | When |
-|--------|------|
-| `built_after_fix_no_installed_pkgs_log` | Package built after fix but installed_pkgs.log unavailable (Brew retention policy) |
-| `timestamp_comparison_failed` | Completion timestamps missing in Brew metadata, so the fallback build-order comparison cannot run |
-| `architecture_dependency_conflict` | Different architectures show different dependency versions |
-| `partial_architecture_coverage` | Dependency missing from some architecture logs |
-| `subpackage_match_needs_verification` | Dependency component produces multiple installable binaries (after filtering debuginfo/debugsource) — cannot confirm which binary carries the fix |
-| `unresolved_subpackage_needs_verification` | Installed packages from the dependency component could not be resolved to a source build in Brew |
-| `invalid_build_records` | Closed Jira builds have mismatched package names in Koji — data inconsistency prevents verification |
-| `no_builds_found` | No valid builds found in Jira after filtering (all belonged to other packages) |
-| `active_builds_not_closed` | Builds in progress exist (might be rejected before closure) |
-| `build_not_tagged_in_stream` | The selected build carries no tag of the fix version's stream (scratch, side-tag, or another stream) |
-| `builds_not_in_stream` | Every completed-build reference on the ticket points at another stream while the fix version names this one — whether or not the references resolve in Brew |
-| `fix_in_progress_in_stream` | The selected build is only in candidate/gate-stage tags: a fix is being worked on in the stream, not shipped — the user may have to update the referencing issue or its errata once it ships |
-| `renamed_binary_lookup_failed` | Brew could not enumerate the renamed binary RPMs of the dependency, so binary RPM name coverage was incomplete when the dependency was not found |
+- Select the highest accepted closed build.
+- A higher out-of-stream or in-progress build cannot hide a lower accepted build.
+- An active accepted/in-progress build blocks a rebuild verdict.
+- If all resolved closed references are outside the stream, request clarification.
+- Missing or malformed reference metadata requests clarification.
 
-## Infrastructure Failures
+A Brew stream-query failure raises `TransientInfrastructureError`; stream checks
+never fail open.
 
-Transient infrastructure failures raise `TransientInfrastructureError` for automatic task retry:
-- **Jira query failures**: Closed or active build query timeout/connection error
-- **Koji metadata unavailable**: getBuild() failures, listRPMs() errors, partial candidate lookups
-- **Brew HTTP errors**: 5xx, 401, 403, 429 when fetching installed_pkgs.log
-- **Transport errors**: Connection failures, timeouts when fetching installed_pkgs.log
+## Installed Package Evidence
 
-Tasks are retried automatically instead of requesting user clarification.
+Ymir gets the installable binary RPM names produced by the fixed dependency
+build, excluding source, debuginfo and debugsource RPMs. It parses every valid
+installed package record as `NEVRA`, resolves each unique matching NEVRA to its
+source-package `NEVR` once, and aggregates the result by architecture.
+
+- Every architecture agrees and observed NEVR >= required NEVR: already fixed.
+- Observed NEVR < required NEVR: rebuild needed, unless a newer active build exists.
+- Different source NEVRs across architectures: clarification.
+- Dependency absent from only some architectures: clarification.
+- Binary RPM cannot be resolved to its source package: clarification.
+- Multiple installable binary RPMs: clarification because Ymir cannot determine
+  which binary RPM carries the relevant fixed code.
+- Dependency absent from all complete logs: rebuild needed.
+
+The verifier does not scan all newer dependency builds for renamed binary RPMs.
+When exact-name evidence is absent or older than the required source NEVR, it
+also resolves unknown installed NEVRAs through Brew and keeps those whose source
+component is the dependency. Exact fixed/newer evidence remains conclusive, so
+normal buildroots do not fan out across unrelated RPMs. Fallback source
+resolution is capped at 64 RPMs and 30 seconds, with 10-second Brew call
+timeouts. If exact old evidence exists and a normal buildroot exceeds the
+optional rename-search budget, coverage is incomplete and verification
+clarifies rather than recommending a rebuild; incomplete fallback coverage never
+authorizes a negative verdict.
+
+## Missing Logs
+
+HTTP 404/410 means a log is confirmed absent. Other HTTP, decoding, transport or
+timeout failures are transient and retry.
+
+- Some architecture logs missing: clarification.
+- All logs missing and package completed before the dependency build: rebuild needed.
+- All logs missing and package completed at/after the dependency build: clarification.
+- Completion timestamps missing or incomparable: clarification.
+
+Build order alone never proves that the fixed dependency was available in the
+buildroot.
+
+## Result Contract
+
+`verify_package_built_with_fixed_dependency()` returns an immutable
+`VerificationOutcome` containing:
+
+- `verdict`: `already_fixed`, `rebuild_needed`, or `clarification`
+- selected Jira reference and authoritative Brew build
+- required dependency build
+- dependency NEVR actually observed in build logs, when available
+- typed clarification reason and details
+- immutable evidence used to render a bounded Jira report
+
+## Failure Classification
+
+Transient failures raise `TransientInfrastructureError` and retry:
+
+- Jira query outages or invalid service responses
+- Brew build/tag/RPM query outages
+- build-log HTTP, transport, timeout, or decoding failures
+- incomplete candidate sets caused by service failures
+
+Permanent data problems request clarification:
+
+- malformed Jira Fixed in Build
+- build missing from Brew
+- mismatched package identity
+- invalid Brew metadata
+- invalid fix version or missing stream configuration
+- incomplete or conflicting architecture evidence

@@ -1,16 +1,14 @@
 import pytest
 from flexmock import flexmock
-from specfile.utils import NEVR
 
 from ymir.common.version_utils import (
     detect_modular_issue,
     extract_downstream_package,
-    get_inherited_dependency_fix_version,
+    get_fix_version_variants,
     get_maintenance_rhel_branch,
     is_modular,
     is_older_zstream,
     module_stream_matches_branch,
-    nevr_matches_fix_version_stream,
     parse_branch_name,
     parse_module_stream,
     parse_module_stream_from_branch,
@@ -52,33 +50,16 @@ def test_parse_rhel_version(version, expected):
 
 
 @pytest.mark.parametrize(
-    "nvr, fix_version, expected",
+    "fix_version, expected",
     [
-        # Z-stream ticket: only Z-stream builds (.elX_Y) match
-        ("go-fdo-client-1.0.0-4.el10_2.7", "rhel-10.2.z", True),
-        ("go-fdo-client-1.0.0-3.el10_2", "rhel-10.2.z", True),
-        ("foo-1.5-3.el9_8", "rhel-9.8.z", True),
-        # Z-stream ticket must reject a higher-EVR Y-stream / CentOS Stream build
-        ("foo-2.0-1.el9", "rhel-9.8.z", False),
-        # Wrong minor / major are rejected
-        ("foo-1.5-3.el9_7", "rhel-9.8.z", False),
-        ("foo-1.5-3.el8_8", "rhel-9.8.z", False),
-        # No false substring match (minor 20 must not match minor 2)
-        ("foo-1.5-3.el10_20", "rhel-10.2.z", False),
-        # Y-stream ticket: both CentOS Stream (.el9) and RHEL branch (.el9_8)
-        # builds legitimately back it — the former carries fixes developed in
-        # Stream, the latter fixes that shipped as part of the GA itself.
-        ("foo-2.0-1.el9", "rhel-9.8", True),
-        ("foo-1.5-3.el9_8", "rhel-9.8", True),
-        # A different major is still rejected for a Y-stream ticket
-        ("foo-1.5-3.el8_8", "rhel-9.8", False),
-        # Undeterminable inputs are kept (no dist tag or unparseable fix version)
-        ("foo-1.5-3", "rhel-9.8.z", True),
-        ("foo-1.5-3.el9_8", "garbage", True),
+        ("rhel-9.2", ["rhel-9.2", "rhel-9.2.z", "rhel-9.2.0.z"]),
+        ("rhel-9.2.z", ["rhel-9.2", "rhel-9.2.z", "rhel-9.2.0.z"]),
+        ("rhel-9.2.0.z", ["rhel-9.2", "rhel-9.2.z", "rhel-9.2.0.z"]),
+        ("invalid", ["invalid"]),
     ],
 )
-def test_nevr_matches_fix_version_stream(nvr, fix_version, expected):
-    assert nevr_matches_fix_version_stream(NEVR.from_string(nvr), fix_version) is expected
+def test_get_fix_version_variants_preserves_original_form(fix_version, expected):
+    assert get_fix_version_variants(fix_version) == expected
 
 
 @pytest.mark.parametrize(
@@ -397,26 +378,8 @@ class TestDetectModularIssue:
             )
             is True
         )
-@pytest.mark.parametrize(
-    ("fix_version", "rhel_config", "expected"),
-    [
-        # Current Y-stream inherits the previous minor's Z-stream.
-        ("rhel-9.10", {"current_y_streams": {"9": "rhel-9.10"}}, "rhel-9.9.z"),
-        ("rhel-10.3", {"current_y_streams": {"10": "rhel-10.3"}}, "rhel-10.2.z"),
-        # Z-streams only accept their own stream.
-        ("rhel-9.9.z", {"current_y_streams": {"9": "rhel-9.10"}}, None),
-        ("rhel-9.2.0.z", {"current_y_streams": {"9": "rhel-9.10"}}, None),
-        # A stale Y-stream (after GA) is a Z-stream.
-        ("rhel-9.9", {"current_y_streams": {"9": "rhel-9.10"}}, None),
-        # Minor 0 has no previous minor.
-        ("rhel-10.0", {"current_y_streams": {"10": "rhel-10.0"}}, None),
-        # Unparseable or empty input.
-        ("invalid", {}, None),
-        ("", {}, None),
-    ],
-)
-def test_get_inherited_dependency_fix_version(fix_version, rhel_config, expected):
-    assert get_inherited_dependency_fix_version(fix_version, rhel_config) == expected
+
+
 def test_version_utils_importable_without_specfile():
     """ymir/common must be importable without specfile (API image dependency set).
 

@@ -49,8 +49,30 @@ from ymir.agents.utils import (
     run_tool,
 )
 from ymir.common.base_utils import fix_await, install_shutdown_handler, redis_client, run_task_loop
+from ymir.common.brew import (
+    InvalidDependencyDataError,
+    PermanentValidationError,
+    TransientInfrastructureError,
+    check_build_in_buildroot,
+    get_latest_candidate_build,
+    get_stream_builds,
+    resolve_brew_build,
+    to_brew_nvr,
+)
+from ymir.common.build_verification import (
+    VerificationReason,
+    VerificationRequest,
+    VerificationVerdict,
+    verify_package_built_with_fixed_dependency,
+)
 from ymir.common.config import load_rhel_config
-from ymir.common.constants import YMIR_COMMENT_MARKER, JiraLabels, RedisQueues
+from ymir.common.constants import (
+    DOWNSTREAM_COMPONENT_CUSTOM_FIELD,
+    FIXED_IN_BUILD_CUSTOM_FIELD,
+    YMIR_COMMENT_MARKER,
+    JiraLabels,
+    RedisQueues,
+)
 from ymir.common.cve import extract_cve_ids
 from ymir.common.delayed_queue import promote_due_tasks, schedule_task
 from ymir.common.error_list import clear_resolved_errors
@@ -86,20 +108,8 @@ from ymir.common.models import (
     TriageOutputSchema as OutputSchema,
 )
 from ymir.common.utils import (
-    DOWNSTREAM_COMPONENT_CUSTOM_FIELD,
-    FIXED_IN_BUILD_CUSTOM_FIELD,
-    InvalidDependencyDataError,
-    PermanentValidationError,
-    TransientInfrastructureError,
-    VerificationReason,
-    build_tags_in_stream,
-    check_build_in_buildroot,
-    check_package_built_with_fixed_dependency,
     extract_text_from_adf,
-    get_epochless_nvr_string,
-    get_latest_candidate_build,
     init_sentry,
-    resolve_brew_build,
 )
 from ymir.common.version_utils import (
     construct_internal_branch_name,
@@ -1089,7 +1099,9 @@ def validate_triage_output(
     # the package was already rebuilt with the fixed dependency; an LLM-produced
     # already-fixed would skip that verification.
     if resolution == Resolution.ALREADY_FIXED and (
-        validated_data.dependency_issue_key or validated_data.dependency_nvr
+        validated_data.dependency_issue_key
+        or validated_data.required_dependency_nvr
+        or validated_data.used_dependency_nvr
     ):
         raise ValueError(
             "already-fixed cannot be used for rebuilds (dependency fixes): whether the "
@@ -1224,33 +1236,35 @@ async def verify_already_fixed_build(
             "Please provide the fix version of this ticket, or confirm a rebase/backport is required.",
         )
 
-    # The dist tag is a convention; Brew tag membership is the authoritative
-    # signal that the build is part of the fix version's stream. Only runs for
-    # z-stream fix versions; unperformable checks (None) fail open.
-    # The dist tag is a convention; Brew tag membership is the authoritative
-    # signal that the build is part of the fix version's stream. A build with
-    # only candidate/gate-stage tags is a fix in progress rather than a shipped
-    # one — tell the user instead of letting it pass as already fixed.
-    # Unperformable checks (None) fail open.
-    tags_in_stream = await build_tags_in_stream(brew_build, fix_version)
-    if tags_in_stream is not None:
-        _branch, shipped_tags, in_progress_tags = tags_in_stream
-        if not shipped_tags and not in_progress_tags:
-            return (
-                f"The already-fixed build {brew_build.nevr} carries no tag of the "
-                f"{fix_version} stream, so it is not part of it.",
-                "Please provide the completed build that is tagged into this ticket's "
-                "stream, or confirm a rebase/backport is required.",
-            )
-        if not shipped_tags:
-            return (
-                f"The already-fixed build {brew_build.nevr} is only tagged into "
-                f"{', '.join(in_progress_tags)}: the fix appears to be in progress "
-                f"in the {fix_version} stream, not shipped.",
-                "Please verify whether this ticket should wait for that build to "
-                "reach a pending/release tag; you may have to update the referencing "
-                "issue or its errata once the fix ships.",
-            )
+    try:
+        stream_builds = await get_stream_builds(brew_build.nevr.name, fix_version)
+    except PermanentValidationError as error:
+        return (
+            f"The release stream of already-fixed build {brew_build.nevr} could not be verified: {error}.",
+            "Please correct the release metadata or confirm a rebase/backport is required.",
+        )
+    if brew_build.build_id is None:
+        return (
+            f"The already-fixed build {brew_build.nevr} has no Brew build ID, so its release stream "
+            "cannot be verified.",
+            "Please provide a complete Brew build or confirm a rebase/backport is required.",
+        )
+    if brew_build.build_id not in stream_builds.accepted_build_ids and (
+        brew_build.build_id in stream_builds.in_progress_build_ids
+    ):
+        return (
+            f"The already-fixed build {brew_build.nevr} is only available through "
+            f"{', '.join(stream_builds.in_progress_tags)}: the fix is still in progress.",
+            "Please wait for the build to reach a pending/release tag or confirm a "
+            "rebase/backport is required.",
+        )
+    if brew_build.build_id not in stream_builds.accepted_build_ids:
+        return (
+            f"The already-fixed build {brew_build.nevr} is not visible through the accepted "
+            f"tags of the {fix_version} stream.",
+            "Please provide a completed build available in this ticket's stream, or confirm a "
+            "rebase/backport is required.",
+        )
 
     # The named build must not predate the rebase target: a completed build of an
     # older version cannot contain the fix the rebase is meant to introduce.
@@ -1338,9 +1352,7 @@ async def verify_already_fixed_build(
         if not isinstance(a, str) or not isinstance(b, str) or not a.strip() or not b.strip():
             return False
         try:
-            return get_epochless_nvr_string(NEVR.from_string(a)) == get_epochless_nvr_string(
-                NEVR.from_string(b)
-            )
+            return to_brew_nvr(NEVR.from_string(a)) == to_brew_nvr(NEVR.from_string(b))
         except (SpecfileException, ValueError):
             return a.strip() == b.strip()
 
@@ -2249,40 +2261,24 @@ async def run_workflow(
             # Check if package was already built with the fixed dependency by inspecting installed_pkgs.log
             if package and fix_version:
                 try:
-                    outcome = await check_package_built_with_fixed_dependency(
-                        package=package,
-                        fix_version=fix_version,
-                        fixed_dep_build=fixed_dep_build,
-                        available_tools=gateway_tools,
-                        jira_issue=state.jira_issue,
-                        downstream_component=state.raw_downstream_component,
-                    )
-                    already_fixed = outcome.already_fixed
-                    pkg_issue_key = outcome.issue_key
-                    pkg_nevr = outcome.nevr
-                    verification_report = outcome.report
-                    pkg_nvr = get_epochless_nvr_string(pkg_nevr) if pkg_nevr is not None else None
-                    reason = outcome.reason
-                    if already_fixed is None and reason is None:
-                        # The report itself is the clarification: unresolved
-                        # candidates or recorded problems need human review.
-                        _request_clarification(
-                            state,
-                            (
-                                f"Could not determine whether {package} in {fix_version} was "
-                                f"already rebuilt with the fixed {dep_component} dependency "
-                                f"(issue {dep_issue_key}, Fixed in Build: {fixed_in_build})."
-                            ),
-                            (
-                                "Please verify every referenced build below and whether any "
-                                "was created with the fixed dependency or newer. Correct missing "
-                                "or inconsistent Jira/Brew data, and confirm the active issues' "
-                                "status. If a build already contains the fix, use that build for "
-                                "errata processing; otherwise confirm a rebuild is required."
-                            ),
+                    outcome = await verify_package_built_with_fixed_dependency(
+                        VerificationRequest(
+                            package=package,
+                            fix_version=fix_version,
+                            fixed_dependency=fixed_dep_build,
+                            available_tools=tuple(gateway_tools),
+                            jira_issue=state.jira_issue,
+                            downstream_component=state.raw_downstream_component,
                         )
-                        return comment_result()
-                    if already_fixed is True:
+                    )
+                    already_fixed = outcome.verdict == VerificationVerdict.ALREADY_FIXED
+                    needs_clarification = outcome.verdict == VerificationVerdict.CLARIFICATION
+                    pkg_issue_key = outcome.selected_issue_key
+                    pkg_nevr = outcome.selected_nevr
+                    verification_report = outcome.report
+                    pkg_nvr = to_brew_nvr(pkg_nevr) if pkg_nevr is not None else None
+                    reason = outcome.reason
+                    if already_fixed:
                         # Confirmed via installed_pkgs.log that package has the fix
                         logger.info(
                             f"{package} already built with fixed dependency {dep_component} "
@@ -2306,13 +2302,18 @@ async def run_workflow(
                                 package_nvr=pkg_nvr,
                                 package_issue_key=pkg_issue_key,
                                 dependency_issue_key=dep_issue_key,
-                                dependency_nvr=fixed_in_build,
+                                required_dependency_nvr=fixed_in_build,
+                                used_dependency_nvr=(
+                                    to_brew_nvr(outcome.used_dependency_nevr)
+                                    if outcome.used_dependency_nevr
+                                    else None
+                                ),
                                 cve_id=cve_id,
                                 fix_version=fix_version,
                             ),
                         )
                         return comment_result()
-                    if already_fixed is None:
+                    if needs_clarification:
                         cve_id = getattr(data, "cve_id", None) or ""
 
                         if reason == VerificationReason.TIMESTAMP_COMPARISON_FAILED:
@@ -2354,8 +2355,9 @@ async def run_workflow(
                                     f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
                                     f"{pkg_issue_key}) was completed after the {dep_component} fix "
                                     f"(dependency issue {dep_issue_key}, Fixed in Build: "
-                                    f"{fixed_in_build}). This suggests the package likely already "
-                                    f"has the fix, but build logs are unavailable to confirm which "
+                                    f"{fixed_in_build}). The build order alone does not prove that "
+                                    f"the fixed dependency was available in the buildroot, and build "
+                                    f"logs are unavailable to confirm which "
                                     f"dependency version was actually used. Overlapping builds or "
                                     f"buildroot tagging delays could mean an older version was used "
                                     f"despite the later build time."
@@ -2372,7 +2374,7 @@ async def run_workflow(
                             return comment_result()
                         if reason == VerificationReason.ACTIVE_BUILDS_NOT_CLOSED:
                             # Active builds exist but not yet closed - can't trust them yet
-                            active_issues = ", ".join(outcome.data["issues"])
+                            active_issues = ", ".join(outcome.details.issues)
                             logger.warning(
                                 f"Active builds found for {package} ({active_issues}) but not closed. "
                                 f"Requesting clarification."
@@ -2396,7 +2398,7 @@ async def run_workflow(
                             )
                             return comment_result()
                         if reason == VerificationReason.UNRESOLVED_SUBPACKAGE_NEEDS_VERIFICATION:
-                            subpkg_list = ", ".join(outcome.data["subpackages"])
+                            subpkg_list = ", ".join(outcome.details.rpm_names)
                             _request_clarification(
                                 state,
                                 (
@@ -2414,7 +2416,7 @@ async def run_workflow(
                             )
                             return comment_result()
                         if reason == VerificationReason.SUBPACKAGE_MATCH_NEEDS_VERIFICATION:
-                            subpkg_list = ", ".join(outcome.data["subpackages"])
+                            subpkg_list = ", ".join(outcome.details.rpm_names)
                             logger.info(
                                 f"{package} build {pkg_nvr} has fixed dependency version "
                                 f"but matched via subpackage(s): {subpkg_list}. "
@@ -2452,10 +2454,10 @@ async def run_workflow(
                                 state,
                                 (
                                     f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                                    f"{pkg_issue_key}) has {dep_component} dependency in some "
-                                    "installed_pkgs.log files but not others. This could indicate "
-                                    f"parsing issues, different build configurations per arch, or "
-                                    f"incomplete build logs."
+                                    f"{pkg_issue_key}) has incomplete architecture evidence for "
+                                    f"the {dep_component} dependency. One or more architecture logs "
+                                    f"are missing, or the dependency could only be identified in a "
+                                    f"subset of the available logs."
                                 ),
                                 (
                                     "Please manually inspect installed_pkgs.log for all "
@@ -2512,18 +2514,16 @@ async def run_workflow(
                             )
                             return comment_result()
                         if reason == VerificationReason.INVALID_BUILD_RECORDS:
-                            rejected_issues = ", ".join(outcome.data["issues"])
+                            rejected_issues = ", ".join(outcome.details.issues)
                             logger.warning(
-                                f"Closed builds for {package} in Jira have mismatched "
-                                f"package names in Brew: {rejected_issues}"
+                                f"Closed build records for {package} could not be verified: {rejected_issues}"
                             )
                             _request_clarification(
                                 state,
                                 (
-                                    f"Found closed builds for {package} in Jira "
-                                    f"({rejected_issues}), but their NVRs resolve to a "
-                                    f"different package name in Brew. This data inconsistency "
-                                    f"prevents automated rebuild verification."
+                                    f"One or more closed build references for {package} in Jira "
+                                    f"could not be validated ({rejected_issues}). Missing, malformed, "
+                                    f"or mismatched Brew metadata prevents automated verification."
                                 ),
                                 (
                                     f"Please verify the builds referenced in {rejected_issues} "
@@ -2533,11 +2533,41 @@ async def run_workflow(
                                 ),
                             )
                             return comment_result()
+                        if reason == VerificationReason.INVALID_DEPENDENCY_EVIDENCE:
+                            evidence_problems = ", ".join(outcome.details.references)
+                            _request_clarification(
+                                state,
+                                (
+                                    f"The build or installed-package evidence for {package} in "
+                                    f"{fix_version} is invalid or incomplete: {evidence_problems}."
+                                ),
+                                (
+                                    f"Please inspect the Brew metadata and installed_pkgs.log for "
+                                    f"{pkg_nvr or package}, then confirm whether it used "
+                                    f"{dep_component} {fixed_in_build} or newer."
+                                ),
+                            )
+                            return comment_result()
+                        if reason == VerificationReason.DEPENDENCY_DISCOVERY_INCOMPLETE:
+                            _request_clarification(
+                                state,
+                                (
+                                    f"Dependency RPM discovery for {package} reached its safety "
+                                    f"limit before all installed packages could be resolved to "
+                                    f"the {dep_component} source component."
+                                ),
+                                (
+                                    f"Please inspect installed_pkgs.log for {pkg_nvr or package} "
+                                    f"and confirm whether it used {dep_component} "
+                                    f"{fixed_in_build} or newer."
+                                ),
+                            )
+                            return comment_result()
                         if reason == VerificationReason.BUILDS_NOT_IN_STREAM:
                             # Every completed-build reference on the ticket
                             # points at another stream: the fix version and
                             # the references contradict each other.
-                            references = ", ".join(outcome.data["references"])
+                            references = ", ".join(outcome.details.references)
                             logger.warning(
                                 f"All completed-build references of {package} in {fix_version} "
                                 f"point at another stream: {references}; requesting clarification"
@@ -2557,35 +2587,11 @@ async def run_workflow(
                                 ),
                             )
                             return comment_result()
-                        if reason == VerificationReason.BUILD_NOT_TAGGED_IN_STREAM:
-                            # The referenced build carries no tag of the fix
-                            # version's stream — a Jira data problem.
-                            branch = outcome.data["branch"]
-                            logger.warning(
-                                f"Already-fixed build for {package} carries no tag of the "
-                                f"{branch} stream; requesting clarification"
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"The latest completed build of {package} in {fix_version} "
-                                    f"carries no tag of the {branch} Brew stream, so it "
-                                    f"is not part of that stream and cannot prove the fix "
-                                    f"shipped there."
-                                ),
-                                (
-                                    f"Please verify the Fixed in Build references for "
-                                    f"{package} in {fix_version} and provide a build "
-                                    f"tagged into the {branch} stream, or confirm a "
-                                    f"rebuild is required."
-                                ),
-                            )
-                            return comment_result()
                         if reason == VerificationReason.FIX_IN_PROGRESS_IN_STREAM:
                             # The referenced build is only in candidate/gate-stage
                             # tags: a fix is being worked on in this stream — stop
                             # and tell the user instead of verifying it as shipped.
-                            tags = ", ".join(outcome.data["tags"])
+                            tags = ", ".join(outcome.details.tags)
                             logger.info(
                                 f"Fix for {package} appears in progress in {fix_version} "
                                 f"({tags}); requesting clarification"
@@ -2602,36 +2608,6 @@ async def run_workflow(
                                     f"build to reach a pending/release tag; you may have "
                                     f"to update the referencing issue or its errata once "
                                     f"the fix ships."
-                                ),
-                            )
-                            return comment_result()
-                        if reason == VerificationReason.RENAMED_BINARY_LOOKUP_FAILED:
-                            # Brew could not enumerate the renamed binary RPMs of
-                            # the dependency, so binary RPM name coverage was
-                            # incomplete — no rebuild conclusion may be drawn.
-                            logger.warning(
-                                f"Renamed binary RPM lookup failed for {dep_component} while "
-                                f"verifying {package}; requesting clarification"
-                            )
-                            _request_clarification(
-                                state,
-                                (
-                                    f"Brew could not list the binary RPMs of newer "
-                                    f"{dep_component} builds while verifying whether {package} "
-                                    f"in {fix_version} was rebuilt with the fixed dependency "
-                                    f"(issue {dep_issue_key}, Fixed in Build: {fixed_in_build}). "
-                                    f"The dependency was not found under the fixed build's "
-                                    f"binary RPM names in "
-                                    f"{pkg_nvr or 'the package build'}'s installed_pkgs.log, "
-                                    f"but a renamed binary RPM cannot be ruled out."
-                                ),
-                                (
-                                    f"Please check the installed_pkgs.log of "
-                                    f"{pkg_nvr or 'the package build'} for any {dep_component} "
-                                    f"binary RPM (the name may have changed between builds) and "
-                                    f"confirm whether its version is {fixed_in_build} or newer. "
-                                    f"If it is, use that build for errata processing; otherwise "
-                                    f"confirm a rebuild is required."
                                 ),
                             )
                             return comment_result()
@@ -2839,6 +2815,13 @@ async def run_workflow(
                 comment_text += "\n\n---\n" + tasks.manual_branch_creation_comment(
                     state.triage_result.data.package, state.target_branch, state.jira_issue
                 )
+            if len(comment_text) > _JIRA_COMMENT_MAX_CHARS:
+                logger.warning(
+                    "Truncating oversized Jira comment for %s by %d characters",
+                    state.jira_issue,
+                    len(comment_text) - _JIRA_COMMENT_MAX_CHARS,
+                )
+                comment_text = comment_text[:_JIRA_COMMENT_MAX_CHARS]
             logger.info(f"Result to be put in Jira comment: {comment_text}")
             if dry_run:
                 return Workflow.END

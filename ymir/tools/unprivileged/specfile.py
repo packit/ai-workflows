@@ -22,11 +22,10 @@ from specfile.value_parser import (
     ValueParser,
 )
 
+from ymir.common.brew import NoBuildFoundError, get_latest_candidate_build
 from ymir.common.utils import (
-    NoBuildFoundError,
     get_absolute_path,
     get_all_patches,
-    get_latest_candidate_build,
 )
 from ymir.common.version_utils import get_maintenance_rhel_branch
 from ymir.tools.base import CloneableTool as Tool

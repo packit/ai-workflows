@@ -15,11 +15,11 @@ import aiohttp
 import requests
 
 from ymir.common.base_utils import fix_await
+from ymir.common.brew import check_build_in_buildroot, resolve_brew_build
 from ymir.common.config import load_rhel_config
 from ymir.common.constants import JiraLabels
 from ymir.common.jira_api import get_issue
 from ymir.common.models import FullIssue
-from ymir.common.utils import check_build_in_buildroot, resolve_brew_build
 from ymir.common.version_utils import normalize_fix_version, parse_rhel_version
 from ymir.sweep.base import SweepResult, SweepStrategy
 from ymir.sweep.comment_parser import CommentData

@@ -927,7 +927,8 @@ def test_already_fixed_formatting_with_all_fields():
         package_nvr="myapp-2.0-1.el9",
         package_issue_key="RHEL-67890",
         dependency_issue_key="RHEL-11111",
-        dependency_nvr="libfoo-1.5-2.el9",
+        required_dependency_nvr="libfoo-1.5-2.el9",
+        used_dependency_nvr="libfoo-1.6-1.el9",
         cve_id="CVE-2025-9999",
         fix_version="rhel-9.8",
     )
@@ -936,7 +937,8 @@ def test_already_fixed_formatting_with_all_fields():
 
     assert "*Package*: myapp" in formatted
     assert "*Build with Fix*: myapp-2.0-1.el9 (RHEL-67890)" in formatted
-    assert "*Dependency Fix*: libfoo-1.5-2.el9 (RHEL-11111)" in formatted
+    assert "*Required Dependency Fix*: libfoo-1.5-2.el9 (RHEL-11111)" in formatted
+    assert "*Dependency Observed in Build*: libfoo-1.6-1.el9" in formatted
     assert "Build logs confirm package was created with the fixed dependency." in formatted
     assert "*Action Required*: Add build myapp-2.0-1.el9 to the errata for rhel-9.8." in formatted
     assert AUTOMATED_RESOLUTION_NOT_SUPPORTED in formatted
@@ -952,7 +954,8 @@ def test_already_fixed_formatting_rebase_no_jira_issue():
         package_nvr=None,
         package_issue_key=None,
         dependency_issue_key=None,
-        dependency_nvr=None,
+        required_dependency_nvr=None,
+        used_dependency_nvr=None,
         cve_id="CVE-2025-8888",
         fix_version="rhel-9.8",
     )

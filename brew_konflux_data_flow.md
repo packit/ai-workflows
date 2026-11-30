@@ -18,16 +18,13 @@ An absent or explicitly null epoch in Brew metadata is treated as zero.
 Fixed dependency resolution and rebuilt-package
 verification use Brew.
 
-Resolved builds retain their NEVR and Brew metadata for version comparisons,
-architecture discovery, and timestamp fallback without repeating successful
-lookups. Unresolved active builds retain their original NVR and require
-clarification. Installed binary RPMs are resolved through `getRPM()` and their
-source build's `getBuild()` metadata; their versions and epochs are never assumed
-to equal those of the source package. Binary lookups request all matching RPM
-records and require a single record matching the installed NEVRA's epoch. Missing,
-invalid, or ambiguous RPM metadata requires clarification. A fetched log without
-any valid installed RPM records also requires clarification. NVR strings are produced again when
-serializing results or calling external APIs that require them.
+Resolved builds are immutable values containing an authoritative NEVR and the
+Brew fields needed by verification. The original Jira NVR remains separate.
+Installed binary RPMs are parsed as NEVRA and resolved through `getRPM()` and
+their source package's `getBuild()` metadata; binary and source package versions
+are never assumed to match. Each unique NEVRA is resolved once per verification.
+NVR strings are produced again only when serializing results or calling external
+APIs that require them.
 
 For modular issues, both closed and active Jira searches match the exact raw
 **Downstream Component Name** (`module:stream/package`), alongside the package
@@ -44,32 +41,20 @@ authorizes a new rebuild.
 
 ### Release-stream verification
 
-A "Fixed in Build" reference may name a build that does not belong to the
-ticket's release stream (the field is only partly automated; humans can enter
-any build). References are verified in two layers:
+A "Fixed in Build" reference may name a build that is not available in the
+ticket's release stream. Membership is checked solely through explicit Brew
+tags; dist tags are not used.
 
-1. **Brew tag membership** (authoritative, on the resolved build): every tag
-   of the build under the stream's branch prefix (`rhel-9.8.0` for both the
-   `rhel-9.8` and `rhel-9.8.z` fix versions) proves the build is part of that
-   stream's pipeline. Tags are split into shipped-stage (the release tag and
-   `-pending`/`-z-pending` — committed to compose/errata) and in-progress
-   (`-candidate`/`-gate`/override-stage — fix being worked on).
-2. **Dist-tag pre-filter** (on the parsed NVR string, rebuild candidate
-   selection only): for a z-stream fix version the dist tag must carry the
-   minor (`.el9_8`); y-stream fix versions accept both `.el9` and `.el9_8`
-   builds of the same major. This runs before the highest-EVR selection so an
-   out-of-stream reference cannot win it, and classifies candidates that could
-   not be resolved in Brew (where no tag check is possible); it is not the
-   membership decision. The already-fixed verification of a named build relies
-   solely on the tag check.
+Ymir queries the release and matching pending/candidate tags with
+`listTagged(package=..., inherit=True, latest=False)` and compares exact build
+IDs. This includes builds visible through tag inheritance and older builds that
+remain valid after a newer build is tagged. The highest accepted closed build is
+selected only after all candidates are classified. A higher out-of-stream or
+in-progress build cannot hide a lower accepted build.
 
-A build with no tag under the stream's prefix is not part of the stream and
-requires clarification (`build_not_tagged_in_stream`). A build with only
-in-progress tags means a fix is being worked on rather than shipped: the
-verification stops and informs the user that they may have to update the
-referencing issue or its errata once the fix ships
-(`fix_in_progress_in_stream`). The tag check fails open when it cannot be
-performed (unparseable fix version, missing build id, or a Brew failure).
+Brew failures raise `TransientInfrastructureError` and retry. Invalid fix
+versions, missing build IDs, or missing stream configuration request
+clarification; no stream check fails open.
 
 
 ## System Architecture

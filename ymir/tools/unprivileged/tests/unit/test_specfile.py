@@ -10,7 +10,7 @@ from flexmock import flexmock
 from specfile import specfile
 from specfile.utils import EVR
 
-from ymir.common.utils import NoBuildFoundError
+from ymir.common.brew import NoBuildFoundError
 from ymir.tools.base import file_lock
 from ymir.tools.unprivileged import specfile as specfile_tools
 from ymir.tools.unprivileged.specfile import (

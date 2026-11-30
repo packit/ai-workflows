@@ -4,7 +4,7 @@ from beeai_framework.tools import ToolError
 from flexmock import flexmock
 from specfile.utils import EVR
 
-from ymir.common.utils import NoBuildFoundError
+from ymir.common.brew import NoBuildFoundError
 from ymir.tools.constants import ZSTREAM_BRANCH_POLICY_REJECTED
 from ymir.tools.privileged import distgit as distgit_tools
 from ymir.tools.privileged.distgit import (

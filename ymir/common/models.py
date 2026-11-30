@@ -593,8 +593,13 @@ class AlreadyFixedData(BaseModel):
     dependency_issue_key: str | None = Field(
         default=None, description="Jira issue key for the dependency fix (null for rebases)"
     )
-    dependency_nvr: str | None = Field(
-        default=None, description="Dependency NVR that was used in the build (null for rebases)"
+    required_dependency_nvr: str | None = Field(
+        default=None,
+        description="First dependency NVR containing the required fix (null for rebases)",
+    )
+    used_dependency_nvr: str | None = Field(
+        default=None,
+        description="Dependency NVR observed in the package build logs (null for rebases)",
     )
     cve_id: str | None = Field(
         default=None,
@@ -896,10 +901,13 @@ class TriageOutputSchema(BaseModel):
                     lines.append(
                         f"*Build with Fix*: {self.data.package_nvr} ({self.data.package_issue_key})\n"
                     )
-                if self.data.dependency_nvr and self.data.dependency_issue_key:
+                if self.data.required_dependency_nvr and self.data.dependency_issue_key:
                     lines.append(
-                        f"*Dependency Fix*: {self.data.dependency_nvr} ({self.data.dependency_issue_key})\n"
+                        f"*Required Dependency Fix*: {self.data.required_dependency_nvr} "
+                        f"({self.data.dependency_issue_key})\n"
                     )
+                if self.data.used_dependency_nvr:
+                    lines.append(f"*Dependency Observed in Build*: {self.data.used_dependency_nvr}\n")
                 lines.append(f"\n{self.data.explanation}\n\n")
                 if self.data.package_nvr:
                     lines.append(

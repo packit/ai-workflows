@@ -4,8 +4,8 @@ import pytest
 import requests
 from flexmock import flexmock
 
+from ymir.common.brew import BrewBuild
 from ymir.common.models import IssueStatus
-from ymir.common.utils import BrewBuild
 from ymir.sweep.dependency import DependencySweep, _resolve_target_branch, branch_from_fix_versions
 from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
 

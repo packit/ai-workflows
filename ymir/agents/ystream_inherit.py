@@ -16,14 +16,10 @@ from specfile.utils import EVR
 
 from ymir.agents.constants import RESOLVES_FOOTER_RE
 from ymir.common.base_utils import check_subprocess, find_spec, run_subprocess
+from ymir.common.brew import _get_koji_build, parse_koji_build_source
 from ymir.common.constants import BREWHUB_URL
 from ymir.common.models import ShippedZStreamCandidate
-from ymir.common.utils import (
-    _get_koji_build,
-    get_all_patches,
-    get_all_sources,
-    parse_koji_build_source,
-)
+from ymir.common.utils import get_all_patches, get_all_sources
 from ymir.common.version_utils import parse_rhel_version
 
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")

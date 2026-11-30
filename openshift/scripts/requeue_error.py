@@ -51,7 +51,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from error_list import _try_json, fetch_via_oc, to_elements
+from error_list import fetch_via_oc, to_elements, try_json
 
 # Labels owned by each workflow — only these are cleared on requeue so that
 # unrelated workflows' triggers and terminal labels are preserved.
@@ -215,7 +215,7 @@ def run_valkey_cli(deployment: str, args: list[str], stdin: bytes | None = None)
 
 def find_entry(blob: str, error_id: int) -> tuple[str, dict] | None:
     for raw in to_elements(blob):
-        obj = _try_json(raw)
+        obj = try_json(raw)
         if isinstance(obj, dict) and obj.get("error_id") == error_id:
             return raw, obj
     return None

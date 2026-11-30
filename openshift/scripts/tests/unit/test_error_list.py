@@ -6,7 +6,8 @@ import pytest
 import requests
 from flexmock import flexmock
 
-from openshift.scripts import error_list
+from openshift.scripts import error_list, jira_issue_info
+from openshift.scripts.error_list import ErrorEntry, ErrorListReport, JiraEnricher
 
 
 def _entry(error_id: int, issue: str) -> str:
@@ -34,23 +35,66 @@ def _run_main(monkeypatch, capsys, blob: bytes, *argv: str) -> dict:
     return json.loads(capsys.readouterr().out)
 
 
-def test_drop_closed_keeps_open_and_unknown_issues() -> None:
-    entries = [{"issue": "RHEL-1"}, {"issue": "RHEL-2"}, {"issue": "RHEL-3"}, {"issue": "?"}]
+def test_error_entry_from_element_parses_wrapper_metadata() -> None:
+    entry = ErrorEntry.from_element(_entry(7, "RHEL-42"))
 
-    info = {
-        "RHEL-1": {"status": "done", "components": ["openssl"]},
-        "RHEL-2": {"status": "indeterminate", "components": []},
-    }
-    kept, closed = error_list.drop_closed(entries, info)
+    assert entry.issue == "RHEL-42"
+    assert entry.reason == "boom RHEL-42"
+    assert entry.parsed
+    assert entry.error_id == 7
+    assert entry.timestamp == "2025-01-01T00:00:00"
+    assert entry.requeueable
+    assert entry.components is None
 
-    assert [e["issue"] for e in kept] == ["RHEL-2", "RHEL-3", "?"]
-    assert [e["issue"] for e in closed] == ["RHEL-1"]
+
+def test_error_entry_to_dict_omits_unfetched_components() -> None:
+    entry = ErrorEntry.from_element(_entry(7, "RHEL-42"))
+
+    assert "components" not in entry.to_dict()
+
+    entry.components = ["openssl"]
+    assert entry.to_dict()["components"] == ["openssl"]
+
+
+def test_error_entry_signature_extracts_tool_name() -> None:
+    assert ErrorEntry(issue="RHEL-1", reason="get_patch_from_url_full: boom", parsed=True).signature == (
+        "get_patch_from_url_full"
+    )
+    assert ErrorEntry(issue="RHEL-1", reason="no prefix here", parsed=True).signature == "no prefix here"[:40]
+
+
+def test_error_entry_component_str_handles_missing_lookup() -> None:
+    plain = ErrorEntry(issue="RHEL-1", reason="r", parsed=True)
+    empty = ErrorEntry(issue="RHEL-1", reason="r", parsed=True, components=[])
+    kernel = ErrorEntry(issue="RHEL-1", reason="r", parsed=True, components=["kernel"])
+
+    assert plain.component_str == "-"
+    assert empty.component_str == "-"
+    assert kernel.component_str == "kernel"
+
+
+def test_jira_enricher_keeps_open_and_unknown_issues() -> None:
+    entries = [ErrorEntry(issue=k, reason="r", parsed=True) for k in ["RHEL-1", "RHEL-2", "RHEL-3", "?"]]
+    enricher = JiraEnricher()
+    flexmock(enricher).should_receive("fetch").and_return(
+        {
+            "RHEL-1": {"status": "done", "components": ["openssl"]},
+            "RHEL-2": {"status": "indeterminate", "components": []},
+        }
+    )
+
+    result = enricher.enrich(entries)
+
+    assert result is not None
+    kept, closed = result
+    assert [e.issue for e in kept] == ["RHEL-2", "RHEL-3", "?"]
+    assert [e.issue for e in closed] == ["RHEL-1"]
+    assert kept[0].components == []
+    assert kept[1].components is None  # unknown issue: no Jira info
 
 
 def test_main_hides_closed_issues_by_default(monkeypatch, capsys) -> None:
-    flexmock(error_list).should_receive("fetch_issue_info").with_args(
-        ["RHEL-1", "RHEL-2"], "mcp-gateway"
-    ).and_return(
+    flexmock(error_list.JiraEnricher).should_receive("fetch").with_args(["RHEL-1", "RHEL-2"]).and_return(
         {
             "RHEL-1": {"status": "done", "components": ["openssl"]},
             "RHEL-2": {"status": "new", "components": ["kernel"]},
@@ -65,7 +109,7 @@ def test_main_hides_closed_issues_by_default(monkeypatch, capsys) -> None:
 
 
 def test_main_include_closed_skips_lookup(monkeypatch, capsys) -> None:
-    flexmock(error_list).should_receive("fetch_issue_info").never()
+    flexmock(error_list.JiraEnricher).should_receive("fetch").never()
 
     out = _run_main(monkeypatch, capsys, _dump(_entry(2, "RHEL-2"), _entry(1, "RHEL-1")), "--include-closed")
 
@@ -75,7 +119,7 @@ def test_main_include_closed_skips_lookup(monkeypatch, capsys) -> None:
 
 
 def test_main_shows_everything_when_lookup_fails(monkeypatch, capsys) -> None:
-    flexmock(error_list).should_receive("fetch_issue_info").and_return(None).once()
+    flexmock(error_list.JiraEnricher).should_receive("fetch").and_return(None).once()
 
     out = _run_main(monkeypatch, capsys, _dump(_entry(1, "RHEL-1")))
 
@@ -83,9 +127,9 @@ def test_main_shows_everything_when_lookup_fails(monkeypatch, capsys) -> None:
     assert out["hidden_closed"] == 0
 
 
-def test_fetch_issue_info_skips_gateway_without_keys() -> None:
+def test_jira_enricher_fetch_skips_gateway_without_keys() -> None:
     flexmock(subprocess).should_receive("run").never()
-    assert error_list.fetch_issue_info([], "mcp-gateway") == {}
+    assert JiraEnricher().fetch([]) == {}
 
 
 @pytest.mark.parametrize(
@@ -97,15 +141,15 @@ def test_fetch_issue_info_skips_gateway_without_keys() -> None:
         ("garbage", None),
     ],
 )
-def test_fetch_issue_info_via_gateway(outcome, expected) -> None:
+def test_jira_enricher_fetch_via_gateway(outcome, expected) -> None:
     call = (
         flexmock(subprocess)
         .should_receive("run")
         .with_args(
             ["oc", "exec", "-i", "deployment/mcp-gateway", "--", "python3", "-", '["RHEL-1"]'],
-            input=error_list._FETCH_ISSUE_INFO_PYTHON.encode(),
+            input=JiraEnricher._SCRIPT_PATH.read_bytes(),
             capture_output=True,
-            timeout=120,
+            timeout=JiraEnricher._OUTER_TIMEOUT_S,
         )
         .once()
     )
@@ -116,11 +160,10 @@ def test_fetch_issue_info_via_gateway(outcome, expected) -> None:
     elif outcome == "garbage":
         call.and_return(subprocess.CompletedProcess([], 0, b"not json", b""))
     else:
-        call.and_return(
-            subprocess.CompletedProcess([], 0, b'{"RHEL-1": {"status": "done", "components": ["openssl"]}}', b"")
-        )
+        payload = b'{"RHEL-1": {"status": "done", "components": ["openssl"]}}'
+        call.and_return(subprocess.CompletedProcess([], 0, payload, b""))
 
-    assert error_list.fetch_issue_info(["RHEL-1"], "mcp-gateway") == expected
+    assert JiraEnricher().fetch(["RHEL-1"]) == expected
 
 
 def test_remote_status_lookup_batches_and_reports_categories(monkeypatch, capsys) -> None:
@@ -151,7 +194,10 @@ def test_remote_status_lookup_batches_and_reports_categories(monkeypatch, capsys
         [
             {
                 "key": "RHEL-149",
-                "fields": {"status": {"statusCategory": {"key": "new"}}, "components": []},
+                "fields": {
+                    "status": {"statusCategory": {"key": "new"}},
+                    "components": [],
+                },
             }
         ]
     )
@@ -167,10 +213,39 @@ def test_remote_status_lookup_batches_and_reports_categories(monkeypatch, capsys
         headers=dict,
         timeout=60,
     ).and_return(second).once()
-
-    exec(error_list._FETCH_ISSUE_INFO_PYTHON, {})  # noqa: S102 - exercise the shipped gateway script
+    jira_issue_info.main()  # the module JiraEnricher pipes into the gateway
 
     assert json.loads(capsys.readouterr().out) == {
         "RHEL-0": {"status": "done", "components": ["openssl"]},
         "RHEL-149": {"status": "new", "components": []},
     }
+
+
+def test_report_table_renders_issue_component_and_counts(capsys) -> None:
+    kept = [
+        ErrorEntry.from_element(_entry(2, "RHEL-2")),
+        ErrorEntry.from_element(_entry(1, "RHEL-1")),
+    ]
+    kept[0].components = ["kernel"]
+    closed = [ErrorEntry.from_element(_entry(3, "RHEL-3"))]
+    closed[0].components = ["openssl"]
+
+    ErrorListReport("error_list", kept, closed).render_table()
+
+    out = capsys.readouterr().out
+    assert "error_list: 2 entries (2 parsed, 1 hidden for closed issues" in out
+    assert "[kernel]" in out
+    assert "2/2 entries are requeueable" in out
+    assert "[id=2" in out
+
+
+def test_requeue_error_script_imports_after_refactor() -> None:
+    """Regression: requeue_error imports shared decoders from this module.
+
+    requeue_error re-imports error_list as a top-level module via sys.path,
+    so the imported function is a different object — assert it behaves.
+    """
+    from openshift.scripts import requeue_error
+
+    assert requeue_error.try_json('{"error_id": 7}') == {"error_id": 7}
+    assert requeue_error.try_json("not json") is None

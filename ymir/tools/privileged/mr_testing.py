@@ -1325,7 +1325,7 @@ def _group_archs_by_verdict(verdicts: dict[str, str]) -> dict[str, list[str]]:
 
 
 def _format_cve_verification_markdown(
-    cve_id: str,
+    cve_id: str | None,
     jira_key: str,
     architectures: list[str],
     results_by_arch: dict[str, dict[str, Any]],
@@ -1337,8 +1337,14 @@ def _format_cve_verification_markdown(
     unfixed_results_by_arch: dict[str, dict[str, Any]] | None = None,
     target: str = "gitlab",
 ) -> str:
-    """Format the CVE Test Verification comment in markdown, for a GitLab MR
-    by default (pass target="jira" for Jira-safe plain unicode emoji)."""
+    """Format the Test Verification comment in markdown, for a GitLab MR
+    by default (pass target="jira" for Jira-safe plain unicode emoji).
+
+    Without a CVE id, the issue's Jira key is the subject: its status keys are then
+    ``cve_<JIRA-KEY>_status``, and the wording says "test" rather than "vulnerability"."""
+    subject = cve_id or jira_key
+    subject_phrase = f"security test for **{cve_id}**" if cve_id else "test"
+    problem = "the vulnerability reproduces" if cve_id else "the test fails"
     all_passed = True
     check, warn = _render_emoji("✅", target), _render_emoji("⚠️", target)
     verdict_emoji = {k: _render_emoji(v, target) for k, v in _CVE_VERDICT_EMOJI_UNICODE.items()}
@@ -1349,8 +1355,8 @@ def _format_cve_verification_markdown(
         verdicts: dict[str, str] = {}
 
         for arch in architectures:
-            fixed_status = results_by_arch.get(arch, {}).get(f"cve_{cve_id}_status", "UNKNOWN")
-            unfixed_status = unfixed_results_by_arch.get(arch, {}).get(f"cve_{cve_id}_status", "UNKNOWN")
+            fixed_status = results_by_arch.get(arch, {}).get(f"cve_{subject}_status", "UNKNOWN")
+            unfixed_status = unfixed_results_by_arch.get(arch, {}).get(f"cve_{subject}_status", "UNKNOWN")
             if not _cve_status_is_pass(fixed_status):
                 all_passed = False
 
@@ -1371,12 +1377,12 @@ def _format_cve_verification_markdown(
 
         if all(v == "verified" for v in verdicts.values()):
             closing_note = (
-                f"This confirms **{cve_id}** is fixed: the vulnerability reproduces on the unfixed build "
+                f"This confirms **{subject}** is fixed: {problem} on the unfixed build "
                 "and is resolved on the fixed build."
             )
         else:
             closing_note = (
-                f"{warn} **The fix for {cve_id} could not be fully verified on all architectures** "
+                f"{warn} **The fix for {subject} could not be fully verified on all architectures** "
                 "-- see Fix Verification above."
             )
     else:
@@ -1386,7 +1392,7 @@ def _format_cve_verification_markdown(
 
         for arch in architectures:
             arch_data = results_by_arch.get(arch, {})
-            status = arch_data.get(f"cve_{cve_id}_status", "UNKNOWN")
+            status = arch_data.get(f"cve_{subject}_status", "UNKNOWN")
 
             if not _cve_status_is_pass(status):
                 all_passed = False
@@ -1404,10 +1410,10 @@ def _format_cve_verification_markdown(
             failing = [
                 a
                 for a in architectures
-                if not _cve_status_is_pass(results_by_arch.get(a, {}).get(f"cve_{cve_id}_status", "UNKNOWN"))
+                if not _cve_status_is_pass(results_by_arch.get(a, {}).get(f"cve_{subject}_status", "UNKNOWN"))
             ]
             closing_note = (
-                f"{warn} **The fix for {cve_id} could not be verified on {', '.join(failing)}** -- see the "
+                f"{warn} **The fix for {subject} could not be verified on {', '.join(failing)}** -- see the "
                 "table above and the failing architectures' logs before treating this issue as verified."
             )
 
@@ -1427,7 +1433,8 @@ def _format_cve_verification_markdown(
 
     template = _TEMPLATES["cve_verification_markdown"]
     return template.format(
-        cve_id=cve_id,
+        subject=subject,
+        subject_phrase=subject_phrase,
         jira_key=jira_key,
         component=component,
         nvr=nvr or "",
@@ -1720,7 +1727,6 @@ class FormatMrTestingCommentTool(Tool[FormatMrTestingCommentInput, ToolRunOption
         elif input.action == "cve_verification_markdown":
             self._require(
                 input,
-                "cve_id",
                 "jira_key",
                 "architectures",
                 "results_by_arch",
@@ -1729,7 +1735,7 @@ class FormatMrTestingCommentTool(Tool[FormatMrTestingCommentInput, ToolRunOption
                 "test_path",
             )
             result = _format_cve_verification_markdown(
-                cve_id=input.cve_id,  # type: ignore[arg-type]
+                cve_id=input.cve_id,
                 jira_key=input.jira_key,  # type: ignore[arg-type]
                 architectures=input.architectures,  # type: ignore[arg-type]
                 results_by_arch=input.results_by_arch,  # type: ignore[arg-type]

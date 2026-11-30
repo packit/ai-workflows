@@ -337,6 +337,29 @@ async def test_format_cve_verification_markdown():
 
 
 @pytest.mark.asyncio
+async def test_format_verification_markdown_uses_the_jira_key_when_there_is_no_cve():
+    """An issue without a CVE is verified by a test that fails unfixed and passes fixed."""
+    out = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "cve_verification_markdown",
+            "jira_key": "RHEL-315830",
+            "architectures": ["x86_64"],
+            "results_by_arch": {"x86_64": {"cve_RHEL-315830_status": "✅ pass"}},
+            "unfixed_results_by_arch": {"x86_64": {"cve_RHEL-315830_status": "❌ fail"}},
+            "component": "mod_security",
+            "plan_name": "/plans/mod_security",
+            "test_path": "/Regression/rhel186929-secauditlog-in-virtualhost",
+        }
+    )
+    comment = out.result
+
+    assert "## RHEL-315830 Test Verification" in comment
+    assert "The test linked to issue [RHEL-315830]" in comment
+    assert "CVE" not in comment
+    assert "This confirms **RHEL-315830** is fixed: the test fails on the unfixed build" in comment
+
+
+@pytest.mark.asyncio
 async def test_format_cve_verification_markdown_unfixed_fixed():
     out = await FormatMrTestingCommentTool().run(
         input={

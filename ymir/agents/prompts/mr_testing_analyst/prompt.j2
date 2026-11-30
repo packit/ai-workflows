@@ -120,7 +120,10 @@ issue has one, via a `cve_<CVE-ID>_status` key, or by inspecting {% if gating %}
 local `results_xml` (see Step 1){% else %}`results.xml` test case names via
 `fetch_testing_farm_results` on an architecture's artifacts URL{% endif %}). An issue whose Test Coverage already contains
 `RegressionOnly` is expected to have no dedicated test -- do not flag it as
-untested. Build an `untested_issues` list (dicts with `jira_key`, `cve_id`,
+untested. An issue without a CVE is covered when a test fails on the unfixed build and passes on the
+fixed one: find that test from the issue's Test Coverage, its Jira comments (they often list the
+unfixed and fixed results), or the testcase names failing in `unfixed_results_by_arch` that match the
+issue. Build an `untested_issues` list (dicts with `jira_key`, `cve_id`,
 `test_coverage`, `reason`) for every other issue with no identifiable test.
 
 ## Step 3: Build the Testing Farm Results comment
@@ -159,10 +162,13 @@ GitLab-shortcode version in Jira.
 
 ## Step 4: Build one CVE Test Verification comment per CVE
 
-For each linked issue with a CVE id and an identifiable test, call
-`format_mr_testing_comment` with `action: cve_verification_markdown` (`cve_id`,
-`jira_key`, `architectures`, `results_by_arch`, `component`, `plan_name`,
-`test_path`, `nvr`, `journal_urls`, and `unfixed_results_by_arch` if available),
+For each linked issue with an identifiable test -- with a CVE id, or without one (a
+bug fix is verified too: its test fails on the unfixed build and passes on the fixed one) --
+call `format_mr_testing_comment` with `action: cve_verification_markdown` (`jira_key`,
+`architectures`, `results_by_arch`, `component`, `plan_name`, `test_path`, `nvr`,
+`journal_urls`, and `unfixed_results_by_arch` if available; `cve_id` only when the issue has
+a CVE). Without a CVE, the Jira key is the subject: the status keys are `cve_<JIRA-KEY>_status`
+instead of `cve_<CVE-ID>_status`, and the comment says "test" rather than "vulnerability".
 using the real component/plan/test path you detected -- never guess a
 `/Security/{cve_id}` convention.{% if gating %} `architectures`/`results_by_arch`
 are the job-keyed structures from Step 1, and `plan_name` is the gating test job

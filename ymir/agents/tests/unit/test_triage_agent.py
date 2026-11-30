@@ -1749,8 +1749,7 @@ def test_validate_triage_output_rejects_malformed_answers(text, expected):
         validate_triage_output(text, jira_issue="RHEL-1")
 
 
-def test_validate_triage_output_accepts_already_fixed():
-    """The prompt directs the agent to return already-fixed; the validator must accept it."""
+def test_validate_triage_output_rejects_model_selected_already_fixed():
     answer = {
         "resolution": "already-fixed",
         "data": {
@@ -1762,43 +1761,43 @@ def test_validate_triage_output_accepts_already_fixed():
         },
     }
 
-    normalized = validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
-
-    output = TriageOutputSchema.model_validate_json(normalized)
-    assert output.resolution == Resolution.ALREADY_FIXED
-    assert isinstance(output.data, AlreadyFixedData)
-    assert output.data.jira_issue == "RHEL-1"
-    assert output.data.package == "foo"
-    assert output.data.package_nvr == "foo-1.0-2.el9"
-
-
-def test_validate_triage_output_rejects_already_fixed_without_build():
-    """An already-fixed answer without a build reference cannot drive the errata action."""
-    answer = {
-        "resolution": "already-fixed",
-        "data": {
-            "explanation": "Build foo-1.0-2.el9 already contains the fix.",
-            "package": "foo",
-        },
-    }
-
-    with pytest.raises(ValueError, match="package_nvr"):
+    with pytest.raises(ValueError, match="internal verified outcome"):
         validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
 
 
-def test_validate_triage_output_rejects_already_fixed_without_issue():
-    """An already-fixed answer without the completed issue reference cannot be
-    substantiated in Jira, so the claim must not be accepted."""
+def test_rebase_existing_build_evidence_converts_to_internal_already_fixed():
     answer = {
-        "resolution": "already-fixed",
+        "resolution": "rebase",
         "data": {
-            "explanation": "Build foo-1.0-2.el9 already contains the fix.",
             "package": "foo",
-            "package_nvr": "foo-1.0-2.el9",
+            "version": "1.0",
+            "jira_issue": "RHEL-1",
+            "existing_build_nvr": "foo-1.0-2.el9",
+            "existing_build_issue_key": "RHEL-2",
         },
     }
 
-    with pytest.raises(ValueError, match="package_issue_key"):
+    normalized = validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
+    output = t_agent._convert_rebase_with_existing_build(TriageOutputSchema.model_validate_json(normalized))
+
+    assert output.resolution == Resolution.ALREADY_FIXED
+    assert isinstance(output.data, AlreadyFixedData)
+    assert output.data.package_nvr == "foo-1.0-2.el9"
+    assert output.data.package_issue_key == "RHEL-2"
+    assert output.data.target_version == "1.0"
+
+
+def test_validate_rebase_output_requires_complete_existing_build_evidence():
+    answer = {
+        "resolution": "rebase",
+        "data": {
+            "package": "foo",
+            "version": "1.0",
+            "existing_build_nvr": "foo-1.0-2.el9",
+        },
+    }
+
+    with pytest.raises(ValueError, match="existing_build_nvr and existing_build_issue_key"):
         validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
 
 
@@ -2153,8 +2152,7 @@ async def test_verify_already_fixed_build_translates_jira_outage():
         )
 
 
-def test_validate_triage_output_rejects_already_fixed_without_target_version():
-    """Without the rebase target version the build cannot be age-checked."""
+def test_validate_triage_output_rejects_direct_already_fixed_without_target_version():
     answer = {
         "resolution": "already-fixed",
         "data": {
@@ -2165,7 +2163,7 @@ def test_validate_triage_output_rejects_already_fixed_without_target_version():
         },
     }
 
-    with pytest.raises(ValueError, match="target_version"):
+    with pytest.raises(ValueError, match="internal verified outcome"):
         validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
 
 
@@ -2210,8 +2208,8 @@ async def test_verify_already_fixed_retries_ticket_prefetch_outage(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_verify_already_fixed_accepts_case_only_fix_version_difference(monkeypatch, tmp_path):
-    """A differently-cased but equal release is not a data inconsistency."""
+@pytest.mark.parametrize("model_fix_version", ["RHEL-9.8.Z", "rhel-9.8.0.z"])
+async def test_verify_already_fixed_accepts_equivalent_fix_version(monkeypatch, tmp_path, model_fix_version):
 
     async def run_verification(workflow, state):
         state.ticket_fix_version = "rhel-9.8.z"
@@ -2225,7 +2223,7 @@ async def test_verify_already_fixed_accepts_case_only_fix_version_difference(mon
                 package_nvr="foo-1.0-2.el9_8",
                 package_issue_key="RHEL-2",
                 target_version="1.0",
-                fix_version="RHEL-9.8.Z",
+                fix_version=model_fix_version,
             ),
         )
         next_step = await workflow.steps["verify_already_fixed"].handler(state)
@@ -3001,6 +2999,8 @@ async def test_is_rebase_sibling_fails_when_own_details_unreadable(monkeypatch, 
     state = TriageState(jira_issue="RHEL-200")
     with pytest.raises(RuntimeError, match="RHEL-200"):
         await _is_rebase_sibling(state, [], user_triggered=user_triggered)
+
+
 @pytest.mark.asyncio
 async def test_unfetchable_fix_patch_skips_applicability_check(_mock_env_vars, monkeypatch, tmp_path):
     """Applicability must not be judged without a supplied fix patch."""
@@ -3281,6 +3281,8 @@ def test_applicability_prompt_includes_rebuild_context_for_clarification(tmp_pat
 
     assert "dependency rebuild against updated 'golang'" in prompt
     assert "Dependency Jira issue: RHEL-1234" in prompt
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["final", "transient_verification", "transient_buildroot"])
 async def test_rebuild_verification_distinguishes_transient_and_final_errors(monkeypatch, tmp_path, outcome):
@@ -3630,8 +3632,7 @@ async def test_triage_poller_promotes_due_retries_before_dequeue(_mock_env_vars_
     assert events == ["promote", "dequeue"]
 
 
-def test_validate_triage_output_rejects_already_fixed_for_rebuilds():
-    """Rebuild verification (build logs) is the workflow's job, not the LLM's."""
+def test_validate_triage_output_rejects_dependency_flavored_already_fixed():
     answer = {
         "resolution": "already-fixed",
         "data": {
@@ -3646,5 +3647,5 @@ def test_validate_triage_output_rejects_already_fixed_for_rebuilds():
         },
     }
 
-    with pytest.raises(ValueError, match="rebuild"):
+    with pytest.raises(ValueError, match="internal verified outcome"):
         validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")

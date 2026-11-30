@@ -50,6 +50,7 @@ from ymir.tools.privileged.mr_testing import (
     fold_comment_body,
 )
 from ymir.tools.unprivileged.greenwave import FetchTestingFarmResultsTool
+from ymir.tools.unprivileged.testing_farm_results import ResultsFileCache, SearchTestingFarmResultsTool
 from ymir.tools.unprivileged.text import SearchTextTool, ViewTool
 
 logger = logging.getLogger(__file__)
@@ -172,10 +173,20 @@ def render_prompt(input: InputSchema) -> str:
     return render_template("mr_testing_analyst/prompt.j2", input)
 
 
-def create_mr_testing_analyst_agent(gateway_tools: list, gating: bool = False) -> ReasoningAgent:
+def create_mr_testing_analyst_agent(
+    gateway_tools: list, gating: bool = False, results_cache: ResultsFileCache | None = None
+) -> ReasoningAgent:
     # Gating mode reads the test logs Python already downloaded locally (see
     # fetch_test_logs), so it gets file viewing tools instead of a URL fetcher.
-    log_tools = [ViewTool(), SearchTextTool()] if gating else [FetchTestingFarmResultsTool()]
+    # Non-gating mode fetches and searches full results files through the per-run cache.
+    log_tools = (
+        [ViewTool(), SearchTextTool()]
+        if gating
+        else [
+            FetchTestingFarmResultsTool(results_cache=results_cache),
+            SearchTestingFarmResultsTool(results_cache=results_cache),
+        ]
+    )
     return ReasoningAgent(
         name="MrTestingAnalyst",
         description=(
@@ -191,6 +202,8 @@ def create_mr_testing_analyst_agent(gateway_tools: list, gating: bool = False) -
         ]
         + [t for t in gateway_tools if t.name in _GATEWAY_TOOL_NAMES],
         memory=UnconstrainedMemory(),
+        # Testing Farm output is large and the agent rarely needs it again; stubs keep it re-fetchable
+        elided_tool_names=["fetch_testing_farm_results"],
         requirements=[
             ConditionalRequirement(
                 ThinkTool,
@@ -771,7 +784,9 @@ async def run_mr_testing_analyst(
             """Hand everything gathered so far to the ReasoningAgent, which parses
             the MR comments and builds the formatted comment content and posting
             decisions (but never posts anything itself -- see act_on_result)."""
-            agent = create_mr_testing_analyst_agent(gateway_tools, gating=state.gating)
+            agent = create_mr_testing_analyst_agent(
+                gateway_tools, gating=state.gating, results_cache=results_cache
+            )
 
             input_data = InputSchema(
                 mr_url=state.mr_url,
@@ -928,6 +943,9 @@ async def run_mr_testing_analyst(
 
         # Gating mode's local test-log copies only need to outlive the workflow run.
         test_logs_dir = tempfile.mkdtemp(prefix="mr-testing-analyst-") if gating else None
+        # Full results files for the agent's fetch and search tools, deleted with the run.
+        results_dir = None if gating else tempfile.mkdtemp(prefix="mr-testing-results-")
+        results_cache = ResultsFileCache(Path(results_dir)) if results_dir else None
         try:
             response = await workflow.run(
                 MrTestingAnalystWorkflowState(
@@ -942,6 +960,8 @@ async def run_mr_testing_analyst(
         finally:
             if test_logs_dir:
                 shutil.rmtree(test_logs_dir, ignore_errors=True)
+            if results_dir:
+                shutil.rmtree(results_dir, ignore_errors=True)
 
         return response.state.result
 

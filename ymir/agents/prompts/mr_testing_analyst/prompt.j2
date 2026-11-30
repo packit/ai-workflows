@@ -177,6 +177,17 @@ plan (e.g. via `fetch_testing_farm_results`), look up that plan's own URL first 
 plan's own artifacts, unlike the architecture-level `artifacts_url` (which may
 belong to a different plan on the same row). Fall back to the architecture-level
 `artifacts_url` only if `plan_urls` has no entry for that plan.
+To check whether a CVE is tested in a plan, call `search_testing_farm_results` with that plan's URL
+and the CVE id. It searches the full results file, including test output, so it finds coverage in
+tests whose names do not mention the CVE (for example upstream test suites). Do not conclude that a
+CVE is untested from testcase names alone. Try the CVE id first; if nothing matches, search for the test
+name from the Jira issue, the MR description, or the testcase names in PARSED_RESULTS.
+Each matching testcase in the result has a `status` (`passed`, `failed`, `error`, `skipped`).
+Set the CVE status for each architecture in the `results_by_arch` you pass to
+`cve_verification_markdown` (a copy; keep the other keys): `cve_<CVE-ID>_status` = `"✅ pass"` when the
+matching testcase passed on that architecture's plan, `"❌ fail (<status>)"` when it failed or errored,
+and leave the key out when no search on that architecture found it. The formatter shows `UNKNOWN` for
+any missing key, so set every architecture the search covered.
 {% endif %}
 
 ## Step 5: Build untested-issue and test-failure comments, if any
@@ -189,7 +200,10 @@ belong to a different plan on the same row). Fall back to the architecture-level
   analyze the failures ({% if gating %}using the local `logs` copies of each failed test (see Step 1){% else %}using `fetch_testing_farm_results`
   for `results.xml`/journal logs as needed{% endif %}) and format with
   `action: test_failures_markdown`, then add it to `mr_comments` with
-  `kind: "blocking"` too. For each failure, assess it as one of exactly:
+  `kind: "blocking"` too. Each entry in `failures` is a dict with `test_name`,
+  `architectures` (list), `result` (e.g. `FAILED` or `ERROR`), `phase`, `what_happened`,
+  `key_error`, `likely_cause`, `assessment` (one of the four values below), and optional
+  `journal_urls` and `history`. For each failure, assess it as one of exactly:
   `Real failure`, `Infrastructure issue`, `Flaky test`, or `Test bug`{% if gating %} --
   **Step 8 depends on this exact wording** to decide whether it can propose
   resolving OSCI bot's own results thread{% endif %}.
@@ -236,8 +250,9 @@ For each linked issue:
   `results_by_arch`/`unfixed_results_by_arch` if a CVE test was found in step 4,
   otherwise `test_found: false` with `reason` from step 2's `untested_issues` entry).
 - Build the full comment via `action: jira_summary_comment` with `jira_key`,
-  `mr_url`, `test_section` (from step 3), `issue_coverage`, and
-  `report_portal_url` (from PARSED_RESULTS, omit if null).
+  `mr_url` (required), `test_section` (from step 3), `issue_coverage`, and
+  `report_portal_url` (from PARSED_RESULTS, omit if null). Pass the plain string
+  fields as they are; do not escape newlines.
 - Add it to `jira_comments` with the issue's key.
 
 ## Step 7: Set `analyzed`

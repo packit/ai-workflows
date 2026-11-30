@@ -1,5 +1,6 @@
 import json
 import logging
+from typing import Any
 from urllib.parse import quote as urlquote
 from urllib.parse import urlparse
 from xml.etree.ElementTree import ParseError
@@ -14,6 +15,11 @@ from ymir.common.constants import AIOHTTP_TIMEOUT, YMIR_USER_AGENT
 from ymir.common.http_utils import aiohttp_get_with_retries
 from ymir.common.junit import JunitStreamParser, JunitSuite
 from ymir.tools.base import CloneableTool as Tool
+from ymir.tools.unprivileged.testing_farm_results import (
+    RESULTS_FILE_TIMEOUT,
+    RESULTS_FILE_TOOL_TIMEOUT_SECONDS,
+    ResultsFileCache,
+)
 
 TESTING_FARM_ARTIFACTS_URL = "https://artifacts.osci.redhat.com/testing-farm"
 
@@ -135,6 +141,15 @@ class FetchTestingFarmResultsTool(Tool[FetchTestingFarmResultsInput, ToolRunOpti
     )
     input_schema = FetchTestingFarmResultsInput  # type: ignore
 
+    def __init__(
+        self, options: dict[str, Any] | None = None, results_cache: ResultsFileCache | None = None
+    ) -> None:
+        super().__init__(options=options)
+        # With a cache, the full file is kept on disk for later searches instead of being streamed and dropped
+        self._results_cache = results_cache
+        if results_cache is not None:
+            self.timeout = RESULTS_FILE_TOOL_TIMEOUT_SECONDS
+
     def _create_emitter(self) -> Emitter:
         return Emitter.root().child(
             namespace=["tool", "testing_farm", self.name],
@@ -165,6 +180,13 @@ class FetchTestingFarmResultsTool(Tool[FetchTestingFarmResultsInput, ToolRunOpti
                 f"{base_url}/results.xml",
             ]
 
+        if self._results_cache is not None:
+            try:
+                async with aiohttp.ClientSession(timeout=RESULTS_FILE_TIMEOUT) as session:
+                    return await self._summary_from_cache(session, input.artifact_url)
+            except Exception as e:
+                logger.exception("Reading %s from the results cache failed", input.artifact_url)
+                return StringToolOutput(result=f"Error reading {input.artifact_url}: {type(e).__name__}: {e}")
         async with aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session:
             for url in urls_to_try:
                 logger.info("Fetching Testing Farm results from %s", url)
@@ -186,3 +208,18 @@ class FetchTestingFarmResultsTool(Tool[FetchTestingFarmResultsInput, ToolRunOpti
         return StringToolOutput(
             result=f"Could not fetch test results from {input.artifact_url} — tried {urls_to_try}"
         )
+
+    async def _summary_from_cache(
+        self, session: aiohttp.ClientSession, artifact_url: str
+    ) -> StringToolOutput:
+        path = await self._results_cache.file_for(session, artifact_url)
+        if path is None:
+            return StringToolOutput(result=f"Could not fetch test results from {artifact_url}")
+        parser = JunitStreamParser()
+        try:
+            with path.open("rb") as file:
+                for chunk in iter(lambda: file.read(64 * 1024), b""):
+                    parser.feed(chunk)
+            return StringToolOutput(result=_suites_as_json(parser.close()))
+        except ParseError as e:
+            return StringToolOutput(result=f"Results file of {artifact_url} is not valid JUnit XML: {e}")

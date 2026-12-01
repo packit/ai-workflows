@@ -2361,13 +2361,13 @@ def _triage_comments(fetcher, *comments):
     ).and_return({"comments": list(comments)})
 
 
-def _triage_comment(result, author="test@example.com"):
+def _triage_comment(result, author="test@example.com", created="2026-11-20T10:00:00.000+0000"):
     # JIRA_COMMENT_TEMPLATE (ymir.agents isn't installed in the fetcher image).
     body = (
         f"{YMIR_COMMENT_MARKER.substitute(AGENT_TYPE='Triage')}: \n\n{result}\n\n"
         "Warning: This is an AI-Generated contribution and may contain mistakes."
     )
-    return {"author": {"emailAddress": author}, "body": body}
+    return {"author": {"emailAddress": author}, "body": body, "created": created}
 
 
 def _as_context(issue_key, comment):
@@ -2435,6 +2435,8 @@ async def test_push_todo_reproducer_enqueues_user_triggered_task(fetcher, mock_r
         package="bind",
         cve_id="CVE-2026-0001",
         fix_version="rhel-9.8",
+        target_branch="rhel-9.8.0",
+        read_triage_from_fix_mr=True,
     )
     expected_task = Task(metadata=expected_input.model_dump(), user_triggered=True)
     mock_redis.should_receive("lpush").with_args(
@@ -2744,11 +2746,12 @@ def test_latest_triage_context_reads_newest_fix_resolution(fetcher):
         _triage_comment(_backport_result("Older run.")),
     )
 
-    context = fetcher._latest_triage_context("REPRO-20")
+    context, created = fetcher._latest_triage_context("REPRO-20")
 
     expected = _as_context("REPRO-20", newest_fix)
     assert context == expected, f"expected {expected!r}, got {context!r}"
     assert "https://github.com/b.patch" in context, context
+    assert created == newest_fix["created"]
 
 
 def test_latest_triage_context_trusts_other_ymir_accounts(mock_env_vars, monkeypatch):
@@ -2758,7 +2761,10 @@ def test_latest_triage_context_trusts_other_ymir_accounts(mock_env_vars, monkeyp
     other_account = _triage_comment(_backport_result("From the SE deployment."), author="se-ymir@example.com")
     _triage_comments(fetcher, other_account)
 
-    assert fetcher._latest_triage_context("REPRO-20") == _as_context("REPRO-20", other_account)
+    assert fetcher._latest_triage_context("REPRO-20") == (
+        _as_context("REPRO-20", other_account),
+        other_account["created"],
+    )
 
 
 def test_latest_triage_context_newer_non_fix_result_supersedes(fetcher):
@@ -2767,9 +2773,14 @@ def test_latest_triage_context_newer_non_fix_result_supersedes(fetcher):
         resolution=Resolution.POSTPONED_DEPENDENCY,
         data=PostponedData(summary="waiting", pending_issues=["RHEL-2"], jira_issue="REPRO-20"),
     ).format_for_comment()
-    _triage_comments(fetcher, _triage_comment(postponed), _triage_comment(_backport_result("Old.")))
+    _triage_comments(
+        fetcher,
+        _triage_comment(postponed, created="2026-11-25T10:00:00.000+0000"),
+        _triage_comment(_backport_result("Old.")),
+    )
 
-    assert fetcher._latest_triage_context("REPRO-20") is None
+    # The postponement's time still counts: a fix MR opened before it is superseded too.
+    assert fetcher._latest_triage_context("REPRO-20") == (None, "2026-11-25T10:00:00.000+0000")
 
 
 def test_latest_triage_context_not_affected(fetcher):
@@ -2785,7 +2796,7 @@ def test_latest_triage_context_not_affected(fetcher):
     comment = _triage_comment(not_affected)
     _triage_comments(fetcher, comment)
 
-    context = fetcher._latest_triage_context("REPRO-24")
+    context, _created = fetcher._latest_triage_context("REPRO-24")
 
     expected = _as_context("REPRO-24", comment)
     assert context == expected, f"expected {expected!r}, got {context!r}"
@@ -2806,18 +2817,21 @@ def test_latest_triage_context_rebase(fetcher):
     comment = _triage_comment(rebase)
     _triage_comments(fetcher, comment)
 
-    assert fetcher._latest_triage_context("REPRO-21") == _as_context("REPRO-21", comment)
+    assert fetcher._latest_triage_context("REPRO-21") == (
+        _as_context("REPRO-21", comment),
+        comment["created"],
+    )
 
 
 def test_latest_triage_context_without_triage_result(fetcher):
-    """No triage result in Jira at all is None."""
+    """No triage result in Jira at all is None, so the reproducer reads the fix MR."""
     _triage_comments(
         fetcher,
         {"author": {"emailAddress": "test@example.com"}, "body": "Unrelated."},
         _triage_comment("Ymir picked up your request and started processing."),
     )
 
-    assert fetcher._latest_triage_context("REPRO-22") is None
+    assert fetcher._latest_triage_context("REPRO-22") == (None, None)
 
 
 @pytest.mark.asyncio
@@ -2835,6 +2849,9 @@ async def test_push_todo_reproducer_carries_triage_comment_context(fetcher, mock
         package="bind",
         triage_summary=_as_context("REPRO-20", comment),
         fix_version="rhel-9.8",
+        target_branch="rhel-9.8.0",
+        read_triage_from_fix_mr=True,
+        triage_result_created=comment["created"],
     )
     expected_task = Task(metadata=expected_input.model_dump(), user_triggered=True)
     mock_redis.should_receive("lpush").with_args(

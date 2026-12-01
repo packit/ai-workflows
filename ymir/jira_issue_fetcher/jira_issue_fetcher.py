@@ -1172,16 +1172,16 @@ class JiraIssueFetcher:
             return None
 
         try:
-            triage_context = self._latest_triage_context(issue_key)
+            triage_context, triage_result_created = self._latest_triage_context(issue_key)
         except requests.RequestException as e:
             logger.warning(
                 f"Transient error reading triage comments on {issue_key}: {e}; skipping this sweep"
             )
             return None
         if triage_context is None:
-            source = "no usable triage result in Jira"
+            source = "no usable triage result in Jira, the reproducer reads the fix MR"
         else:
-            source = "triage context from the latest triage result"
+            source = "triage context from the latest triage result, unless the fix MR is newer"
         logger.info(
             f"Issue {issue_key} has {label} added by an RH employee - marking for reproducer run ({source})"
         )
@@ -1191,10 +1191,13 @@ class JiraIssueFetcher:
             package=package,
             cve_id=extract_cve_ids(fields.get("summary")),
             fix_version=next((fv.get("name") for fv in fix_versions if fv.get("name")), None),
+            target_branch=self._resolve_branch_from_fix_versions(fix_versions),
             triage_summary=triage_context,
+            read_triage_from_fix_mr=True,
+            triage_result_created=triage_result_created,
         )
 
-    def _latest_triage_context(self, issue_key: str) -> str | None:
+    def _latest_triage_context(self, issue_key: str) -> tuple[str | None, str | None]:
         """Return Ymir's newest triage result comment as the reproducer's triage context.
 
         The newest result decides: a fix or not-affected result is handed over
@@ -1205,6 +1208,9 @@ class JiraIssueFetcher:
         skipped. Only comments posted by a trusted Ymir account count
         (``JIRA_EMAIL`` or ``JIRA_TRUSTED_COMMENTER_EMAILS``): the reproducer
         fetches the patch URLs and follows the reasoning.
+
+        Also returns when that newest result was posted, usable or not: the
+        reproducer only takes a fix MR opened after it.
         """
         url = urljoin(self.jira_url, f"rest/api/2/issue/{issue_key}/comment")
         data = self._make_get_request_with_retries(url, params={"orderBy": "-created", "maxResults": 100})
@@ -1215,19 +1221,20 @@ class JiraIssueFetcher:
             if (comment.get("author") or {}).get("emailAddress") not in self.trusted_commenter_emails:
                 continue
             context = f"Ymir's latest triage result comment on {issue_key}:\n\n{body.strip()}"
+            created = comment.get("created")
             if _TRIAGE_NOT_AFFECTED_RE.search(body):
-                return context
+                return context, created
             resolution = _TRIAGE_RESOLUTION_RE.search(body)
             if resolution is None:
                 if _TRIAGE_OPEN_ENDED_RE.search(body):
-                    return None
+                    return None, created
                 continue
             if resolution.group(1) == "error":
                 continue
             if resolution.group(1) not in _FIX_RESOLUTIONS:
-                return None
-            return context
-        return None
+                return None, created
+            return context, created
+        return None, None
 
     async def _push_reproducer_trigger(
         self, redis_conn: redis.Redis, issue_key: str, reproducer_input: ReproducerInputSchema

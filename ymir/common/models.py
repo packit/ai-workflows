@@ -1881,6 +1881,16 @@ class ReproducerInputSchema(BaseModel):
     )
     fix_version: str | None = Field(default=None, description="Fix version in Jira (e.g., 'rhel-9.8')")
     target_branch: str | None = Field(default=None, description="Target dist-git branch")
+    read_triage_from_fix_mr: bool = Field(
+        default=False,
+        description="Set by ymir_todo_reproducer: hand the description of the issue's newest "
+        "open or merged fix MR over as triage_summary when it is newer than triage_result_created",
+    )
+    triage_result_created: str | None = Field(
+        default=None,
+        description="When Ymir posted the issue's newest triage result in Jira (ISO 8601), "
+        "usable or not; a fix MR opened before it is superseded",
+    )
 
 
 class ReproducerOutputSchema(BaseModel):

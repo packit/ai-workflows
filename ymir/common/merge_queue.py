@@ -5,12 +5,22 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from ymir.common.base_utils import fix_await
-from ymir.common.constants import RedisQueues
+from ymir.common.constants import RedisQueues, is_sustaining_deployment
 from ymir.common.models import MergeConsolidationJob
 
 logger = logging.getLogger(__name__)
 
 _CONSOLIDATION_HASH_KEY = RedisQueues.MERGE_CONSOLIDATION_QUEUE.value
+_SUSTAINING_CONSOLIDATION_HASH_KEY = RedisQueues.MERGE_CONSOLIDATION_QUEUE_SUSTAINING.value
+
+
+def _consolidation_hash_key() -> str:
+    """Return the consolidation hash for this process's deployment bucket."""
+    if is_sustaining_deployment():
+        return _SUSTAINING_CONSOLIDATION_HASH_KEY
+    return _CONSOLIDATION_HASH_KEY
+
+
 _DEFAULT_STALE_ACTIVE_THRESHOLD = timedelta(hours=6)
 
 
@@ -131,7 +141,7 @@ async def submit_merge_job(
         redis_conn.eval(
             _SUBMIT_JOB_LUA,
             1,
-            _CONSOLIDATION_HASH_KEY,
+            _consolidation_hash_key(),
             pending_key,
             active_key,
             job.model_dump_json(),
@@ -200,7 +210,7 @@ async def pick_next_job(redis_conn) -> MergeConsolidationJob | None:
     Returns:
         The activated job, or None if no queued jobs exist.
     """
-    result = await fix_await(redis_conn.eval(_PICK_JOB_LUA, 1, _CONSOLIDATION_HASH_KEY))
+    result = await fix_await(redis_conn.eval(_PICK_JOB_LUA, 1, _consolidation_hash_key()))
     if result is None:
         return None
 
@@ -214,7 +224,7 @@ async def pick_next_job(redis_conn) -> MergeConsolidationJob | None:
         redis_conn.eval(
             _UPDATE_ACTIVE_LUA,
             1,
-            _CONSOLIDATION_HASH_KEY,
+            _consolidation_hash_key(),
             active_key,
             value,
             job.model_dump_json(),
@@ -274,7 +284,7 @@ async def requeue_active_job(
         redis_conn.eval(
             _REQUEUE_ACTIVE_LUA,
             1,
-            _CONSOLIDATION_HASH_KEY,
+            _consolidation_hash_key(),
             active_key,
             recovery_key,
             expected_value,
@@ -309,7 +319,7 @@ async def refresh_active_heartbeat(
         redis_conn.eval(
             _HEARTBEAT_LUA,
             1,
-            _CONSOLIDATION_HASH_KEY,
+            _consolidation_hash_key(),
             active_key,
             expected_value,
             heartbeat_key,
@@ -338,7 +348,7 @@ async def complete_job(
         redis_conn.eval(
             _COMPLETE_JOB_LUA,
             1,
-            _CONSOLIDATION_HASH_KEY,
+            _consolidation_hash_key(),
             active_key,
             expected_value,
             heartbeat_key,
@@ -412,7 +422,7 @@ async def sweep_stale_active_jobs(
 
     Returns the number of stale entries recovered.
     """
-    all_fields: dict[bytes, bytes] = await fix_await(redis_conn.hgetall(_CONSOLIDATION_HASH_KEY))
+    all_fields: dict[bytes, bytes] = await fix_await(redis_conn.hgetall(_consolidation_hash_key()))
     now = datetime.now(UTC)
     recovered = 0
 
@@ -464,7 +474,7 @@ async def sweep_stale_active_jobs(
             redis_conn.eval(
                 _CONDITIONAL_HDEL_LUA,
                 1,
-                _CONSOLIDATION_HASH_KEY,
+                _consolidation_hash_key(),
                 field,
                 value,
                 recovery_field,

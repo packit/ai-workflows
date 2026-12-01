@@ -148,6 +148,9 @@ class RedisQueues(Enum):
     # Redis Hash for MR consolidation queue (not a list — uses hash fields
     # with at-most-one-active/one-pending semantics per package-branch pair).
     MERGE_CONSOLIDATION_QUEUE = "merge_consolidation_queue"
+    # Sustaining twin of the consolidation hash, consumed by the sustaining
+    # consolidation workers. Also a hash, not a list.
+    MERGE_CONSOLIDATION_QUEUE_SUSTAINING = "merge_consolidation_queue_sustaining"
     REPRODUCER_QUEUE = "reproducer_queue"
     REPRODUCER_QUEUE_TODO = "reproducer_queue_todo"
     COMPLETED_REPRODUCER_LIST = "completed_reproducer_list"
@@ -170,6 +173,7 @@ class RedisQueues(Enum):
             if q
             not in (
                 cls.MERGE_CONSOLIDATION_QUEUE,
+                cls.MERGE_CONSOLIDATION_QUEUE_SUSTAINING,
                 cls.REPRODUCER_DELAYED_QUEUE,
                 cls.TRIAGE_DELAYED_QUEUE,
                 cls.TRIAGE_DELAYED_QUEUE_SUSTAINING,

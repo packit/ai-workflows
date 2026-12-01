@@ -1148,8 +1148,8 @@ class CachedMRMetadata(BaseModel):
 class MergeConsolidationJob(BaseModel):
     """A job in the MR consolidation queue.
 
-    Stored as a Redis hash field value under the
-    ``merge_consolidation_queue`` key.
+    Stored as a Redis hash field value under the ``merge_consolidation_queue``
+    key, or ``merge_consolidation_queue_sustaining`` for the sustaining bucket.
     """
 
     package: str = Field(description="RPM package name")

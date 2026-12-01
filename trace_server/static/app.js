@@ -188,7 +188,7 @@ function aggregateLlmStats(spans) {
 }
 
 function isTraceComplete(spans) {
-  return spans.some(s => (!s.parent_span_id || s.parent_span_id === '') && s.end_time);
+  return spans.some(s => !s.parent_span_id && s.end_time && !getVal(s.attributes?.['temporal.grouped']));
 }
 
 function fmtAgo(nanos) {
@@ -240,7 +240,7 @@ function statusLabel(code) {
 
 const api = {
   async recentTraces(opts) {
-    const p = new URLSearchParams();
+    const p = new URLSearchParams({view: 'grouped'});
     if (opts.since) p.set('since', opts.since);
     if (opts.workflow) p.set('workflow', opts.workflow);
     if (opts.limit) p.set('limit', opts.limit);
@@ -257,7 +257,7 @@ const api = {
   },
 
   async spans(issue, opts) {
-    const p = new URLSearchParams();
+    const p = new URLSearchParams({view: 'grouped'});
     if (opts.traceId) p.set('trace_id', opts.traceId);
     if (opts.agentType) p.set('agent_type', opts.agentType);
     if (opts.name) p.set('name', opts.name);
@@ -868,7 +868,8 @@ async function pollNewSpans(issue, traceId) {
         state.spans.push(s);
         state.spanIds.add(s.span_id);
         changed = true;
-      } else if (existing.end_time !== s.end_time || existing.status_code !== s.status_code) {
+      } else if (existing.end_time !== s.end_time || existing.status_code !== s.status_code ||
+                 existing.parent_span_id !== s.parent_span_id) {
         Object.assign(existing, s);
         changed = true;
       }

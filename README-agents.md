@@ -609,6 +609,10 @@ triage for owned siblings. It waits on a Temporal timer between reads and wakes
 early when another triage result arrives. The existing rebuild buildroot check
 runs on the shared control worker for coordinated rebuilds.
 
+Use Temporal history and the `status` query to inspect coordination. The trace
+server excludes package-stream coordination spans, and each sibling triage
+starts its own trace with its analysis and applicability activity.
+
 Eligible sibling rebases with the same target version and rebuilds with the same
 dependency and side tag share one existing downstream handoff. Known issue
 blockers remain visible while independent fixes proceed after the sibling triage

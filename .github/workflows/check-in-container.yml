@@ -36,6 +36,7 @@ jobs:
           - target: check-ymir-common-in-container
           - target: check-sweep-in-container
           - target: check-mr-cleanup-in-container
+          - target: check-deployment-scripts-in-container
           - target: check-api-in-container
           - target: check-mcp-install-in-container
     steps:

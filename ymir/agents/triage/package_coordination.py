@@ -3,10 +3,12 @@
 import json
 import os
 import re
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from opentelemetry import baggage
+from opentelemetry import context as otel_context
 from temporalio import activity, workflow
 from temporalio.client import WorkflowExecutionStatus
 from temporalio.common import WorkflowIDConflictPolicy
@@ -434,6 +436,19 @@ class PackageStreamWorkflow:
                 )
 
 
+@contextmanager
+def _independent_trace(workflow_name: str | None = None):
+    """Start a fresh trace without inheriting the submitting workflow's Jira baggage."""
+    context = otel_context.Context()
+    if workflow_name:
+        context = baggage.set_baggage("workflow.name", workflow_name, context=context)
+    token = otel_context.attach(context)
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
 class PackageStreamActivities:
     def __init__(self, client, queue: str):
         self.client = client
@@ -442,24 +457,26 @@ class PackageStreamActivities:
     @activity.defn
     async def submit_sibling_triage(self, issues: dict[str, str]) -> None:
         for issue, updated in issues.items():
-            await submit_triage_intent(
-                self.client,
-                TriageIntent(issue, f"discovery:{updated}", "discovery", dry_run=False),
-                task_queue=self.queue,
-            )
+            with _independent_trace():
+                await submit_triage_intent(
+                    self.client,
+                    TriageIntent(issue, f"discovery:{updated}", "discovery", dry_run=False),
+                    task_queue=self.queue,
+                )
 
     @activity.defn
     async def submit_package_coordination(self, item: CoordinatedTriage) -> None:
-        await self.client.start_workflow(
-            PackageStreamWorkflow.run,
-            PackageStreamRun(item.key),
-            id=item.key.workflow_id,
-            task_queue=self.queue,
-            id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
-            start_signal="reconcile",
-            start_signal_args=[item],
-            rpc_timeout=timedelta(seconds=20),
-        )
+        with _independent_trace(PackageStreamWorkflow.__name__):
+            await self.client.start_workflow(
+                PackageStreamWorkflow.run,
+                PackageStreamRun(item.key),
+                id=item.key.workflow_id,
+                task_queue=self.queue,
+                id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+                start_signal="reconcile",
+                start_signal_args=[item],
+                rpc_timeout=timedelta(seconds=20),
+            )
 
 
 async def _running_workflow(client, workflow_id: str):

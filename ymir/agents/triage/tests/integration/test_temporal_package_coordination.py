@@ -7,6 +7,8 @@ from uuid import uuid4
 
 import pytest
 from flexmock import flexmock
+from opentelemetry import baggage, context
+from opentelemetry.sdk.trace import TracerProvider
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowExecutionStatus
@@ -14,6 +16,7 @@ from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
+from ymir.agents.observability import AgentSpanProcessor
 from ymir.agents.triage import ingress as ingress
 from ymir.agents.triage import package_coordination as coordination
 from ymir.agents.triage import publication as publication
@@ -88,6 +91,45 @@ def make_rebuild_work(issue: str, *, package="sample") -> CoordinatedTriage:
         _task_handoff(work.request, "rebuild_queue_c9s", work.state.model_dump(mode="json"), "rebuild")
     ]
     return work
+
+
+@pytest.mark.asyncio
+async def test_coordination_and_sibling_triage_start_independent_traces():
+    provider = TracerProvider()
+    provider.add_span_processor(AgentSpanProcessor())
+    tracer = provider.get_tracer(__name__)
+    submissions = {}
+
+    async def submit_sibling(_client, intent, *, task_queue):
+        assert task_queue == "triage"
+        record_trace(intent.issue)
+
+    async def start_coordination(_workflow, _request, *, id, **_options):
+        record_trace(id, workflow_name="PackageStreamWorkflow")
+
+    def record_trace(name, workflow_name=None):
+        assert baggage.get_baggage("jira.issue") is None
+        with tracer.start_as_current_span(name) as span:
+            assert span.parent is None
+            assert span.attributes.get("workflow.name") == workflow_name
+            submissions[name] = span.get_span_context().trace_id
+
+    flexmock(coordination).should_receive("submit_triage_intent").replace_with(submit_sibling).twice()
+    client = flexmock(start_workflow=start_coordination)
+    activities = PackageStreamActivities(client, "triage")
+    work = make_work("RHEL-1")
+
+    token = context.attach(baggage.set_baggage("jira.issue", work.issue))
+    try:
+        with tracer.start_as_current_span("origin") as origin:
+            await activities.submit_package_coordination(work)
+            await activities.submit_sibling_triage({"RHEL-2": "first", "RHEL-3": "second"})
+            assert len({origin.get_span_context().trace_id, *submissions.values()}) == 4
+            assert baggage.get_baggage("jira.issue") == work.issue
+    finally:
+        context.detach(token)
+
+    assert submissions.keys() == {work.key.workflow_id, "RHEL-2", "RHEL-3"}
 
 
 @pytest.mark.asyncio

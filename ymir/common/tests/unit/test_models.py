@@ -898,6 +898,8 @@ def test_error_list_entry_non_requeueable_when_task_missing():
     )
     assert entry.queue is None
     assert entry.task is None
+
+
 def test_clarification_needed_formatting_with_rebuild_cve_fields():
     data = ClarificationNeededData(
         findings="No dependency tracker with an accepted fixVersion was found",
@@ -918,6 +920,8 @@ def test_clarification_needed_formatting_with_rebuild_cve_fields():
         "*Dependency Component*: golang"
         f"{TRIAGE_DISCLAIMER}"
     )
+
+
 def test_already_fixed_formatting_with_all_fields():
     """AlreadyFixedData with full rebuild details formats all build and dependency lines."""
     data = AlreadyFixedData(

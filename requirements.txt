@@ -29,5 +29,5 @@ python-dotenv>=1.0.0
 tomli-w>=1.2.0
 nitrate>=1.9.0
 
-# Sentry integration
-sentry-sdk>=2.56.0,<3
+# Sentry integration uses the 2.x transaction API.
+sentry-sdk>=2.13.0,<3

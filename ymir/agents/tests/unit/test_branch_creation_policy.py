@@ -252,6 +252,11 @@ async def _always_acquired_lock(*_args, **_kwargs):
 
 
 @asynccontextmanager
+async def _always_acquired_waiting_lock(*_args, **_kwargs):
+    yield True
+
+
+@asynccontextmanager
 async def _fake_mcp_tools(*_args, **_kwargs):
     yield []
 
@@ -306,6 +311,10 @@ async def _run_policy_process_task(agent_module, payload, monkeypatch):
     flexmock(agent_module).should_receive("run_task_loop").replace_with(_mock_run_task_loop)
     flexmock(agent_module).should_receive("redis_client").replace_with(_mock_redis_client)
     flexmock(agent_module).should_receive("issue_lock").replace_with(_always_acquired_lock)
+    if hasattr(agent_module, "waiting_issue_lock"):
+        flexmock(agent_module).should_receive("waiting_issue_lock").replace_with(
+            _always_acquired_waiting_lock
+        )
     flexmock(agent_module).should_receive("mcp_tools").replace_with(_fake_mcp_tools)
     flexmock(agent_module).should_receive("create_log_agent").and_return(flexmock())
     if hasattr(agent_module, "create_rebase_agent"):

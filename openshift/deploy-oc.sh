@@ -12,6 +12,102 @@ apply() {
     oc apply -n jotnar-ymir--jotnar-ymir -f "$1"
 }
 
+wait_for_imported_tags() {
+    local image=$1
+    local max_retries=30
+    local retry=0
+    local delay=2
+
+    # A freshly created image stream has no tag status until its first import
+    # completes, and an import that is still in progress or has failed keeps
+    # the previous image in place. Workload manifests applied in that window
+    # keep their short image names unresolved or pin a stale image, so wait
+    # until every configured tag resolves to a digest-pinned reference of the
+    # requested tag generation.
+    local tags
+    tags=$(oc get imagestream "$image" -o jsonpath='{.spec.tags[*].name}' 2>/dev/null)
+    if [ -z "$tags" ]; then
+        echo "Image stream $image defines no tags"
+        return 1
+    fi
+
+    while [ $retry -lt $max_retries ]; do
+        local missing=""
+        local reference
+        for tag in $tags; do
+            reference=$(oc get istag "$image:$tag" \
+                -o jsonpath='{.image.dockerImageReference}' \
+                2>/dev/null) || reference=""
+
+            case "$reference" in
+                *@sha256:*) ;;
+                *) missing="$missing $tag"; continue ;;
+            esac
+
+            # The tagged image lags the requested tag generation while an
+            # import is pending, so a digest alone does not mean the tag is
+            # current. A generation read that fails or comes back without
+            # the observed generation counts as pending too, while a tag
+            # with no requested generation has no import to wait for.
+            local generations observed requested
+            if ! generations=$(oc get istag "$image:$tag" \
+                -o jsonpath='{.generation}/{.tag.generation}' \
+                2>/dev/null); then
+                missing="$missing $tag"
+                continue
+            fi
+            observed=${generations%%/*}
+            requested=${generations#*/}
+            if [ -z "$observed" ] || { [ -n "$requested" ] && [ "$observed" != "$requested" ]; }; then
+                missing="$missing $tag"
+            fi
+        done
+
+        if [ -z "$missing" ]; then
+            return 0
+        fi
+
+        retry=$((retry + 1))
+        if [ $retry -lt $max_retries ]; then
+            sleep "$delay"
+        fi
+    done
+
+    echo "Image stream $image has no current digest-pinned reference for tag(s):$missing after $max_retries attempts"
+    return 1
+}
+
+verify_imported_image() {
+    local image=$1
+    local missing=""
+
+    # An imported tag can record a digest that the source registry no longer
+    # serves (the upstream tag moved or was pruned), and workloads pinned to
+    # such a digest fail with ImagePullBackOff, so confirm the registry still
+    # serves every resolved reference.
+    local tags
+    tags=$(oc get imagestream "$image" -o jsonpath='{.spec.tags[*].name}' 2>/dev/null)
+    if [ -z "$tags" ]; then
+        echo "Image stream $image defines no tags"
+        return 1
+    fi
+    local reference
+    for tag in $tags; do
+        reference=$(oc get istag "$image:$tag" \
+            -o jsonpath='{.image.dockerImageReference}' 2>/dev/null) || reference=""
+
+        if ! oc image info "$reference" >/dev/null 2>&1; then
+            missing="$missing $tag"
+        fi
+    done
+
+    if [ -n "$missing" ]; then
+        echo "Image stream $image has no pullable image for tag(s):$missing"
+        echo "Note: the source registry is probed with local credentials, log in to it if the image is private"
+        return 1
+    fi
+}
+
 import_image() {
     local image=$1
     local max_retries=5
@@ -21,7 +117,9 @@ import_image() {
     echo "Importing image $image ..."
 
     while [ $retry -lt $max_retries ]; do
-        if oc import-image "$image" --all; then
+        if oc import-image "$image" --all &&
+            wait_for_imported_tags "$image" &&
+            verify_imported_image "$image"; then
             return 0
         fi
 
@@ -35,6 +133,22 @@ import_image() {
 
     echo "Failed to import image $image after $max_retries attempts"
     return 1
+}
+
+verify_image_references() {
+    echo "Verifying that all workload images are fully qualified ..."
+
+    # Short image names are resolved by the imagestream lookup only while an
+    # object is created or its image field changes; anything still unresolved
+    # after the apply wave would fail with ImagePullBackOff forever, so make
+    # the deployment fail loudly instead.
+    local workloads
+    if ! workloads=$(oc get cronjobs,deployments,statefulsets,daemonsets -n jotnar-ymir--jotnar-ymir -o json); then
+        echo "Could not list the namespace workloads to verify image references"
+        return 1
+    fi
+
+    printf '%s' "$workloads" | python3 scripts/verify_images.py
 }
 
 patch_route_tls_from_secret() {
@@ -190,3 +304,6 @@ apply cronjob-sweep-dependency.yml
 apply cronjob-sweep-y-stream.yml
 apply cronjob-sweep-pr-pending.yml
 apply cronjob-sweep-no-patch.yml
+
+# Fail the deployment when any workload kept an unresolved short image name
+verify_image_references

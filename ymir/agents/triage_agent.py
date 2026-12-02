@@ -3682,7 +3682,9 @@ async def main() -> None:
                 redis, RedisQueues.triage_delayed_queue(), target_queue_for_delayed_payload
             )
             return await fix_await(
-                redis.brpop([RedisQueues.triage_queue(user_triggered=True), RedisQueues.triage_queue()], timeout=5)
+                redis.brpop(
+                    [RedisQueues.triage_queue(user_triggered=True), RedisQueues.triage_queue()], timeout=5
+                )
             )
 
         shutdown_event = asyncio.Event()

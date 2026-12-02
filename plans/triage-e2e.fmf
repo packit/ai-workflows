@@ -51,11 +51,19 @@ prepare:
         mkdir -p ./.secrets
         cp /tmp/ci-secrets/beeai-agent.env ./.secrets/
         cp /tmp/ci-secrets/mcp-gateway.env ./.secrets/
-        cp /tmp/ci-secrets/rhel-config.json ./.secrets/
-        cp /tmp/ci-secrets/jotnar-vertex-dev.json ./.secrets/
         cp /tmp/ci-secrets/otel-collector-config.yaml ./.secrets/
         cp /tmp/ci-secrets/.env ./.secrets/
-        touch ./.secrets/keytab
+        # Rootful Podman uses host IDs, so create the guest's private fixture
+        # files for the agent and gateway UID instead of changing bind mounts.
+        private_install=(install -m 0600)
+        if [ "$(id -u)" -eq 0 ]; then
+            private_install+=(-o 1000 -g 1000)
+        fi
+        "${private_install[@]}" /tmp/ci-secrets/rhel-config.json ./.secrets/rhel-config.json
+        "${private_install[@]}" /tmp/ci-secrets/jotnar-vertex-dev.json ./.secrets/jotnar-vertex-dev.json
+        "${private_install[@]}" /dev/null ./.secrets/keytab
+        mkdir -p ./.secrets/konflux
+        "${private_install[@]}" /dev/null ./.secrets/konflux/token
 
         rm -rf /tmp/ci-secrets
 

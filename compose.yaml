@@ -23,8 +23,13 @@ x-beeai-env: &beeai-env
   REQUESTS_CA_BUNDLE: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
   SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-development}
 
+# Map the local Podman user to the UID shared by the agent and gateway images.
+# The rootful TMT guest instead provisions its private fixture files for that UID.
+x-worker-userns: &worker-userns "${YMIR_E2E_USERNS:-keep-id:uid=1000,gid=1000}"
+
 # Base template for BeeAI agents
 x-beeai-agent: &beeai-agent
+  userns_mode: *worker-userns
   depends_on:
     - mcp-gateway
     - valkey
@@ -36,8 +41,8 @@ x-beeai-agent: &beeai-agent
   volumes:
     - ./ymir:/home/beeai/ymir:ro,z
     - git-repos:/git-repos:rw,U
-    - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-    - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+    - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+    - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
     - ./scripts:/home/beeai/scripts:ro,z
   restart: unless-stopped
 
@@ -72,6 +77,7 @@ x-beeai-agent-c10s: &beeai-agent-c10s
 services:
   mcp-gateway: &mcp-gateway
     image: mcp-gateway
+    userns_mode: *worker-userns
     build:
       context: .
       dockerfile: Containerfile.mcp
@@ -132,15 +138,15 @@ services:
       - ./ymir/tools:/home/mcp/ymir/tools:ro,z
       - ${JIRA_MOCK_FILES_HOST:-./ymir/tools/privileged/tests/data}:/home/mcp/ymir/tools/privileged/tests/data:rw,z
       - ./ymir/common:/home/mcp/ymir/common:ro,z
-      - .secrets/keytab:/home/mcp/keytab:ro,z,U
+      - .secrets/keytab:/home/mcp/keytab:ro,z
       - ${GIT_REPOS_HOST:-git-repos}:${GIT_REPO_BASEPATH:-/git-repos}:z
-      - .secrets/rhel-config.json:/home/mcp/rhel-config.json:ro,z,U
+      - .secrets/rhel-config.json:/home/mcp/rhel-config.json:ro,z
       # Rotated Konflux SA token. The start and Konflux e2e Make targets refresh
       # it automatically. Keep the existing file during refresh: replacing it
       # would require a gateway restart. For a Copr override, seed the empty
       # placeholder if no token file exists:
       #   cp templates/konflux/token .secrets/konflux/token
-      - ${KONFLUX_TOKEN_HOST:-.secrets/konflux/token}:/home/mcp/konflux-token:ro,z,U
+      - ${KONFLUX_TOKEN_HOST:-.secrets/konflux/token}:/home/mcp/konflux-token:ro,z
     command: ["python", "-m", "ymir.tools.privileged.gateway"]
     restart: unless-stopped
     profiles: ["agents", "e2e-test"]
@@ -259,7 +265,7 @@ services:
       <<: *beeai-agent-c10s-build
       target: podman-controller
     # Map the socket owner on the host to the worker user in the controller.
-    userns_mode: "keep-id:uid=1000,gid=1000"
+    userns_mode: *worker-userns
     security_opt:
       - label=disable
     depends_on:
@@ -327,7 +333,6 @@ services:
     build:
       <<: *beeai-agent-c10s-build
       target: triage-e2e
-    userns_mode: "${YMIR_E2E_USERNS:-keep-id:uid=1000,gid=1000}"
     # The system Podman socket on a rootful TMT guest is owned by root:root.
     group_add:
       - "0"
@@ -381,8 +386,8 @@ services:
     volumes:
       - ./ymir:/home/beeai/ymir:ro,z
       - git-repos:/git-repos:rw,U
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
       - ${MOCK_REPOS_HOST:-./ymir/agents/tests/e2e/mock_repos}:/home/beeai/mock_repos:ro,z
     command:
       [
@@ -409,8 +414,8 @@ services:
     volumes:
       - ./ymir:/home/beeai/ymir:ro,z
       - git-repos:/git-repos:rw,U
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
       - ${MOCK_REPOS_HOST:-./ymir/agents/tests/e2e/mock_repos}:/home/beeai/mock_repos:ro,z
     command: ["pytest", "ymir/agents/tests/e2e/reproducer_agent/test_reproducer.py", "-o", "asyncio_default_test_loop_scope=session"]
     restart: "no"
@@ -479,8 +484,8 @@ services:
     volumes:
       - ./ymir:/home/beeai/ymir:ro,z
       - git-repos:/git-repos:rw,U
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
       - ${MOCK_REPOS_HOST:-./ymir/agents/tests/e2e/mock_repos}:/home/beeai/mock_repos:ro,z
     command: ["pytest", "ymir/agents/tests/e2e/mr_consolidation/test_mr_consolidation.py", "-o", "asyncio_default_test_loop_scope=session"]
     restart: "no"

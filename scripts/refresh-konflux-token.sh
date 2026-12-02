@@ -60,11 +60,11 @@ if [[ -e "$TOKEN_FILE" || -L "$TOKEN_FILE" ]]; then
     echo "ERROR: $TOKEN_FILE must be a regular file, not a symlink." >&2
     exit 1
   fi
-  if [[ -O "$TOKEN_FILE" ]]; then
+  if [[ -O "$TOKEN_FILE" || "$EUID" -eq 0 ]]; then
     chmod 600 "$TOKEN_FILE"
     printf '%s' "$token" > "$TOKEN_FILE"
   elif command -v podman >/dev/null 2>&1; then
-    # The :U mount may have chown'd the file to the container UID. Podman's
+    # Older Compose mounts may have chown'd the file to the container UID. Podman's
     # user namespace can write that inode without changing its ownership.
     printf '%s' "$token" | podman unshare sh -c 'cat > "$1" && chmod 600 "$1"' _ "$TOKEN_FILE"
   else

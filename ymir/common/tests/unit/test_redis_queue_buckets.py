@@ -96,13 +96,9 @@ def test_triage_queue_helper_selects_bucket_and_priority_twin():
         RedisQueues.triage_queue(user_triggered=True, sustaining=True)
         == RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value
     )
+    assert RedisQueues.triage_delayed_queue(sustaining=False) == RedisQueues.TRIAGE_DELAYED_QUEUE.value
     assert (
-        RedisQueues.triage_delayed_queue(sustaining=False)
-        == RedisQueues.TRIAGE_DELAYED_QUEUE.value
-    )
-    assert (
-        RedisQueues.triage_delayed_queue(sustaining=True)
-        == RedisQueues.TRIAGE_DELAYED_QUEUE_SUSTAINING.value
+        RedisQueues.triage_delayed_queue(sustaining=True) == RedisQueues.TRIAGE_DELAYED_QUEUE_SUSTAINING.value
     )
 
 
@@ -114,9 +110,7 @@ def test_default_bucket_comes_from_the_sustaining_env_var(monkeypatch):
         RedisQueues.get_backport_queue_for_branch("rhel-9.8.0")
         == RedisQueues.BACKPORT_QUEUE_C9S_SUSTAINING.value
     )
-    assert (
-        RedisQueues.triage_delayed_queue() == RedisQueues.TRIAGE_DELAYED_QUEUE_SUSTAINING.value
-    )
+    assert RedisQueues.triage_delayed_queue() == RedisQueues.TRIAGE_DELAYED_QUEUE_SUSTAINING.value
     # The flag is read case-insensitively, like the other boolean env vars.
     monkeypatch.setenv("SUSTAINING", "TRUE")
     assert RedisQueues.get_rebuild_queue_for_container("c9s") == (

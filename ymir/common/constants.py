@@ -251,11 +251,7 @@ class RedisQueues(Enum):
         """Return this deployment's delayed (ZSET) triage retry queue."""
         if sustaining is None:
             sustaining = is_sustaining_deployment()
-        return (
-            cls.TRIAGE_DELAYED_QUEUE_SUSTAINING.value
-            if sustaining
-            else cls.TRIAGE_DELAYED_QUEUE.value
-        )
+        return cls.TRIAGE_DELAYED_QUEUE_SUSTAINING.value if sustaining else cls.TRIAGE_DELAYED_QUEUE.value
 
     @classmethod
     def _select_bucket(

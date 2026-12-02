@@ -63,7 +63,7 @@ logger = logging.getLogger(__file__)
 redis_logger = logging.getLogger("agent.redis")
 
 
-class ExistingRebuildMrNotReusableError(RuntimeError):
+class ExistingRebuildMrNotReusableError(FrameworkError):
     """An open rebuild MR exists for the package/branch but could not be reused.
 
     Raised when the MR's source branch cannot be fetched/checked out from the
@@ -75,7 +75,7 @@ class ExistingRebuildMrNotReusableError(RuntimeError):
     def __init__(self, message: str, *, mr_url: str, source_branch: str):
         self.mr_url = mr_url
         self.source_branch = source_branch
-        super().__init__(message)
+        super().__init__(message, is_retryable=True)
 
 
 def existing_mr_not_reusable_comment(error: ExistingRebuildMrNotReusableError) -> str:
@@ -89,7 +89,7 @@ def existing_mr_not_reusable_comment(error: ExistingRebuildMrNotReusableError) -
     )
 
 
-class AmbiguousRebuildMrsError(RuntimeError):
+class AmbiguousRebuildMrsError(FrameworkError):
     """Multiple open rebuild MRs exist for the same package and branch.
 
     Picking one silently could push rebuild commits to the wrong branch or
@@ -100,10 +100,10 @@ class AmbiguousRebuildMrsError(RuntimeError):
 
     def __init__(self, message: str, *, mrs: list[dict[str, str]]):
         self.mrs = mrs
-        super().__init__(message)
+        super().__init__(message, is_retryable=False)
 
 
-class RebuildMrLookupError(RuntimeError):
+class RebuildMrLookupError(FrameworkError):
     """The lookup for existing open rebuild MRs failed.
 
     Retriable: the task is re-queued and the lookup re-run (transient
@@ -112,6 +112,9 @@ class RebuildMrLookupError(RuntimeError):
     of proceeding without the duplicate-MR check (which could open a
     duplicate MR or push to a branch that cannot be checked out later).
     """
+
+    def __init__(self, message: str):
+        super().__init__(message, is_retryable=True)
 
 
 def rebuild_mr_lookup_failed_comment(error: RebuildMrLookupError) -> str:
@@ -127,9 +130,7 @@ def rebuild_mr_lookup_failed_comment(error: RebuildMrLookupError) -> str:
 
 def ambiguous_rebuild_mrs_comment(error: AmbiguousRebuildMrsError) -> str:
     """Clarification-needed warning posted when multiple rebuild MRs are open."""
-    listing = "\n".join(
-        f"- {mr['url']} (branch `{mr['source_branch']}`)" for mr in error.mrs
-    )
+    listing = "\n".join(f"- {mr['url']} (branch `{mr['source_branch']}`)" for mr in error.mrs)
     return (
         "Ymir found multiple already-open rebuild MRs for this package and "
         "branch, so it cannot tell which one to extend:\n"
@@ -140,7 +141,7 @@ def ambiguous_rebuild_mrs_comment(error: AmbiguousRebuildMrsError) -> str:
     )
 
 
-class RebuildMrRewriteBlockedError(RuntimeError):
+class RebuildMrRewriteBlockedError(FrameworkError):
     """The open rebuild MR cannot be rewritten into one consolidated commit.
 
     Raised when the MR branch carries commits not created by Ymir (a
@@ -153,7 +154,7 @@ class RebuildMrRewriteBlockedError(RuntimeError):
     def __init__(self, message: str, *, mr_url: str, source_branch: str):
         self.mr_url = mr_url
         self.source_branch = source_branch
-        super().__init__(message)
+        super().__init__(message, is_retryable=False)
 
 
 def rebuild_mr_rewrite_blocked_comment(error: RebuildMrRewriteBlockedError) -> str:
@@ -177,16 +178,17 @@ async def _find_existing_rebuild_mr(state, gateway_tools) -> dict[str, str] | No
     to the wrong branch).
     """
     try:
+        fork_project_id = await tasks.resolve_gitlab_project_id(state.fork_url, gateway_tools)
         existing_mrs = await tasks.find_open_rebuild_mrs(
             package=state.package,
             dist_git_branch=state.dist_git_branch,
             available_tools=gateway_tools,
             dist_git_namespace=state.dist_git_namespace,
+            fork_project_id=fork_project_id,
         )
     except Exception as e:
         raise RebuildMrLookupError(
-            f"Could not look up existing rebuild MRs for {state.package} "
-            f"on {state.dist_git_branch}: {e}"
+            f"Could not look up existing rebuild MRs for {state.package} on {state.dist_git_branch}: {e}"
         ) from e
 
     if not existing_mrs:
@@ -195,29 +197,30 @@ async def _find_existing_rebuild_mr(state, gateway_tools) -> dict[str, str] | No
     if len(existing_mrs) > 1:
         raise AmbiguousRebuildMrsError(
             f"Found {len(existing_mrs)} open rebuild MRs for "
-            f"{state.package} on {state.dist_git_branch}: "
-            + ", ".join(mr["url"] for mr in existing_mrs),
+            f"{state.package} on {state.dist_git_branch}: " + ", ".join(mr["url"] for mr in existing_mrs),
             mrs=existing_mrs,
         )
 
     return existing_mrs[0]
 
 
-async def _checkout_mr_branch_for_rewrite(
-    existing: dict[str, str], state, gateway_tools
-) -> str:
+async def _checkout_mr_branch_for_rewrite(existing: dict[str, str], state, gateway_tools) -> str:
     """Check out the MR branch, verify it can be safely rewritten, and reset it.
 
-    The branch is fetched from the shared fork, inspected (every commit must
-    carry the Ymir marker — the MR footer invites maintainers to push to the
-    branch, and a history rewrite would discard their work), then reset to
-    its merge-base with the dist-git branch so the normal flow regenerates a
-    single consolidated rebuild commit.
+    The branch is fetched from the shared fork and its head compared with
+    the MR's recorded head SHA (a mismatch means the MR originates in a
+    different fork, or the branch changed since the listing). Its commits
+    are inspected (every one must carry the Ymir marker — the MR footer
+    invites maintainers to push to the branch, and a history rewrite would
+    discard their work), then the branch is reset to the current dist-git
+    branch tip so the normal flow regenerates a single consolidated rebuild
+    commit on top of the latest target state.
 
-    Returns the merge-base the branch was reset to. Raises
-    ExistingRebuildMrNotReusableError when the branch cannot be fetched or
-    inspected, and RebuildMrRewriteBlockedError when it carries commits not
-    created by Ymir.
+    Returns the fetched remote head SHA, for the push lease. Raises
+    ExistingRebuildMrNotReusableError when the branch cannot be fetched,
+    does not match the MR, or cannot be inspected, and
+    RebuildMrRewriteBlockedError when it carries commits not created by
+    Ymir.
     """
     try:
         await tasks.checkout_existing_mr_branch(
@@ -226,26 +229,50 @@ async def _checkout_mr_branch_for_rewrite(
             source_branch=existing["source_branch"],
             available_tools=gateway_tools,
         )
+        fetched_head = await tasks.head_sha(state.local_clone)
     except Exception as e:
         # A duplicate MR must not be opened just because the existing one
         # could not be checked out — fail retriable and fall back to a
         # clarification warning, never to a silent duplicate.
         raise ExistingRebuildMrNotReusableError(
-            f"Could not check out existing MR branch "
-            f"{existing['source_branch']}: {e}",
+            f"Could not check out existing MR branch {existing['source_branch']}: {e}",
             mr_url=existing["url"],
             source_branch=existing["source_branch"],
         ) from e
 
+    mr_sha = existing.get("sha")
+    if not mr_sha:
+        # Without the MR's head SHA the branch cannot be verified against
+        # the MR (e.g. a gateway listing that does not report it) — fail
+        # safe instead of rewriting an unverified branch.
+        raise ExistingRebuildMrNotReusableError(
+            f"The listing for existing MR {existing['url']} did not report "
+            "a head SHA; its branch cannot be verified",
+            mr_url=existing["url"],
+            source_branch=existing["source_branch"],
+        )
+
+    if fetched_head != mr_sha:
+        # The branch fetched from the shared fork is not the MR's branch:
+        # either the MR comes from a different fork (a name collision), or
+        # the branch was updated between listing and fetch. Retriable — a
+        # retry re-lists the MR and re-fetches the matching head.
+        raise ExistingRebuildMrNotReusableError(
+            f"The branch fetched from the shared fork for existing MR "
+            f"{existing['url']} (head {fetched_head[:12]}) does not match "
+            f"the MR head ({mr_sha[:12]})",
+            mr_url=existing["url"],
+            source_branch=existing["source_branch"],
+        )
+
     try:
-        base, mr_commits = await tasks.rebuild_mr_branch_commits(
+        _base, mr_commits = await tasks.rebuild_mr_branch_commits(
             local_clone=state.local_clone,
             dist_git_branch=state.dist_git_branch,
         )
     except Exception as e:
         raise ExistingRebuildMrNotReusableError(
-            f"Could not inspect the commits of existing MR branch "
-            f"{existing['source_branch']}: {e}",
+            f"Could not inspect the commits of existing MR branch {existing['source_branch']}: {e}",
             mr_url=existing["url"],
             source_branch=existing["source_branch"],
         ) from e
@@ -260,8 +287,11 @@ async def _checkout_mr_branch_for_rewrite(
                 source_branch=existing["source_branch"],
             )
 
-    await tasks.reset_branch_to(state.local_clone, base)
-    return base
+    # Reset to the current dist-git branch tip (not the historical
+    # merge-base): the regenerated commit must sit on the latest target
+    # state, exactly like the non-reuse flow.
+    await tasks.reset_branch_to(state.local_clone, state.dist_git_branch)
+    return fetched_head
 
 
 def _fold_mr_issues_into_rebuild(existing: dict[str, str], state) -> list[str]:
@@ -273,6 +303,7 @@ def _fold_mr_issues_into_rebuild(existing: dict[str, str], state) -> list[str]:
     old_issues = MrDescription.parse(existing["description"]).issues
     known = {
         state.jira_issue,
+        state.dependency_issue,
         *(item.issue_key for item in state.consolidated_issues),
     }
     state.consolidated_issues.extend(
@@ -322,6 +353,10 @@ async def main() -> None:
         consolidation_summary: str | None = Field(default=None)
         side_tag: str | None = Field(default=None)
         existing_mr: dict[str, str] | None = Field(default=None)
+        existing_mr_head_sha: str | None = Field(
+            default=None,
+            description="Remote head of the reused MR branch, recorded for the push lease",
+        )
 
     async def run_workflow(
         package,
@@ -407,14 +442,17 @@ async def main() -> None:
                 if existing is None:
                     return "update_release"
 
-                # A rerun of the same issue reuses its own MR via the
-                # open_merge_request 409 path; nothing to do here.
-                if existing["source_branch"] == state.update_branch:
-                    return "update_release"
-
-                await _checkout_mr_branch_for_rewrite(existing, state, gateway_tools)
+                # Both a fresh reuse and a rerun of the issue that owns the
+                # MR go through the same verification and rewrite: the
+                # branch is fetched from the shared fork, its head is
+                # checked against the MR's recorded head SHA, its commits
+                # are verified to be Ymir's, and it is reset to the dist-git
+                # tip. The previously folded issues are folded again so
+                # they survive the regenerated commit and description.
+                fetched_head = await _checkout_mr_branch_for_rewrite(existing, state, gateway_tools)
 
                 state.existing_mr = existing
+                state.existing_mr_head_sha = fetched_head
                 state.update_branch = existing["source_branch"]
                 old_issues = _fold_mr_issues_into_rebuild(existing, state)
 
@@ -643,6 +681,7 @@ async def main() -> None:
                         available_tools=gateway_tools,
                         commit_only=dry_run,
                         allow_empty=is_empty_commit,
+                        lease_sha=state.existing_mr_head_sha,
                         labels=["ymir_rebuild"]
                         + (
                             [ZSTREAM_TARGET_LABEL]
@@ -950,7 +989,16 @@ async def main() -> None:
                         redis,
                         f"{rebuild_data.package}:{dist_git_branch}",
                         prefix="lock:rebuild-package:",
-                    ):
+                    ) as lock_acquired:
+                        if not lock_acquired:
+                            # Without ownership of the package/branch lock,
+                            # proceeding could open a duplicate MR — requeue
+                            # instead (the lock is held or Redis is down).
+                            raise RuntimeError(
+                                "Could not acquire the rebuild lock for "
+                                f"{rebuild_data.package}:{dist_git_branch} "
+                                "(busy or Redis unreachable); requeueing"
+                            )
                         state = await run_workflow(
                             package=rebuild_data.package,
                             dist_git_branch=dist_git_branch,
@@ -985,9 +1033,7 @@ async def main() -> None:
                     retryable=False,
                 )
             except RebuildMrLookupError as e:
-                logger.warning(
-                    f"Existing rebuild MR lookup failed for {rebuild_data.jira_issue}: {e}"
-                )
+                logger.warning(f"Existing rebuild MR lookup failed for {rebuild_data.jira_issue}: {e}")
                 return await retry(
                     task,
                     ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),
@@ -995,9 +1041,7 @@ async def main() -> None:
                     retryable=True,
                 )
             except AmbiguousRebuildMrsError as e:
-                logger.warning(
-                    f"Multiple open rebuild MRs for {rebuild_data.jira_issue}: {e}"
-                )
+                logger.warning(f"Multiple open rebuild MRs for {rebuild_data.jira_issue}: {e}")
                 return await retry(
                     task,
                     ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),
@@ -1005,9 +1049,7 @@ async def main() -> None:
                     retryable=False,
                 )
             except RebuildMrRewriteBlockedError as e:
-                logger.warning(
-                    f"Existing rebuild MR cannot be rewritten for {rebuild_data.jira_issue}: {e}"
-                )
+                logger.warning(f"Existing rebuild MR cannot be rewritten for {rebuild_data.jira_issue}: {e}")
                 return await retry(
                     task,
                     ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),
@@ -1015,9 +1057,7 @@ async def main() -> None:
                     retryable=False,
                 )
             except ExistingRebuildMrNotReusableError as e:
-                logger.warning(
-                    f"Existing rebuild MR not reusable for {rebuild_data.jira_issue}: {e}"
-                )
+                logger.warning(f"Existing rebuild MR not reusable for {rebuild_data.jira_issue}: {e}")
                 return await retry(
                     task,
                     ErrorData(details=str(e), jira_issue=rebuild_data.jira_issue),

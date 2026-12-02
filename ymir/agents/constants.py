@@ -111,13 +111,42 @@ def format_zstream_branch_note(note: str | None, warning: str | None = None) -> 
 # split that footer back off an existing MR body. Keep in sync with the footer
 # built by mr_description_footer().
 MR_FOOTER_MARKER = "> **⚠️ AI-Generated MR**"
-_MR_FOOTER_RE = re.compile(
-    r"\n---\s*\n(?=" + re.escape(MR_FOOTER_MARKER) + r")"
-)
+_MR_FOOTER_RE = re.compile(r"\n---\s*\n(?=" + re.escape(MR_FOOTER_MARKER) + r")")
 
-# Issue keys referenced anywhere in an MR body (used to rebuild the footer's
-# trace links when an existing description is extended).
-_JIRA_ISSUE_KEY_RE = re.compile(r"\bRHEL-\d+\b")
+# Issue keys explicitly identified as resolved in an MR description: Ymir
+# emits them as browse links ("Jira: [KEY](url)" or the "### Resolved Jira
+# Issues" list built by format_jira_links_for_mr). Free-text mentions,
+# plain dependency-issue lines, and links appearing anywhere else in the
+# description (triage/consolidation prose, maintainer-added text) must not
+# match: only the exact generated resolved-issue markers count.
+#
+# The path is derived from the same URL template the emitter uses, so the
+# two cannot drift apart (the host is left flexible: older MRs may carry a
+# different Jira host). The round-trip test below fails if the emitted
+# shape changes.
+_BROWSE_PATH = "/" + JIRA_BROWSE_URL.split("://", 1)[1].split("/", 1)[1]
+_PATH_PREFIX, _, _PATH_SUFFIX = re.escape(_BROWSE_PATH).partition(re.escape("{issue}"))
+_JIRA_MR_LINK = r"\[(RHEL-\d+)\]\([^)\s]*?" + _PATH_PREFIX + r"\1" + _PATH_SUFFIX + r"\)"
+# The single-issue form: a standalone "Jira: [KEY](url)" line.
+_JIRA_MR_LINE_RE = re.compile(r"^Jira: " + _JIRA_MR_LINK + r"\s*$", re.MULTILINE)
+# The multi-issue form: the "### Resolved Jira Issues" list section. The
+# section match is deliberately loose (any markdown list of links); the
+# strict link pattern — with its text/URL backreference — is applied to the
+# extracted section body in a second pass, because a backreference cannot
+# be nested inside another capture group.
+_JIRA_MR_SECTION_RE = re.compile(
+    r"^### Resolved Jira Issues\s*\n((?:^[ \t]*- \[[^\]]+\]\([^)]+\)[ \t]*\n?)+)",
+    re.MULTILINE,
+)
+_JIRA_MR_LINK_KEY_RE = re.compile(_JIRA_MR_LINK)
+
+
+def _resolved_issue_keys(text: str) -> list[str]:
+    """Extract the issue keys from the generated resolved-issue markers only."""
+    keys = [match.group(1) for match in _JIRA_MR_LINE_RE.finditer(text)]
+    for section in _JIRA_MR_SECTION_RE.finditer(text):
+        keys.extend(key for key in _JIRA_MR_LINK_KEY_RE.findall(section.group(1)))
+    return list(dict.fromkeys(keys))
 
 
 def strip_mr_footer(text: str) -> str:
@@ -217,9 +246,16 @@ class MrDescription:
 
     @classmethod
     def parse(cls, raw: str) -> "MrDescription":
-        """Split an existing MR description into body and referenced issues."""
+        """Split an existing MR description into body and resolved issues.
+
+        Only the generated resolved-issue markers (the standalone
+        ``Jira: [KEY](url)`` line and the ``### Resolved Jira Issues`` list
+        built by ``format_jira_links_for_mr``) are extracted; dependency
+        issues, free-text mentions, and links elsewhere in the description
+        are ignored.
+        """
         raw = raw or ""
-        return cls(strip_mr_footer(raw), list(dict.fromkeys(_JIRA_ISSUE_KEY_RE.findall(raw))))
+        return cls(strip_mr_footer(raw), _resolved_issue_keys(raw))
 
     def extend(self, additions: str, new_issues: list[str]) -> None:
         """Append new sections and merge their issue keys, preserving order."""

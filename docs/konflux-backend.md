@@ -117,9 +117,9 @@ that do not build need this because the gateway validates the token at startup.
 `make konflux-token` runs `scripts/refresh-konflux-token.sh`, which verifies you
 are logged in to the gateway cluster, then decodes
 `secret/konflux-bot-0-token` (namespace `jotnar-ymir--jotnar-ymir`) into
-`.secrets/konflux/token` (mode 0600). If Compose's `:U` mount changed the file's
-host ownership, the script uses `podman unshare` to update the same file without
-changing ownership. The next build picks it up. The delivered
+`.secrets/konflux/token` (mode 0600). The gateway's read-only mount preserves
+host ownership. If an older Compose setup changed ownership, the script can
+still refresh that inode via `podman unshare`. The next build picks it up. The delivered
 token is rotated roughly every 12h, so re-run the command whenever a build
 starts returning 401. Logins through the cluster's direct API address
 (`https://10.5.229.33:6443`) are also accepted. Override the defaults with

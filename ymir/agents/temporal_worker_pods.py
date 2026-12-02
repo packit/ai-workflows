@@ -39,13 +39,6 @@ GATEWAY_MOUNTS = {
     "/home/mcp/rhel-config.json",
     "/home/mcp/konflux-token",
 }
-CHOWN_MOUNTS = {
-    "/home/beeai/rhel-config.json",
-    "/home/beeai/jotnar-vertex-dev.json",
-    "/home/mcp/keytab",
-    "/home/mcp/rhel-config.json",
-    "/home/mcp/konflux-token",
-}
 
 
 @dataclass(frozen=True)
@@ -139,12 +132,14 @@ class PodmanPodProvisioner:
         suite: str,
         config: WorkerPodConfig,
         *,
+        rootless: bool = True,
         dry_run_only: bool = False,
     ):
         self.command = command
         self.network = network
         self.worker = worker
         self.gateway = gateway
+        self.userns_mode = "keep-id:uid=1000,gid=1000" if rootless else "host"
         self.address = address
         self.namespace = namespace
         self.suite = suite
@@ -189,15 +184,18 @@ class PodmanPodProvisioner:
             raise ContainerCommandError(f"Expected one running {gateway_service} service in {project}")
         (gateway_id,) = gateway_ids
         _, raw = await _command(*command, "container", "inspect", gateway_id)
+        gateway = json.loads(raw)[0]
+        _, rootless = await _command(*command, "info", "--format", "{{.Host.Security.Rootless}}")
         return cls(
             command,
             network,
             worker,
-            json.loads(raw)[0],
+            gateway,
             endpoint,
             namespace,
             worker["Name"].lstrip("/"),
             config,
+            rootless=json.loads(rootless),
             dry_run_only=dry_run_only,
         )
 
@@ -239,6 +237,8 @@ class PodmanPodProvisioner:
                 slot,
                 "--network",
                 self.network,
+                "--userns",
+                self.userns_mode,
                 "--label",
                 f"{self.config.execution_label}={pod.name}",
                 "--label",
@@ -278,10 +278,7 @@ class PodmanPodProvisioner:
             target = entry["Destination"]
             if target in mounts:
                 mode = "rw" if not self.dry_run_only and entry.get("RW") else "ro"
-                options = f"{mode},z"
-                if target in CHOWN_MOUNTS:
-                    options += ",U"
-                args.extend(("-v", f"{entry['Source']}:{target}:{options}"))
+                args.extend(("-v", f"{entry['Source']}:{target}:{mode},z"))
         # The remote CLI reads the env file on the controller. Keep credentials
         # out of OS command arguments and never mount the controller socket.
         with tempfile.NamedTemporaryFile(mode="w") as env_file:

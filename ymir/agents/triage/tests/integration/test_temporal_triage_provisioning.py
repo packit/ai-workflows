@@ -30,6 +30,51 @@ POD_TEMPLATE = Path("openshift/templates/temporal-worker-pod.yml")
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("rootless", "userns_mode"), [(True, "keep-id:uid=1000,gid=1000"), (False, "host")])
+async def test_podman_preserves_host_ownership_of_secret_binds(rootless, userns_mode):
+    provisioner = PodmanPodProvisioner(
+        ("podman-remote",),
+        "network",
+        {},
+        {},
+        "temporal:7233",
+        "testing",
+        "controller",
+        TRIAGE_WORKER_POD,
+        rootless=rootless,
+    )
+    provisioner.slots = ["slot"]
+    pod = WorkerPod("ymir-triage-fixture", "RHEL-987654", True)
+    target = "/home/mcp/keytab"
+    template = {
+        "Config": {"Env": []},
+        "Image": "gateway",
+        "Mounts": [{"Destination": target, "Source": "/fixtures/keytab", "RW": False}],
+    }
+    commands = []
+
+    async def inspect(resource, _name):
+        if resource == "pod" and commands:
+            return {"Labels": {TRIAGE_WORKER_POD.execution_label: pod.name}}
+        return None
+
+    async def run(*args, **_kwargs):
+        commands.append(args)
+        return 0, ""
+
+    flexmock(provisioner).should_receive("_inspect").replace_with(inspect)
+    flexmock(provisioner).should_receive("_run").replace_with(run)
+    assert await provisioner._slot(pod) == "slot"
+    await provisioner._container(pod, "slot", "gateway", template, {target}, {}, ("python",))
+
+    create, start = commands
+    assert create[:2] == ("pod", "create")
+    assert create[create.index("--userns") + 1] == userns_mode
+    bindings = [start[index + 1] for index, arg in enumerate(start) if arg == "-v"]
+    assert bindings == [f"{pod.name}:/git-repos:U,z", f"/fixtures/keytab:{target}:ro,z"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("dry_run_only", "dry_run"), [(False, False), (False, True), (True, True)])
 async def test_podman_pod_passes_request_mode_to_both_containers(dry_run_only, dry_run):
     provisioner = PodmanPodProvisioner(

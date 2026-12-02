@@ -172,8 +172,8 @@ These labels are applied to GitLab merge requests (not Jira issues):
 **Sustaining bucket.** Deployments running with `SUSTAINING=true` (the
 sustaining Jotnar pool) use a parallel family of the input queues —
 `triage_queue_sustaining`, `{rebase,backport,rebuild}_queue_{c9s,c10s}_sustaining`
-and their `_todo` priority twins — with the same triggers, labels and
-transitions. The bucket is a property of the deployment and of the queue the
+and their `_todo` priority twins, plus the `triage_queue_delayed_sustaining`
+ZSET for delayed retries — with the same triggers, labels and transitions. The bucket is a property of the deployment and of the queue the
 task came from, not of the issue: the fetcher routes sustaining issues into
 these lists, the sustaining agents consume them, and retries replay onto the
 source queue.
@@ -253,14 +253,16 @@ JQL no longer restricts `ymir_todo` / `ymir_todo_triage` by assignee — the fet
 
 **Last Updated:** 2026-07-21
 
-Transient triage failures are scheduled in `triage_queue_delayed` after the issue
-lock is released. Brew and Jira verification retries wait 60 seconds per attempt;
+Transient triage failures are scheduled in the deployment's delayed ZSET
+(`triage_queue_delayed`, or `triage_queue_delayed_sustaining` in the sustaining
+bucket) after the issue lock is released. Brew and Jira verification retries wait 60 seconds per attempt;
 failed in-progress label writes wait 60 seconds. Queue polling promotes due tasks
 atomically, retaining their attempt count and user-triggered priority, so backoff
 leaves worker slots free for other issues.
 
-Queue-depth throttling counts `triage_queue`, `triage_queue_todo`, and the
-`triage_queue_delayed` ZSET. Delayed retries therefore reserve backlog capacity
+Queue-depth throttling counts the deployment's `triage_queue`,
+`triage_queue_todo`, and delayed ZSET (`triage_queue_delayed` or
+`triage_queue_delayed_sustaining`). Delayed retries therefore reserve backlog capacity
 before promotion and cannot cause the configured threshold to be exceeded by a
 full delayed batch. The three depths are read in one Redis Lua invocation so a
 concurrent delayed-task promotion cannot be omitted between separate reads.

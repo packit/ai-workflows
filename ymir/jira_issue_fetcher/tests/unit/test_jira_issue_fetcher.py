@@ -268,6 +268,8 @@ async def test_get_existing_issue_keys(fetcher, mock_redis_context):
     for queue in RedisQueues.all_queues() - {
         RedisQueues.TRIAGE_QUEUE.value,
         RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
     }:
         if queue == RedisQueues.TRIAGE_QUEUE.value:
             mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
@@ -318,6 +320,8 @@ async def test_get_existing_issue_keys_includes_reproducer_queues(fetcher, mock_
     for queue in RedisQueues.all_queues() - {
         RedisQueues.TRIAGE_QUEUE.value,
         RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
         RedisQueues.REPRODUCER_QUEUE.value,
         RedisQueues.REPRODUCER_QUEUE_TODO.value,
     }:
@@ -357,6 +361,8 @@ async def test_get_existing_issue_keys_handles_error_list_entry_wrapper(fetcher,
     for queue in RedisQueues.all_queues() - {
         RedisQueues.TRIAGE_QUEUE.value,
         RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
     }:
         if queue == RedisQueues.ERROR_LIST.value:
             mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
@@ -1027,6 +1033,8 @@ async def test_run_full_workflow_with_labeled_issues(fetcher, mock_redis_context
     for queue in RedisQueues.all_queues() - {
         RedisQueues.TRIAGE_QUEUE.value,
         RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
     }:
         if queue not in seeded_queues:
             mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
@@ -2177,6 +2185,8 @@ async def test_get_existing_issue_keys_includes_delayed_queues(fetcher, mock_red
     for queue in RedisQueues.all_queues() - {
         RedisQueues.TRIAGE_QUEUE.value,
         RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
     }:
         mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
             create_async_mock_return_value([])
@@ -2224,6 +2234,8 @@ async def test_get_existing_issue_keys_skips_invalid_delayed_metadata(fetcher, m
     for queue in RedisQueues.all_queues() - {
         RedisQueues.TRIAGE_QUEUE.value,
         RedisQueues.TRIAGE_QUEUE_TODO.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+        RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
     }:
         mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
             create_async_mock_return_value([])

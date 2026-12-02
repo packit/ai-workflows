@@ -573,6 +573,10 @@ pod restarts. The Temporal namespace retains closed workflow history for
 seven days. Jira and GitLab remain the durable records for recovery after
 cluster loss.
 
+The Temporal PostgreSQL image is pinned by digest in
+`imagestream-temporal.yml`. Update the digest as part of a deliberate
+database upgrade and validate the new image against the existing data.
+
 Each deploy runs a one-shot `triage-coordination-recovery` Job after the
 controller becomes ready. It resubmits orphaned waiting issues from Jira and
 prints any handoffs that need inspection in Jira and GitLab. Ordinary worker

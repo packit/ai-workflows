@@ -17,4 +17,4 @@ spec:
     - name: postgres
       from:
         kind: DockerImage
-        name: quay.io/sclorg/postgresql-16-c9s
+        name: quay.io/sclorg/postgresql-16-c9s@sha256:27d531a159e624baeb8efe44d41f676cbe36ea3d4e409ef0934a431fb120dbc6

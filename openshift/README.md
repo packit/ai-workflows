@@ -220,6 +220,37 @@ Agents are deployed in the `jotnar-ymir--jotnar-ymir` project.
   directly bypasses revision review, confirmation, changelog generation, and
   tag creation.
 
+  The manifests reference images through local imagestream names (for example
+  `mr-cleanup:prod`). The cluster resolves such short names to digest-pinned
+  references only while an object is created or its image field changes; a
+  short name stored in a workload spec is never resolved again and its pods
+  fail with `ImagePullBackOff`. Two safeguards in `deploy-oc.sh` cover this:
+  `import_image` waits until every tag of a freshly applied image stream
+  references a digest of the requested tag generation and is still pullable
+  from the source registry before the following workload manifests are
+  applied, and after all manifests are applied the script verifies that every CronJob,
+  Deployment, StatefulSet, and DaemonSet in the namespace (not only the ones
+  from this repository) carries a fully-qualified image — the deployment
+  fails loudly otherwise.
+
+  Workloads without an `image.openshift.io/triggers` annotation (only a few
+  Deployments have one) keep the digest pinned at deploy time until the next
+  deploy re-resolves it; they do not follow later imagestream imports. To
+  verify a CronJob on the cluster, use its manual run target (for example
+  `make run-mr-cleanup` from `openshift/`): the created Job runs the image
+  stored in the CronJob spec, exactly like a scheduled run. Note that
+  `make run-mr-cleanup` from the repository root runs the container locally
+  via compose instead and never touches the cluster.
+
+  If the final image check fails, re-create the affected object so that
+  admission resolves the short name again — re-applying an unchanged manifest
+  is not enough because the image field does not change:
+
+  ```bash
+  oc delete cronjob mr-cleanup -n jotnar-ymir--jotnar-ymir
+  oc apply -f openshift/cronjob-mr-cleanup.yml -n jotnar-ymir--jotnar-ymir
+  ```
+
   Requirements:
 
   - Python 3.13, Git, and `make`; deployment also requires `oc` logged in to

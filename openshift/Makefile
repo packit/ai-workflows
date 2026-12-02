@@ -239,6 +239,11 @@ print(json.dumps({ \
 	oc exec deployment/valkey -- valkey-cli --tls --cert /tls/tls.crt --key /tls/tls.key --cacert /etc/pki/service-ca/service-ca.crt LPUSH $$queue "$$payload" && \
 	echo "✓ Pushed to $$queue. View with: make show-reproducer-queue"
 
+run-mr-cleanup:
+	oc delete job mr-cleanup-manual --ignore-not-found
+	oc create job mr-cleanup-manual --from=cronjob/mr-cleanup
+	@echo "Follow the run with: oc logs -f job/mr-cleanup-manual"
+
 run-sweep-dependency:
 	oc delete job sweep-dependency-manual --ignore-not-found
 	oc create job sweep-dependency-manual --from=cronjob/sweep-dependency
@@ -268,6 +273,7 @@ unsuspend-sweeps:
 	oc patch cronjob sweep-no-patch --type merge -p '{"spec":{"suspend":false}}'
 
 .PHONY: deploy changelog run-jira-issue-fetcher run-jira-issue-fetcher-todo \
+	run-mr-cleanup \
 	suspend-jira-issue-fetcher unsuspend-jira-issue-fetcher \
 	suspend-jira-issue-fetcher-todo unsuspend-jira-issue-fetcher-todo \
 	suspend-jira-issue-fetcher-sustaining unsuspend-jira-issue-fetcher-sustaining \

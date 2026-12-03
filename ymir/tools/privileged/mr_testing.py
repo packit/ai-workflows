@@ -1293,7 +1293,7 @@ def _cve_status_is_pass(status: str) -> bool:
     return s == "✅" or "pass" in s
 
 
-_CVE_VERDICT_EMOJI_UNICODE = {"verified": "✅", "inconclusive": "⚠️", "not fixed": "❌"}
+_CVE_VERDICT_EMOJI_UNICODE = {"verified": "✅", "inconclusive": "⚠️", "fixed only": "⚠️", "not fixed": "❌"}
 _CVE_VERDICT_DESCRIPTION = {
     "verified": (
         "fails on the unfixed build and passes on the fixed build -- the fix resolves the vulnerability"
@@ -1302,19 +1302,31 @@ _CVE_VERDICT_DESCRIPTION = {
         "passes on both the unfixed and fixed builds -- cannot confirm the vulnerability reproduces "
         "without the fix"
     ),
+    "fixed only": (
+        "passes on the fixed build; the unfixed build has no recorded result for this test, so the "
+        "reproduction is not confirmed"
+    ),
     "not fixed": "still fails on the fixed build",
 }
+
+
+def _status_is_unrecorded(status: str) -> bool:
+    """True when the test has no recorded result on that build (the test did not run, or Testing Farm
+    reported nothing). Such a status is not a failure, so it never counts as reproducing the issue."""
+    s = (status or "").strip().lower()
+    return s in ("", "unknown") or "unknown" in s or "❓" in s
 
 
 def _cve_verdict(unfixed_status: str, fixed_status: str) -> str:
     """Verdict for one architecture's before/after CVE test result. A
     fixed-build failure always means "not fixed", regardless of the
-    unfixed build's own result."""
+    unfixed build's own result. Without a recorded unfixed result, only the fixed build counts."""
     fixed_pass = _cve_status_is_pass(fixed_status)
-    unfixed_pass = _cve_status_is_pass(unfixed_status)
     if not fixed_pass:
         return "not fixed"
-    return "inconclusive" if unfixed_pass else "verified"
+    if _status_is_unrecorded(unfixed_status):
+        return "fixed only"
+    return "inconclusive" if _cve_status_is_pass(unfixed_status) else "verified"
 
 
 def _group_archs_by_verdict(verdicts: dict[str, str]) -> dict[str, list[str]]:
@@ -1363,7 +1375,11 @@ def _format_cve_verification_markdown(
             verdict = _cve_verdict(unfixed_status, fixed_status)
             verdicts[arch] = verdict
 
-            display_unfixed = _convert_emoji_markup(unfixed_status, target)
+            display_unfixed = (
+                "not recorded"
+                if _status_is_unrecorded(unfixed_status)
+                else _convert_emoji_markup(unfixed_status, target)
+            )
             display_fixed = _convert_emoji_markup(fixed_status, target)
             rows.append([arch, display_unfixed, display_fixed, f"{verdict_emoji[verdict]} {verdict}"])
 
@@ -1379,6 +1395,12 @@ def _format_cve_verification_markdown(
             closing_note = (
                 f"This confirms **{subject}** is fixed: {problem} on the unfixed build "
                 "and is resolved on the fixed build."
+            )
+        elif all(v in ("verified", "fixed only") for v in verdicts.values()):
+            unconfirmed = [arch for arch, v in verdicts.items() if v == "fixed only"]
+            closing_note = (
+                f"The fix for **{subject}** passes on the fixed build. The unfixed build has no recorded "
+                f"result for {', '.join(unconfirmed)}, so the reproduction is not confirmed there."
             )
         else:
             closing_note = (

@@ -1203,3 +1203,35 @@ def test_workflow_state_trace_excludes_full_comment_bodies_but_keeps_them_in_mem
     copied = state.model_copy(deep=True)
     assert copied.mr_comments[0]["body"] == "x" * 9000
     assert copied.note_body.startswith("**ANEWA:**")
+
+
+@pytest.mark.asyncio
+async def test_act_on_result_posts_separately_when_the_bots_note_cannot_be_updated(monkeypatch):
+    """anewa's note belongs to the OSCI bot; GitLab refuses edits from another account (403). The results
+    are then posted as their own comment, with no fold into the bot's note."""
+    result = MrTestingAnalystResult(
+        analyzed=True,
+        summary="done",
+        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew", note_id=42)],
+    )
+    overrides = {
+        "parse_mr_test_results": {
+            "nvr": "foo-1.0",
+            "results_by_arch": {"x86_64": {"overall_status": "✅ pass"}},
+            "unfixed_results_by_arch": {},
+            "note_id": 42,
+            "note_body": "**ANEWA:** done",
+            "report_portal_url": None,
+        }
+    }
+    forbidden = RuntimeError("GitlabUpdateError: 403: 403 Forbidden")
+
+    _, calls = await _run_with_result(
+        monkeypatch,
+        result,
+        parse_overrides=overrides,
+        raise_on={"update_merge_request_comment": forbidden},
+    )
+
+    added = [kwargs for name, kwargs in calls if name == "add_merge_request_comment"]
+    assert added and added[-1]["comment"] == "## Testing Farm Results\nnew"

@@ -861,13 +861,29 @@ async def run_mr_testing_analyst(
                             if state.note_body
                             else comment.body
                         )
-                        await run_tool(
-                            "update_merge_request_comment",
-                            available_tools=gateway_tools,
-                            merge_request_url=state.mr_url,
-                            note_id=comment.note_id,
-                            comment=body,
-                        )
+                        try:
+                            await run_tool(
+                                "update_merge_request_comment",
+                                available_tools=gateway_tools,
+                                merge_request_url=state.mr_url,
+                                note_id=comment.note_id,
+                                comment=body,
+                            )
+                        except Exception:
+                            # The note belongs to another account (the OSCI bot runs anewa), and GitLab only
+                            # lets its author edit it. Nothing was posted, so post the results separately.
+                            logger.warning(
+                                "Could not update note %s on %s, posting the results as a new comment",
+                                comment.note_id,
+                                state.mr_url,
+                                exc_info=True,
+                            )
+                            await run_tool(
+                                "add_merge_request_comment",
+                                available_tools=gateway_tools,
+                                merge_request_url=state.mr_url,
+                                comment=comment.body,
+                            )
                 elif comment.kind == "blocking":
                     tool_name = (
                         "add_merge_request_comment" if state.poc else "add_blocking_merge_request_comment"

@@ -169,6 +169,11 @@ call `format_mr_testing_comment` with `action: cve_verification_markdown` (`jira
 `journal_urls`, and `unfixed_results_by_arch` if available; `cve_id` only when the issue has
 a CVE). Without a CVE, the Jira key is the subject: the status keys are `cve_<JIRA-KEY>_status`
 instead of `cve_<CVE-ID>_status`, and the comment says "test" rather than "vulnerability".
+Unfixed-build results must be recorded results only. If Testing Farm shows `❓ unknown`, no
+result, or a plan that did not run the test, leave that architecture's key out of
+`unfixed_results_by_arch`: it means the unfixed test did not run, not that it failed. Only
+the fixed build's results then count. A plan-level fail count does not show which CVE's test
+failed: map each CVE to its own testcase result, never one failure to every CVE on the plan.
 using the real component/plan/test path you detected -- never guess a
 `/Security/{cve_id}` convention.{% if gating %} `architectures`/`results_by_arch`
 are the job-keyed structures from Step 1, and `plan_name` is the gating test job

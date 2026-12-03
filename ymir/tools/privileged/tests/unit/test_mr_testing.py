@@ -908,3 +908,37 @@ def test_count_testsuite_results_reads_junit_child_elements_without_result_attri
     counts = count_testsuite_results(junit)
 
     assert counts["/plans/all"] == {"fail": 1, "error": 0, "pass": 1, "skip": 1}
+
+
+@pytest.mark.asyncio
+async def test_verification_does_not_treat_an_unrecorded_unfixed_result_as_a_failure():
+    """Testing Farm reported no result for the unfixed build: only the fixed build counts."""
+    out = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "cve_verification_markdown",
+            "cve_id": "CVE-2026-120650",
+            "jira_key": "RHEL-300000",
+            "architectures": ["x86_64"],
+            "results_by_arch": {"x86_64": {"cve_CVE-2026-120650_status": "✅ pass"}},
+            "unfixed_results_by_arch": {"x86_64": {"cve_CVE-2026-120650_status": "❓ unknown"}},
+            "component": "perl-CGI",
+            "plan_name": "/plans/general",
+            "test_path": "/Security/CVE-2026-120650",
+        }
+    )
+    comment = out.result
+
+    assert "not recorded" in comment
+    assert "fixed only" in comment
+    assert "reproduction is not confirmed" in comment
+    assert "This confirms" not in comment
+
+
+def test_cve_verdict_only_reads_recorded_results():
+    from ymir.tools.privileged.mr_testing import _cve_verdict
+
+    assert _cve_verdict("❌ fail", "✅ pass") == "verified"
+    assert _cve_verdict("✅ pass", "✅ pass") == "inconclusive"
+    assert _cve_verdict("❓ unknown", "✅ pass") == "fixed only"
+    assert _cve_verdict("", "✅ pass") == "fixed only"
+    assert _cve_verdict("❌ fail", "❌ fail") == "not fixed"

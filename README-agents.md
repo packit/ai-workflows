@@ -608,8 +608,11 @@ walks every page within a bounded search. The coordinator requests missing
 triage for owned siblings through the regular triage workflow. Each sibling
 goes through the same CVE eligibility check before any model call. The
 coordinator waits on a Temporal timer between reads and wakes early when
-another triage result arrives. The existing rebuild buildroot check
-runs on the shared control worker for coordinated rebuilds.
+another triage result arrives. After 20 minutes from the start of coordination,
+the sibling barrier expires and the coordinator proceeds with the findings
+it has received. Compatible findings can still share a handoff. Any later
+finding can still be processed, and the coordinator continues checking
+rebuild dependencies before releasing the affected rebuilds.
 
 Use Temporal history and the `status` query to inspect coordination. The trace
 server excludes package-stream coordination spans, and each sibling triage

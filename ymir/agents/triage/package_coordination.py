@@ -35,6 +35,7 @@ from ymir.common.models import ConsolidatedIssue, RebaseData, RebuildData, Resol
 from ymir.common.version_utils import get_fix_version_variants
 
 WAIT_INTERVAL = timedelta(minutes=15)
+SIBLING_WINDOW = timedelta(minutes=20)
 WAITING = JiraLabels.TRIAGE_COORDINATION_WAITING.value
 _JIRA_FIELDS = ["labels", "status", "fixVersions", "updated"]
 _JIRA_RECORD = re.compile(r"\{code:json\}\s*(\{.*?\})\s*\{code\}", re.DOTALL)
@@ -133,12 +134,7 @@ async def _discover(
         else f"(component = {package} OR cf[10669] = {component})"
     )
 
-    fields = {"fields": ",".join(_JIRA_FIELDS)}
-    current = {}
-    for item in work:
-        issue = await jira_api_get(f"issue/{item.issue}", params=fields)
-        current[item.issue] = JiraMember.from_fields(item.issue, issue["fields"])
-
+    current = await _read_pending_members(work)
     own_keys = ", ".join(map(_jira_literal, sorted(set(current) | set(snapshot))))
     matches = await _search_members(
         f"project = RHEL AND (key in ({own_keys}) OR ({package_selector} "
@@ -146,6 +142,15 @@ async def _discover(
     )
     # Jira's search index can lag behind the waiting label we just wrote.
     return list(({member.issue: member for member in matches} | current).values())
+
+
+async def _read_pending_members(work: list[CoordinatedTriage]) -> dict[str, JiraMember]:
+    fields = {"fields": ",".join(_JIRA_FIELDS)}
+    current = {}
+    for item in work:
+        issue = await jira_api_get(f"issue/{item.issue}", params=fields)
+        current[item.issue] = JiraMember.from_fields(item.issue, issue["fields"])
+    return current
 
 
 async def _triage_findings(issue: str, account: str) -> list[dict]:
@@ -265,25 +270,45 @@ async def plan_package_stream(
     key: PackageStream, pending: list[CoordinatedTriage], snapshot: list[str]
 ) -> CoordinationPlan:
     members = await _discover(key, pending, snapshot)
-    by_key = {member.issue: member for member in members}
+    return await _plan_package_stream(key, pending, snapshot, {member.issue: member for member in members})
+
+
+@activity.defn
+async def plan_package_stream_after_sibling_window(
+    key: PackageStream, pending: list[CoordinatedTriage], snapshot: list[str]
+) -> CoordinationPlan:
+    return await _plan_package_stream(
+        key, pending, snapshot, await _read_pending_members(pending), wait_for_siblings=False
+    )
+
+
+async def _plan_package_stream(
+    key: PackageStream,
+    pending: list[CoordinatedTriage],
+    snapshot: list[str],
+    by_key: dict[str, JiraMember],
+    *,
+    wait_for_siblings: bool = True,
+) -> CoordinationPlan:
     target = stream_rank(key.version)
     if not snapshot:
         snapshot = sorted(
             member.issue
-            for member in members
+            for member in by_key.values()
             if any(stream_rank(version) == target for version in member.versions)
         )
+    siblings = snapshot if wait_for_siblings else []
     pending_keys = {item.issue for item in pending}
-    missing = [issue for issue in snapshot if issue not in by_key]
+    missing = [issue for issue in siblings if issue not in by_key]
     unregistered = [
         issue
-        for issue in snapshot
+        for issue in siblings
         if issue in by_key
         and WAITING in by_key[issue].labels
         and issue not in pending_keys
         and by_key[issue].status not in {"Closed", "Done"}
     ]
-    untriaged = [issue for issue in snapshot if issue in by_key and not by_key[issue].triaged]
+    untriaged = [issue for issue in siblings if issue in by_key and not by_key[issue].triaged]
     ready, blockers, stale = {}, {}, []
     for item in pending:
         current = by_key.get(item.issue)
@@ -372,6 +397,7 @@ class PackageStreamRun:
     key: PackageStream
     pending: list[CoordinatedTriage] = field(default_factory=list)
     snapshot: list[str] = field(default_factory=list)
+    sibling_deadline: float | None = None
 
 
 @workflow.defn
@@ -382,6 +408,7 @@ class PackageStreamWorkflow:
         self.snapshot = state.snapshot
         self.revision = 0
         self.blockers: dict[str, str] = {}
+        self.sibling_deadline = state.sibling_deadline
 
     @workflow.signal
     def reconcile(self, item: CoordinatedTriage) -> None:
@@ -390,20 +417,39 @@ class PackageStreamWorkflow:
 
     @workflow.query
     def status(self) -> dict:
-        return {"members": self.snapshot, "pending": sorted(self.pending), "blockers": self.blockers}
+        return {
+            "members": self.snapshot,
+            "pending": sorted(self.pending),
+            "blockers": self.blockers,
+            "sibling_deadline": self.sibling_deadline,
+        }
 
     @workflow.run
     async def run(self, state: PackageStreamRun) -> None:
         if workflow.info().workflow_id != state.key.workflow_id:
             raise ApplicationError("Expected the canonical package-stream workflow ID", non_retryable=True)
+        if self.sibling_deadline is None:
+            self.sibling_deadline = workflow.time() + SIBLING_WINDOW.total_seconds()
+        use_sibling_window = False
+        cycle = 0
         while self.pending:
+            cycle += 1
+            # A new cycle can activate the patch after replaying the old loop.
+            if not use_sibling_window:
+                use_sibling_window = workflow.patched(f"package-stream-sibling-window-v1/{cycle}")
+            window_open = workflow.time() < self.sibling_deadline
+            planner = plan_package_stream
+            if use_sibling_window and not window_open:
+                planner = plan_package_stream_after_sibling_window
             revision = self.revision
             planning = list(self.pending.values())
             try:
-                plan = await _run_activity(plan_package_stream, state.key, planning, self.snapshot)
+                plan = await _run_activity(planner, state.key, planning, self.snapshot)
                 self.snapshot = plan.members
                 self.blockers = plan.blockers
-                if plan.missing_triage:
+                if plan.missing_triage and (
+                    not use_sibling_window or workflow.time() < self.sibling_deadline
+                ):
                     await _run_activity(PackageStreamActivities.submit_sibling_triage, plan.missing_triage)
                 for item in planning:
                     if self.pending.get(item.issue) != item:
@@ -431,11 +477,19 @@ class PackageStreamWorkflow:
                 return
             if workflow.info().is_continue_as_new_suggested():
                 workflow.continue_as_new(
-                    PackageStreamRun(state.key, list(self.pending.values()), self.snapshot)
+                    PackageStreamRun(
+                        state.key, list(self.pending.values()), self.snapshot, self.sibling_deadline
+                    )
                 )
+            wait = WAIT_INTERVAL
+            if use_sibling_window and window_open:
+                remaining = self.sibling_deadline - workflow.time()
+                if remaining <= 0:
+                    continue
+                wait = min(wait, timedelta(seconds=remaining))
             with suppress(TimeoutError):
                 await workflow.wait_condition(
-                    lambda revision=revision: self.revision != revision, timeout=WAIT_INTERVAL
+                    lambda revision=revision: self.revision != revision, timeout=wait
                 )
 
 

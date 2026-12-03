@@ -23,6 +23,7 @@ from ymir.agents.temporal_worker_pods import (
     WorkerPodConfig,
 )
 from ymir.agents.triage import ingress as ingress
+from ymir.agents.triage import service
 from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
 from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD
 from ymir.agents.triage.publication import PublicationInputs
@@ -129,10 +130,10 @@ def test_openshift_triage_pod_manifest():
 
     worker, gateway = manifest["spec"]["containers"]
     assert worker["name"] == "worker" and gateway["name"] == "gateway"
-    assert worker["resources"]["requests"]["memory"] == "1536Mi"
-    assert worker["resources"]["limits"]["memory"] == "3Gi"
-    assert gateway["resources"]["requests"]["memory"] == "512Mi"
-    assert gateway["resources"]["limits"]["memory"] == "1Gi"
+    assert worker["resources"]["requests"]["memory"] == "2Gi"
+    assert worker["resources"]["limits"]["memory"] == "4Gi"
+    assert gateway["resources"]["requests"]["memory"] == "1Gi"
+    assert gateway["resources"]["limits"]["memory"] == "2Gi"
     for container in worker, gateway:
         assert {"name": "workspace", "mountPath": "/git-repos"} in container["volumeMounts"]
         assert {"name": "DRY_RUN", "value": "true"} in container["env"]
@@ -291,7 +292,8 @@ async def test_in_cluster_provisioner_deletes_only_the_observed_pod_uid():
 
 
 @pytest.mark.asyncio
-async def test_openshift_provisioner_waits_for_one_of_four_live_pods(monkeypatch):
+@pytest.mark.parametrize(("configured_limit", "limit"), [(None, 2), ("4", 4)])
+async def test_openshift_provisioner_waits_for_a_live_pod_slot(monkeypatch, configured_limit, limit):
     class API:
         def __init__(self):
             self.pods = {}
@@ -319,25 +321,42 @@ async def test_openshift_provisioner_waits_for_one_of_four_live_pods(monkeypatch
         yield "held"
 
     monkeypatch.setenv("REDIS_URL", "redis://fixture")
+    if configured_limit is None:
+        monkeypatch.delenv("YMIR_TRIAGE_MAX_ACTIVE_PODS", raising=False)
+    else:
+        monkeypatch.setenv("YMIR_TRIAGE_MAX_ACTIVE_PODS", configured_limit)
     flexmock(temporal_worker_pods).should_receive("redis_client").replace_with(redis_client)
     flexmock(temporal_worker_pods).should_receive("issue_lock").replace_with(issue_lock)
 
     api = API()
     first, replacement = [
         OpenShiftPodProvisioner(
-            "testing", POD_TEMPLATE, "temporal:7233", "testing", TRIAGE_WORKER_POD, api=api, max_active_pods=4
+            "testing",
+            POD_TEMPLATE,
+            "temporal:7233",
+            "testing",
+            TRIAGE_WORKER_POD,
+            api=api,
+            max_active_pods=service._openshift_pod_limit(),
         )
         for _ in range(2)
     ]
-    pods = [WorkerPod(f"ymir-triage-{i}", f"RHEL-{i}", True) for i in range(1, 6)]
-    for pod in pods[:4]:
+    pods = [WorkerPod(f"ymir-triage-{i}", f"RHEL-{i}", True) for i in range(1, limit + 2)]
+    for pod in pods[:-1]:
         await first.create(pod)
-    with pytest.raises(ApplicationError, match="All 4 execution pod slots") as failure:
-        await replacement.create(pods[4])
+    with pytest.raises(ApplicationError, match=f"All {limit} execution pod slots") as failure:
+        await replacement.create(pods[-1])
     assert not failure.value.non_retryable and failure.value.next_retry_delay
     await replacement.create(pods[0])
-    assert len(api.pods) == 4
+    assert len(api.pods) == limit
 
     await replacement.delete(pods[0])
-    await replacement.create(pods[4])
+    await replacement.create(pods[-1])
     assert set(api.pods) == {pod.name for pod in pods[1:]}
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "2.5", ""])
+def test_invalid_openshift_pod_limit_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("YMIR_TRIAGE_MAX_ACTIVE_PODS", value)
+    with pytest.raises(ValueError, match="YMIR_TRIAGE_MAX_ACTIVE_PODS"):
+        service._openshift_pod_limit()

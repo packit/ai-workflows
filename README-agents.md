@@ -557,10 +557,12 @@ and gateway secret references. The worker module uses `serve_worker_pod` to
 connect to Temporal, prepare the workspace, and report readiness. The workflow
 registers its own Activities and uses `run_in_worker_pod` to provision,
 monitor, and clean up the pod.
-Each OpenShift triage pod requests 2 GiB of memory and has a 4 GiB combined
-limit. The worker requests 1,536 MiB with a 3 GiB limit, and the gateway
-requests 512 MiB with a 1 GiB limit.
-The OpenShift controller admits up to four active triage pods in its namespace.
+Each OpenShift triage pod requests 3 GiB of memory and has a 6 GiB combined
+limit. The worker requests 2 GiB with a 4 GiB limit, and the gateway requests
+1 GiB with a 2 GiB limit.
+The OpenShift controller admits up to two active triage pods in its namespace
+by default. Set `YMIR_TRIAGE_MAX_ACTIVE_PODS` to a positive integer in the
+`temporal-triage-env` ConfigMap and restart the controller to change the cap.
 Production and staging also share the cluster's quota for pods with an active
 deadline. Requests waiting for capacity retry through Temporal for up to three
 hours. The same three-hour provisioning deadline covers pod scheduling and

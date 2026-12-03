@@ -9,8 +9,19 @@ from pathlib import Path
 from ymir.agents.temporal_worker import connect_worker_client
 from ymir.agents.temporal_worker_pods import InClusterPodAPI, OpenShiftPodProvisioner, PodmanPodProvisioner
 from ymir.agents.triage.client import CONTROL_QUEUE
-from ymir.agents.triage.provisioning import TRIAGE_OPENSHIFT_POD_LIMIT, TRIAGE_WORKER_POD
+from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD
 from ymir.agents.triage.worker import create_triage_control_worker
+
+
+def _openshift_pod_limit() -> int:
+    setting = "YMIR_TRIAGE_MAX_ACTIVE_PODS"
+    try:
+        limit = int(os.getenv(setting, "2"))
+    except ValueError as error:
+        raise ValueError(f"{setting} must be a positive integer") from error
+    if limit <= 0:
+        raise ValueError(f"{setting} must be a positive integer")
+    return limit
 
 
 async def main() -> None:
@@ -36,7 +47,7 @@ async def main() -> None:
             client.namespace,
             TRIAGE_WORKER_POD,
             api=InClusterPodAPI(namespace),
-            max_active_pods=TRIAGE_OPENSHIFT_POD_LIMIT,
+            max_active_pods=_openshift_pod_limit(),
         )
 
     stop = asyncio.Event()

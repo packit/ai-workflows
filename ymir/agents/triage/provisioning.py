@@ -6,7 +6,6 @@ from temporalio import activity
 
 from ymir.agents.temporal_worker_pods import WorkerPod, WorkerPodActivities, WorkerPodConfig
 
-TRIAGE_OPENSHIFT_POD_LIMIT = 4
 TRIAGE_PROVISION_TIMEOUT = timedelta(hours=3)
 
 TRIAGE_WORKER_POD = WorkerPodConfig(

@@ -605,8 +605,10 @@ When a live triage run has a fix to hand off, it writes its finding and
 the shared `PackageStreamWorkflow`. The workflow exposes its finite sibling
 snapshot, pending issues, and blockers in the `status` query. Jira discovery
 walks every page within a bounded search. The coordinator requests missing
-triage for owned siblings. It waits on a Temporal timer between reads and wakes
-early when another triage result arrives. The existing rebuild buildroot check
+triage for owned siblings through the regular triage workflow. Each sibling
+goes through the same CVE eligibility check before any model call. The
+coordinator waits on a Temporal timer between reads and wakes early when
+another triage result arrives. The existing rebuild buildroot check
 runs on the shared control worker for coordinated rebuilds.
 
 Use Temporal history and the `status` query to inspect coordination. The trace

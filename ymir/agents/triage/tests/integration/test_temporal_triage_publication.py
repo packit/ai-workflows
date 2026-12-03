@@ -27,7 +27,7 @@ from ymir.agents.triage.ingress import TriageIngressWorkflow, prepare_triage_int
 from ymir.agents.triage.worker import create_analysis_worker, create_triage_control_worker
 from ymir.common.base_utils import fix_await, redis_client
 from ymir.common.constants import JiraLabels, RedisQueues
-from ymir.common.models import Resolution, Task
+from ymir.common.models import PostponedData, Resolution, Task, TriageEligibility
 
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
 REDIS_URL = os.getenv("TEMPORAL_TEST_REDIS_URL")
@@ -62,6 +62,8 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
     attempts = Counter()
     popped = []
     model_calls = []
+    eligibility_calls = []
+    eligibility = {"is_cve": False, "eligibility": TriageEligibility.IMMEDIATELY.value, "reason": "Fixture"}
     blocked_requests = set()
     coordination_runs = {}
     allow_coordination = asyncio.Event()
@@ -72,7 +74,8 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
 
     @gateway.tool()
     def check_cve_triage_eligibility(issue_key: str) -> dict:
-        return {"is_cve": False, "eligibility": "immediately", "reason": "Fixture"}
+        eligibility_calls.append(issue_key)
+        return eligibility
 
     @gateway.tool()
     def get_jira_details(issue_key: str) -> dict:
@@ -171,6 +174,8 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
     actual_enqueue = publication._enqueue_with_receipt
 
     async def enqueue_then_lose_response(item):
+        if item.destination == RedisQueues.POSTPONED_LIST.value:
+            return await actual_enqueue(item)
         attempts[item.operation_id] += 1
         written = await actual_enqueue(item)
         if written == 1:
@@ -362,6 +367,39 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
                 assert len(popped) == 2 and popped[0].execution_id != popped[1].execution_id
                 assert len(model_calls) == 8
                 assert accepted[blocked_request.operation_id("finding")] == 1
+
+                # A deferred CVE must take the same eligibility path whether
+                # discovery submits it directly or the coordinator submits it.
+                dependency = "RHEL-904002"
+                eligibility.update(
+                    is_cve=True,
+                    eligibility=TriageEligibility.PENDING_DEPENDENCIES.value,
+                    reason="Waiting for the Z-stream fix to ship",
+                    pending_zstream_issues=[dependency],
+                )
+                coordinator = coordination.PackageStreamActivities(client, queue)
+                coordinator_count = len(coordination_runs)
+                for submitted_by_coordinator, updated in (
+                    (False, "2026-12-03T09:00:00Z"),
+                    (True, "2026-12-03T10:00:00Z"),
+                ):
+                    labels.clear()
+                    eligibility_count = len(eligibility_calls)
+                    if submitted_by_coordinator:
+                        await coordinator.submit_sibling_triage({ISSUE: updated})
+                    else:
+                        intent = TriageIntent(ISSUE, f"discovery:{updated}", "discovery", dry_run=False)
+                        assert await submit(intent, wait=False) == "accepted"
+
+                    [outcome] = await asyncio.wait_for(issue_handle.result(), timeout=20)
+                    assert outcome.request_id == f"discovery:{updated}" and outcome.status == "completed"
+                    assert eligibility_calls[eligibility_count:] == [ISSUE]
+                    assert len(model_calls) == 8 and len(coordination_runs) == coordinator_count
+                    assert labels == {JiraLabels.YMIR_POSTPONED_Y_STREAM.value}
+                    async with redis_client(REDIS_URL) as redis:
+                        payload = await fix_await(redis.rpop(RedisQueues.POSTPONED_LIST.value))
+                    postponed = PostponedData.model_validate_json(payload)
+                    assert postponed.jira_issue == ISSUE and postponed.pending_issues == [dependency]
 
             async with redis_client(REDIS_URL) as redis:
                 assert await fix_await(redis.llen(FIX_QUEUE)) == 0

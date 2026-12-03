@@ -37,7 +37,7 @@ from ymir.agents.triage.publication import (
     _task_handoff,
     package_stream,
 )
-from ymir.common.constants import JiraLabels
+from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.models import (
     BackportData,
     ConfidenceAssessment,
@@ -225,29 +225,49 @@ async def test_package_workflow_waits_without_pod_and_releases_independent_work(
 
 
 @pytest.mark.parametrize("resolution", [Resolution.REBASE, Resolution.REBUILD])
-def test_compatible_fixes_use_one_legacy_handoff(resolution):
+@pytest.mark.parametrize(
+    ("trigger_modes", "primary_index"),
+    [((False, False), 0), ((True, True), 0), ((True, False), 0), ((False, True), 1)],
+)
+def test_compatible_fixes_use_one_handoff_across_trigger_modes(resolution, trigger_modes, primary_index):
     if resolution == Resolution.REBASE:
-        primary, sibling = make_work("RHEL-1"), make_work("RHEL-2")
-        for item in (primary, sibling):
+        work = (make_work("RHEL-1"), make_work("RHEL-2"))
+        for item in work:
             item.state.triage_result = TriageOutputSchema(
                 resolution=Resolution.REBASE,
                 data=RebaseData(
                     package="sample", version="2.0", jira_issue=item.issue, fix_version="rhel-9.8.z"
                 ),
             )
-            item.handoffs = [
-                _task_handoff(item.request, "rebase_queue_c9s", item.state.model_dump(mode="json"), "rebase")
-            ]
     else:
-        primary, sibling = make_rebuild_work("RHEL-1"), make_rebuild_work("RHEL-3")
-    ready = {item.issue: PlannedRelease(item.handoffs.copy()) for item in (primary, sibling)}
-    coordination.combine_compatible_handoffs([sibling, primary], ready)
+        work = (make_rebuild_work("RHEL-1"), make_rebuild_work("RHEL-2"))
+    reproducer_handoffs = {}
+    for item, user_triggered in zip(work, trigger_modes, strict=True):
+        item.request.analysis.user_triggered = user_triggered
+        fix_handoff = publication._downstream_handoff(item.request, TriageAnalysisResult(item.state, True))
+        assert fix_handoff is not None
+        reproducer_handoffs[item.issue] = _task_handoff(
+            item.request,
+            RedisQueues.get_reproducer_queue(user_triggered),
+            {"jira_issue": item.issue},
+            "reproducer",
+        )
+        item.handoffs = [fix_handoff, reproducer_handoffs[item.issue]]
+
+    primary, sibling = work[primary_index], work[1 - primary_index]
+    ready = {item.issue: PlannedRelease(item.handoffs.copy()) for item in work}
+    coordination.combine_compatible_handoffs(list(reversed(work)), ready)
     assert list(ready) == [primary.issue]
     decision = ready[primary.issue]
     assert [item.issue for item in decision.siblings] == [sibling.issue]
-    [handoff] = decision.handoffs
+    handoff, primary_reproducer, sibling_reproducer = decision.handoffs
+    assert primary_reproducer == reproducer_handoffs[primary.issue]
+    assert sibling_reproducer == reproducer_handoffs[sibling.issue]
     assert handoff.purpose == resolution.value
+    suffix = "_todo" if any(trigger_modes) else ""
+    assert handoff.destination == f"{resolution.value}_queue_c9s{suffix}"
     task = Task.model_validate_json(handoff.payload)
+    assert task.user_triggered is any(trigger_modes)
     data = TriageState.model_validate(task.metadata).triage_result.data
     assert data.all_jira_issues == [primary.issue, sibling.issue]
 

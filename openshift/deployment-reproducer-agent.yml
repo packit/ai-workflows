@@ -18,6 +18,7 @@ spec:
         app: reproducer-agent
         deployment: reproducer-agent
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - /usr/bin/python3

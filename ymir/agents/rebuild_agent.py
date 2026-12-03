@@ -33,7 +33,13 @@ from ymir.agents.utils import (
     resolve_chat_model_override,
     run_subprocess,
 )
-from ymir.common.base_utils import fix_await, install_shutdown_handler, redis_client, run_task_loop
+from ymir.common.base_utils import (
+    fix_await,
+    install_shutdown_handler,
+    redis_client,
+    run_task_loop,
+    verify_no_sa_token,
+)
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.error_list import clear_resolved_errors
 from ymir.common.issue_lock import REBUILD_LOCK_KEY_PREFIX, issue_lock
@@ -77,6 +83,8 @@ async def _clear_rebuild_resolved_errors(
 
 
 async def main() -> None:
+    verify_no_sa_token()
+
     init_sentry()
 
     configure_logging(level=logging.INFO, buffer_size=int(os.getenv("LOG_BUFFER_SIZE", 0)))

@@ -112,7 +112,7 @@ async def test_podman_pod_passes_request_mode_to_both_containers(dry_run_only, d
         assert (env.get("MOCK_JIRA") == "true") == dry_run_only
 
 
-def test_openshift_pod_shares_only_one_execution_workspace():
+def test_openshift_triage_pod_manifest():
     backend = OpenShiftPodProvisioner(
         "testing", POD_TEMPLATE, "temporal.testing:7233", "testing", TRIAGE_WORKER_POD
     )
@@ -125,6 +125,10 @@ def test_openshift_pod_shares_only_one_execution_workspace():
 
     worker, gateway = manifest["spec"]["containers"]
     assert worker["name"] == "worker" and gateway["name"] == "gateway"
+    assert worker["resources"]["requests"]["memory"] == "1536Mi"
+    assert worker["resources"]["limits"]["memory"] == "3Gi"
+    assert gateway["resources"]["requests"]["memory"] == "512Mi"
+    assert gateway["resources"]["limits"]["memory"] == "1Gi"
     for container in worker, gateway:
         assert {"name": "workspace", "mountPath": "/git-repos"} in container["volumeMounts"]
         assert {"name": "DRY_RUN", "value": "true"} in container["env"]

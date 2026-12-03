@@ -35,10 +35,10 @@ spec:
       resources:
         requests:
           cpu: 60m
-          memory: 2Gi
+          memory: 1536Mi
         limits:
           cpu: 600m
-          memory: 4Gi
+          memory: 3Gi
       volumeMounts:
         - name: workspace
           mountPath: /git-repos
@@ -100,10 +100,10 @@ spec:
       resources:
         requests:
           cpu: 20m
-          memory: 1Gi
+          memory: 512Mi
         limits:
           cpu: 200m
-          memory: 2Gi
+          memory: 1Gi
       volumeMounts:
         - name: workspace
           mountPath: /git-repos

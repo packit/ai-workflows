@@ -20,6 +20,7 @@ spec:
         app: triage-agent
         deployment: triage-agent
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - /usr/bin/python3

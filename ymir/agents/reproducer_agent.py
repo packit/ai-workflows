@@ -35,7 +35,7 @@ from ymir.agents.utils import (
     run_subprocess,
     run_tool,
 )
-from ymir.common.base_utils import fix_await, redis_client, run_task_loop
+from ymir.common.base_utils import fix_await, redis_client, run_task_loop, verify_no_sa_token
 from ymir.common.constants import (
     GITLAB_MR_PAGE_SIZE,
     REPRODUCER_TEST_REPOSITORY_HOST,
@@ -1940,6 +1940,8 @@ async def _stage_reproducer_in_progress(
 
 
 async def main() -> None:
+    verify_no_sa_token()
+
     init_sentry()
 
     configure_logging(level=logging.INFO, buffer_size=int(os.getenv("LOG_BUFFER_SIZE", 0)))

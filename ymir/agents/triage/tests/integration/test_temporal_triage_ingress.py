@@ -73,7 +73,9 @@ async def test_ingress_serializes_requests_and_reports_failure(monkeypatch):
             await release_first.wait()
         else:
             assert pods == {pod.name}
-        raise ApplicationError("Fixture pod startup failed")
+        # Exercise one retry and then a terminal error without waiting out the
+        # production provisioning deadline.
+        raise ApplicationError("Fixture pod startup failed", non_retryable=attempt > 1)
 
     @activity.defn(name="delete_triage_pod")
     async def delete(pod: WorkerPod) -> None:

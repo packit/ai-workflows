@@ -102,6 +102,8 @@ async def test_coordination_and_sibling_triage_start_independent_traces():
 
     async def submit_sibling(_client, intent, *, task_queue):
         assert task_queue == "triage"
+        assert intent.triggered_by == "discovery"
+        assert not intent.force_cve_triage
         record_trace(intent.issue)
 
     async def start_coordination(_workflow, _request, *, id, **_options):

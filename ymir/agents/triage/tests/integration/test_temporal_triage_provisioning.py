@@ -128,13 +128,20 @@ def test_openshift_triage_pod_manifest():
     assert manifest["spec"]["activeDeadlineSeconds"] == (3 * 60 + 50) * 60
     assert {"name": "workspace", "emptyDir": {}} in manifest["spec"]["volumes"]
 
-    worker, gateway = manifest["spec"]["containers"]
-    assert worker["name"] == "worker" and gateway["name"] == "gateway"
-    assert worker["resources"]["requests"]["memory"] == "2Gi"
-    assert worker["resources"]["limits"]["memory"] == "4Gi"
+    containers = {container["name"]: container for container in manifest["spec"]["containers"]}
+    worker, local_tools, gateway = (containers[name] for name in ("worker", "local-tools", "gateway"))
+    assert worker["resources"]["requests"]["memory"] == "1536Mi"
+    assert worker["resources"]["limits"]["memory"] == "3Gi"
+    assert local_tools["resources"]["requests"]["memory"] == "512Mi"
+    assert local_tools["resources"]["limits"]["memory"] == "1Gi"
+    assert {mount["name"] for mount in local_tools["volumeMounts"]} == {"workspace", "rhel-config"}
+    assert {"name": "temporal-tls", "mountPath": "/etc/temporal-tls", "readOnly": True} in worker[
+        "volumeMounts"
+    ]
+    assert {"name": "YMIR_TRIAGE_LOCAL_TOOLS_URL", "value": "http://127.0.0.1:8001/invoke"} in worker["env"]
     assert gateway["resources"]["requests"]["memory"] == "1Gi"
     assert gateway["resources"]["limits"]["memory"] == "2Gi"
-    for container in worker, gateway:
+    for container in worker, local_tools, gateway:
         assert {"name": "workspace", "mountPath": "/git-repos"} in container["volumeMounts"]
         assert {"name": "DRY_RUN", "value": "true"} in container["env"]
     assert {"name": "MCP_GATEWAY_URL", "value": GATEWAY_URL} in worker["env"]
@@ -143,6 +150,7 @@ def test_openshift_triage_pod_manifest():
     assert worker["readinessProbe"]["exec"]["command"][-1] == READY_FILE
     assert {"name": "YMIR_TRIAGE_ISSUE", "value": pod.jira_issue} in worker["env"]
     assert worker["image"] == "beeai-agent:c10s"
+    assert local_tools["image"] == worker["image"]
     assert worker["args"][-1] == "ymir.agents.triage.worker"
 
 
@@ -165,7 +173,8 @@ def test_shared_template_accepts_workflow_specific_settings():
         "ymir-reproducer-execution": pod.name,
     }
     assert manifest["spec"]["activeDeadlineSeconds"] == 5400
-    worker, gateway = manifest["spec"]["containers"]
+    containers = {container["name"]: container for container in manifest["spec"]["containers"]}
+    worker, gateway = containers["worker"], containers["gateway"]
     assert worker["image"] == "beeai-agent:c9s"
     assert worker["args"] == ["/usr/bin/python3", "-m", "fixture.worker"]
     assert worker["resources"] == config.worker_resources

@@ -4,11 +4,26 @@ metadata:
   name: temporal
 spec:
   podSelector:
-    matchExpressions:
-      - key: app
-        operator: In
-        values: [temporal, temporal-db]
+    matchLabels:
+      app: temporal
   policyTypes: [Ingress]
   ingress:
     - from:
-        - podSelector: {}
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - triage-controller
+                  - ymir-temporal-triage
+                  - jira-issue-fetcher
+                  - jira-issue-fetcher-todo
+                  - sweep-dependency
+                  - sweep-no-patch
+                  - sweep-pr-pending
+                  - sweep-y-stream
+                  - temporal-namespace
+                  - triage-coordination-recovery
+      ports:
+        - protocol: TCP
+          port: 7233

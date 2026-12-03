@@ -499,6 +499,8 @@ class OpenShiftPodProvisioner:
                 container.setdefault("envFrom", []).extend(
                     {"secretRef": {"name": secret}} for secret in self.config.gateway_secrets
                 )
+            elif container["name"] == "local-tools":
+                container["image"] = self.config.image
             if pod.dry_run:
                 env |= {"DRY_RUN": "true", "JIRA_DRY_RUN": "true"}
             container["env"] = [

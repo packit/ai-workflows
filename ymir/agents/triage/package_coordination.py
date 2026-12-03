@@ -1,4 +1,53 @@
-"""Package-stream ownership and dependency gates for Temporal triage."""
+"""Coordinate downstream fix handoffs for triaged issues in one package stream.
+
+When a live triage run has a downstream fix to hand off, it records a finding
+in Jira, adds ``ymir_triage_waiting_for_coordination``, and sends its handoffs to the
+Temporal workflow identified by the package, downstream component, normalized
+RHEL stream, dist-git namespace, and target branch. The coordinator keeps a
+snapshot of discovered siblings and gives them 20 minutes to finish triage.
+It normally checks every 15 minutes and wakes early on a new finding. After
+the deadline it plans from the findings it has received. Jira validation and
+rebuild dependency checks continue to apply.
+
+Monitoring
+----------
+Find the workflow ID in the Jira finding and query its state with
+``temporal workflow query --workflow-id "$workflow_id" --type status``.
+Inspect the sibling snapshot (``members``), findings still awaiting handoff
+(``pending``), ``blockers``, and ``sibling_deadline`` (Unix seconds).
+In Temporal history, check planner and release activity retries and compare
+the released Jira keys with the issues linked on the downstream MR. The
+waiting label clears once Valkey accepts the handoff. Coordination history
+is in Temporal. Individual sibling analyses have separate traces.
+
+Recovering split rebase batches
+-------------------------------
+Late findings can produce a second batch for the same package stream after
+the first handoff has left. Issues that target another version or branch can
+also require a separate batch. Check both batches in Temporal and verify
+their Jira labels, downstream handoffs, and GitLab MRs before resubmitting.
+If both MRs already exist, reconcile the Jira links and builds with the MR
+that should carry the fixes in GitLab. The coordinator groups available
+findings at release. If any dispatched work still needs to be replaced,
+resolve the previous downstream work before requesting fresh triage for the
+affected issues with ``ymir_todo``.
+
+For orphaned, undelivered findings, run
+``oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin recover-coordination``.
+Review the command's output before retrying by hand. It skips active owners
+and flags signs of downstream work for inspection. Preserve the waiting label
+and finding so recovery can identify the original stream.
+
+When a rebase already exists
+----------------------------
+If the target version appears to be shipped already, verify the completed
+Brew build for the affected package and release stream. Record its NVR in
+Jira's Fixed in Build for each affected issue it actually fixes. For a fresh
+triage, provide the completed Jira issue whose Fixed in Build matches that
+NVR. Triage can verify the existing build and publish an already-fixed result
+without another rebase. Incomplete or inconsistent evidence leads to a
+clarification request.
+"""
 
 import json
 import os
@@ -217,6 +266,11 @@ class CoordinationPlan:
 
 
 def combine_compatible_handoffs(pending: list[CoordinatedTriage], ready: dict[str, PlannedRelease]) -> None:
+    """Group ready rebases by target version and rebuilds by dependency and side tag.
+
+    A maintainer-triggered finding takes priority as batch primary. Within a
+    trigger mode, Jira-key order breaks ties. Backports keep individual handoffs.
+    """
     groups = {}
     for item in sorted(pending, key=lambda work: work.issue):
         if item.issue not in ready:
@@ -269,6 +323,7 @@ def combine_compatible_handoffs(pending: list[CoordinatedTriage], ready: dict[st
 async def plan_package_stream(
     key: PackageStream, pending: list[CoordinatedTriage], snapshot: list[str]
 ) -> CoordinationPlan:
+    """Discover siblings and wait for their findings during the sibling window."""
     members = await _discover(key, pending, snapshot)
     return await _plan_package_stream(key, pending, snapshot, {member.issue: member for member in members})
 
@@ -277,6 +332,7 @@ async def plan_package_stream(
 async def plan_package_stream_after_sibling_window(
     key: PackageStream, pending: list[CoordinatedTriage], snapshot: list[str]
 ) -> CoordinationPlan:
+    """Plan from registered findings with fresh Jira reads and dependency checks."""
     return await _plan_package_stream(
         key, pending, snapshot, await _read_pending_members(pending), wait_for_siblings=False
     )
@@ -352,6 +408,12 @@ async def _plan_package_stream(
 
 @activity.defn
 async def release_coordinated_triage(item: CoordinatedTriage, release: PlannedRelease) -> bool:
+    """Revalidate Jira findings, enqueue the accepted batch, and clear its waiting labels.
+
+    Handoff receipts make queue writes idempotent across activity retries.
+    If only part of the batch still has a waiting label, clear the remaining
+    labels only when every planned handoff has a receipt.
+    """
     account = (await jira_api_get("myself"))["accountId"]
     current = []
     for work in [item, *release.siblings]:
@@ -402,6 +464,8 @@ class PackageStreamRun:
 
 @workflow.defn
 class PackageStreamWorkflow:
+    """Own pending findings for one canonical stream across worker restarts."""
+
     @workflow.init
     def __init__(self, state: PackageStreamRun):
         self.pending = {item.issue: item for item in state.pending}
@@ -548,7 +612,13 @@ async def _running_workflow(client, workflow_id: str):
 
 
 async def recover_package_coordination(client, queue: str) -> dict[str, str]:
-    """Resubmit waiting Jira issues that have no active triage or coordination run."""
+    """Submit fresh triage for waiting issues whose findings have lost their owner.
+
+    A running triage workflow or a coordinator listing the issue as pending
+    retains ownership. Downstream and in-progress labels require manual Jira
+    and GitLab inspection. A bot-authored finding identifies the original
+    stream and preserves the trigger mode and forced CVE setting.
+    """
     account = (await jira_api_get("myself"))["accountId"]
     recovered = {}
     waiting = await _search_members(

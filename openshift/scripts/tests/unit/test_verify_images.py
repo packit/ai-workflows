@@ -70,7 +70,7 @@ def test_image_without_registry_hostname_is_unresolved(image):
 def test_no_findings_when_all_images_are_resolved():
     workloads = [
         cronjob("sweep-dependency", "quay.io/jotnar/sweep@sha256:9147cd13"),
-        deployment("triage-agent", "quay.io/jotnar/beeai@sha256:dfffb375"),
+        deployment("triage-agent", "quay.io/jotnar/beeai-c10s@sha256:dfffb375"),
         deployment("otel-collector", "docker.io/otel/opentelemetry-collector-contrib"),
     ]
 
@@ -89,7 +89,7 @@ def test_findings_report_cronjob_with_short_name():
 
 def test_findings_include_init_containers_and_all_workloads():
     workloads = [
-        deployment("agent", "quay.io/jotnar/beeai@sha256:dfffb375"),
+        deployment("agent", "quay.io/jotnar/beeai-c10s@sha256:dfffb375"),
         cronjob("broken", "quay.io/jotnar/sweep@sha256:9147", init_image="init-helper:prod"),
         deployment("broken-deploy", "beeai-agent:c9s"),
     ]

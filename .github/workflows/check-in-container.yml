@@ -48,6 +48,12 @@ jobs:
         TEST_IMAGE: beeai-tests
         TEST_IMAGE_C9S: beeai-tests-c9s
       run: make ${{ matrix.target }}
+    - name: Run Temporal triage integration tests
+      if: matrix.target == 'check-agents-in-container'
+      env:
+        CONTAINER_ENGINE: podman
+        TEST_IMAGE_C9S: beeai-tests-c9s
+      run: make check-temporal-triage-in-container SKIP_IMG_BUILD=1
 
   smoke-test-mcp-containerfile:
     runs-on: ubuntu-latest

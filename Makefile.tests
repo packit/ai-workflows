@@ -16,10 +16,10 @@ build-test-image-fedora:
 build-test-image-c9s:
 	$(CONTAINER_ENGINE) build --rm --tag $(TEST_IMAGE_C9S) -f Containerfile.c9s-tests
 
-.PHONY: check check-agents check-cli check-tools-general check-unprivileged-tools check-privileged-tools check-jira-issue-fetcher check-ymir-common \
+.PHONY: check check-agents check-temporal-triage check-cli check-tools-general check-unprivileged-tools check-privileged-tools check-jira-issue-fetcher check-ymir-common \
 	check-mcp-install check-sweep check-sweep-integration check-api \
 	check-deployment-scripts check-mr-cleanup \
-	check-in-container check-agents-in-container check-cli-in-container \
+	check-in-container check-agents-in-container check-temporal-triage-in-container check-cli-in-container \
 	check-tools-general-in-container check-unprivileged-tools-in-container \
 	check-privileged-tools-in-container check-jira-issue-fetcher-in-container check-ymir-common-in-container \
 	check-mcp-install-in-container check-sweep-in-container check-sweep-integration-in-container \
@@ -31,6 +31,10 @@ endef
 
 check-agents:
 	$(call RUN_TESTS,ymir/agents/,$(AGENT_TEST_PATHS))
+check-temporal-triage:
+	@: "$${TEMPORAL_TEST_ADDRESS:?Set TEMPORAL_TEST_ADDRESS to a test Temporal server}"
+	@: "$${TEMPORAL_TEST_REDIS_URL:?Set TEMPORAL_TEST_REDIS_URL to a disposable Valkey instance}"
+	$(call RUN_TESTS,,ymir/agents/triage/tests/integration)
 check-cli:
 	$(call RUN_TESTS,ymir/cli/)
 check-tools-general:
@@ -67,6 +71,8 @@ endef
 
 check-agents-in-container:
 	$(call RUN_TESTS_IN_CONTAINER,$(TEST_IMAGE_C9S),check-agents)
+check-temporal-triage-in-container:
+	bash scripts/test_temporal_triage.sh "$(CONTAINER_ENGINE)" "$(TEST_IMAGE_C9S)"
 check-cli-in-container:
 	$(call RUN_TESTS_IN_CONTAINER,$(TEST_IMAGE_C9S),check-cli)
 check-tools-general-in-container:
@@ -92,7 +98,7 @@ check-api-in-container:
 check-mcp-install-in-container:
 	$(call RUN_TESTS_IN_CONTAINER,$(TEST_IMAGE),check-mcp-install)
 
-check-in-container: check-agents-in-container check-cli-in-container check-tools-general-in-container \
+check-in-container: check-agents-in-container check-temporal-triage-in-container check-cli-in-container check-tools-general-in-container \
 	check-unprivileged-tools-in-container \
 	check-privileged-tools-in-container \
 	check-jira-issue-fetcher-in-container check-ymir-common-in-container \

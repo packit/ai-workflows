@@ -1,5 +1,15 @@
 # Contributing Guidelines
 
+## Running Temporal Triage Integration Tests
+
+```bash
+make check-temporal-triage-in-container
+```
+
+The target starts disposable Temporal and Valkey containers on an isolated
+network, runs the triage integration suites, and removes the containers and
+network on exit. CI runs the same target using its prebuilt test image.
+
 ## Running E2E Tests Locally
 
 E2E tests exercise a real LLM against mock Jira fixtures and git repos. They require test data

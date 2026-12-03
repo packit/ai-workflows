@@ -66,6 +66,16 @@ Security-relevant assumptions this system makes about its environment:
   with `service.beta.openshift.io/inject-cabundle: "true"`. A compromise
   or misconfiguration of the service-ca operator would break all internal
   TLS trust.
+- **Agent pods hold no Kubernetes credentials.** The Deployment pod
+  templates of the model-driven agent entrypoints set
+  `automountServiceAccountToken: false`, so the namespace default
+  ServiceAccount token is never projected into an agent pod, and every
+  agent entrypoint fails fast at startup if a token is mounted anyway -
+  defense in depth against manifest or RBAC drift. The non-agent
+  workloads (fetchers, sweeps, infrastructure) intentionally keep the
+  default automounting since they are not model-driven. The only cluster
+  API access in the system is the `mcp-gateway`'s mounted Konflux
+  bearer token (see the Konflux boundary below).
 
 When the Konflux backend is selected, build validation crosses these additional
 service boundaries (configured in `openshift/deployment-mcp-gateway.yml`):

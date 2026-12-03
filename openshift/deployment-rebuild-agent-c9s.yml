@@ -20,6 +20,7 @@ spec:
         app: rebuild-agent-c9s
         deployment: rebuild-agent-c9s
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - python

@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from ymir.agents.observability import setup_observability
 from ymir.agents.utils import mcp_tools, run_tool
+from ymir.common.base_utils import verify_no_sa_token
 from ymir.common.constants import JiraLabels
 from ymir.common.logging_setup import configure_logging
 from ymir.common.models import (
@@ -528,6 +529,8 @@ def _all_issues_release_pending(related_issues: list[dict]) -> bool:
 
 
 async def main() -> None:
+    verify_no_sa_token()
+
     configure_logging(level=logging.INFO)
 
     setup_observability(os.environ["COLLECTOR_ENDPOINT"])

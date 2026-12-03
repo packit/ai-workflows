@@ -259,6 +259,22 @@ async def test_search_issues_multiple_pages(fetcher):
 
 
 @pytest.mark.asyncio
+async def test_reproducer_queue_snapshot_reads_normal_priority_and_delayed_work(fetcher, mock_redis_context):
+    redis_conn, _ = mock_redis_context
+    queues = (
+        RedisQueues.REPRODUCER_QUEUE.value,
+        RedisQueues.REPRODUCER_QUEUE_TODO.value,
+        RedisQueues.REPRODUCER_DELAYED_QUEUE.value,
+    )
+    invalid = Task(metadata={"jira_issue": 42}).model_dump_json()
+    valid = Task(metadata={"jira_issue": "rhel-1"}).model_dump_json()
+    redis_conn.should_receive("eval").with_args(str, 3, *queues).and_return(
+        create_async_mock_return_value([invalid, valid])
+    ).once()
+    assert await fetcher._get_queued_reproducer_issue_keys(redis_conn) == {"RHEL-1"}
+
+
+@pytest.mark.asyncio
 async def test_get_existing_issue_keys_includes_reproducer_queues(fetcher, mock_redis_context):
     """Queued reproducer tasks must be visible to the duplicate/stale guard.
 
@@ -267,9 +283,6 @@ async def test_get_existing_issue_keys_includes_reproducer_queues(fetcher, mock_
     sitting in Redis.
     """
     mock_redis, _ = mock_redis_context
-    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
-        create_async_mock_return_value(set())
-    )
     flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
         create_async_mock_return_value({"RHEL-REPRO-1", "RHEL-REPRO-TODO"})
     )
@@ -308,9 +321,6 @@ async def test_get_existing_issue_keys_handles_error_list_entry_wrapper(fetcher,
     )
 
     mock_redis, _ = mock_redis_context
-    flexmock(fetcher).should_receive("_get_queued_triage_issue_keys").and_return(
-        create_async_mock_return_value(set())
-    )
     flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
         create_async_mock_return_value(set())
     )

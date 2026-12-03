@@ -133,19 +133,6 @@ class Task(BaseModel):
         """Convert to JSON string for Redis queue storage."""
         return self.model_dump_json()
 
-    @classmethod
-    def from_issue(
-        cls, issue: str, attempts: int = 0, user_triggered: bool = False, triage_only: bool = False
-    ) -> "Task":
-        """Create a task from a JIRA issue key."""
-        metadata = TriageInputSchema(issue=issue)
-        return cls(
-            metadata=metadata.model_dump(),
-            attempts=attempts,
-            user_triggered=user_triggered,
-            triage_only=triage_only,
-        )
-
 
 # ============================================================================
 # Rebase Agent Schemas

@@ -15,6 +15,7 @@ from ymir.agents.triage.client import (
     triage_issue_workflow_id,
 )
 from ymir.agents.triage.package_coordination import recover_package_coordination
+from ymir.common.constants import JiraLabels
 
 
 async def main(args: argparse.Namespace) -> None:
@@ -31,6 +32,7 @@ async def main(args: argparse.Namespace) -> None:
         dry_run=args.dry_run,
         force_cve_triage=args.force_cve_triage,
         triage_only=args.triage_only,
+        retry_label=JiraLabels.TRIAGE_ERRORED.value if args.retry_errored else None,
     )
     result = await submit_triage_intent(client, intent, wait=args.wait, retain_result=True)
     if isinstance(result, str):
@@ -40,7 +42,9 @@ async def main(args: argparse.Namespace) -> None:
             print(json.dumps(result["output"], indent=2))
         else:
             print(result["detail"] or result["status"], file=sys.stderr)
-        if result["status"] in {"failed", "unstarted"}:
+        if result["status"] in {"failed", "unstarted"} or (
+            args.retry_errored and result["status"] == "skipped"
+        ):
             raise SystemExit(1)
 
 
@@ -55,5 +59,8 @@ if __name__ == "__main__":
     submit.add_argument("--force-cve-triage", action="store_true")
     submit.add_argument("--user-triggered", action="store_true")
     submit.add_argument("--triage-only", action="store_true")
+    submit.add_argument(
+        "--retry-errored", action="store_true", help="Retry an issue marked ymir_triage_errored"
+    )
     actions.add_parser("recover-coordination", help="Resubmit waiting package-stream issues from Jira")
     asyncio.run(main(parser.parse_args()))

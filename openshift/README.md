@@ -2,14 +2,22 @@
 
 ## Retrying failed tasks
 
+Run `make retry-triage ISSUE=RHEL-12345` from this directory to submit a new
+Temporal attempt for an issue marked `ymir_triage_errored`. Add `WAIT=true`
+to wait for the result. The retry uses the regular triage eligibility checks.
+
 Run `make show-error-list`, then `make requeue-error ERROR_ID=42` from this
-directory. Requeueing removes all `ymir_*` labels from the issue through the
-MCP gateway before putting the saved task on its priority queue with attempts
-reset to zero. Other Jira labels are preserved. Cleanup failure leaves the
-entry in `error_list` without enqueueing it. If enqueueing fails after cleanup,
-the labels have already been cleared; retry the command using the same error ID.
-This resets Jira workflow labels and the retry budget; the saved task metadata
-is retained.
+directory. Historical triage failures are submitted to Temporal with a stable
+request ID, retaining their triage-only and CVE override settings. Their error
+entry is removed only after Temporal accepts the submission. The workflow
+manages Jira labels. If submission cannot be confirmed, retry with the same
+error ID.
+
+Other failures clear workflow-specific `ymir_*` labels through the MCP gateway
+and return the saved task to its priority queue with attempts reset to zero.
+Other Jira labels are preserved. Cleanup failure leaves the entry in
+`error_list` without enqueueing it. If enqueueing fails after cleanup, the
+labels have already been cleared. Retry the command using the same error ID.
 
 `make show-error-list` hides entries whose Jira issue is closed (status
 category Done). It looks up the statuses through the MCP gateway. If the lookup
@@ -19,13 +27,13 @@ fails, it prints a warning and shows every entry. Run
 Successful workflows automatically clear matching failures from the newest
 1,000 entries in `error_list`, matching the issue, workflow queue, and target
 branch. Consolidated rebase and rebuild workflows scan once for the whole group.
-Older entries remain available for inspection and manual requeueing. Dry runs
-do not read or modify the production error list.
+Older entries remain available for inspection and manual requeueing. Dry-run
+workflows leave the production error list alone.
 
-Maintainer acknowledgement and result comments remain opt-in with
+Maintainer-triggered feedback remains opt-in with
 `USER_TRIGGERED=true`. To preview without changing Jira or Valkey, run
 `python3 scripts/requeue_error.py 42 --dry-run`. The script needs `oc` access
-to both the Valkey and MCP gateway deployments, but no local Jira credentials.
+to Valkey and the triage controller or MCP gateway deployment, but no local Jira credentials.
 
 ## Agent container startup
 
@@ -516,7 +524,9 @@ The `jira-issue-fetcher-todo` runs every 5 minutes and processes:
 - **User-triggered issues**: Any issue tagged with `ymir_todo` (full pipeline) or `ymir_todo_triage` (stop after triage) by a maintainer (not filtered by component, processes regardless of scope exclusions)
 - **Consolidation requests**: Issue pairs tagged with `ymir_consolidate_base` and `ymir_consolidate_next` to trigger MR consolidation (see `configmap-jira-issue-fetcher-todo-env.yml` for the exact JQL)
 
-Both fetchers also process consolidation labels (`jira-issue-fetcher` provides a fallback path, always run regardless of triage-queue depth). Each pod mounts the shared configmap plus its per-cron QUERY configmap. To target a different batch, edit the corresponding configmap and re-apply.
+Both fetchers also process consolidation labels. Each pod mounts the shared
+configmap plus its per-cron QUERY configmap. To target a different batch, edit
+the corresponding configmap and re-apply.
 
 Both CronJobs ship with `suspend: false` and run on their schedules out of the box. Pause or resume either one:
 
@@ -585,14 +595,12 @@ pod restarts rely on Temporal history.
 1. Publish the updated C10S agent, fetcher, and sweep images.
 2. For an existing Redis installation, suspend the old fetcher and sweep
    CronJobs and let outstanding Jobs finish. Stop any other legacy triage
-   queue producers. Resolve or retire historical triage failures in
-   `error_list` while the old triage workers are available for retries. Let
-   the workers finish queued and in-flight requests, then scale
+   queue producers. Let the workers finish queued and in-flight requests, then scale
    `deployment/triage-agent` to zero. After shutdown, verify that
-   `triage_queue` and `triage_queue_todo` are empty. Shutdown can put an
-   unfinished request back. Use `make show-triage-queue` to check the two
-   input queues. Reconcile Jira labels, GitLab MRs, and incomplete legacy
-   rebase sibling groups before deploying.
+   `triage_queue`, `triage_queue_todo`, and `triage_queue_delayed` are empty.
+   Shutdown can put an unfinished request back. Check the two lists with
+   `LLEN` and the delayed sorted set with `ZCARD` in Valkey. Reconcile Jira
+   labels, GitLab MRs, and incomplete legacy rebase sibling groups before deploying.
 3. Apply the updated manifests and verify that `deployment/triage-controller`
    is ready. Resume any CronJobs you suspended and verify a Jira discovery request,
    a postponed-issue retry, and a manual submission in Temporal. Retire the
@@ -645,7 +653,6 @@ Run these from the `openshift/` directory (they shell into the `valkey` pod via 
 Each `show-*-queue` target lists the Jira issue keys currently waiting in a queue, oldest-first (next to be popped). Every input queue has a priority twin (`<queue>_todo`) that the agents drain first for `ymir_todo`-triggered tasks, so those targets print the `_todo` queue before the normal one.
 
 ```bash
-make show-triage-queue          # legacy queues during cutover
 make show-rebase-queue-c9s      # rebase_queue_c9s_todo + rebase_queue_c9s
 make show-rebase-queue-c10s     # rebase_queue_c10s_todo + rebase_queue_c10s
 make show-backport-queue-c9s    # backport_queue_c9s_todo + backport_queue_c9s

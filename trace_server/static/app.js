@@ -678,7 +678,8 @@ function renderTraceCards(container, traces) {
 
     card.appendChild(el('div', {className: 'trace-card-header'},
       el('span', {className: 'status-dot ' + sc}),
-      el('span', {className: 'trace-card-workflow'}, t.workflow || 'unknown'),
+      el('span', {className: 'trace-card-workflow'},
+        (t.workflow || 'unknown') + (t.workstream ? ' · ' + t.workstream : '')),
       el('span', {className: 'trace-card-time'}, fmtAgo(t.start_time)),
     ));
 
@@ -745,6 +746,10 @@ async function renderTraceDetail(container, issue, traceId, prevHash, targetSpan
       const first = state.spans[0];
       meta.appendChild(el('span', {}, 'started: ' + fmtTime(first.start_time)));
       meta.appendChild(el('span', {}, 'spans: ' + state.spans.length));
+      const workstream = state.spans
+        .map(s => getVal((s.attributes || {})['workstream.name']))
+        .find(v => typeof v === 'string' && v);
+      if (workstream) meta.appendChild(el('span', {}, 'workstream: ' + workstream));
       const errors = state.spans.filter(s => s.status_code === 2).length;
       if (errors > 0) meta.appendChild(el('span', {className: 'error-count'}, 'errors: ' + errors));
       const llmStats = aggregateLlmStats(state.spans);

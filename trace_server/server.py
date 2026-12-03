@@ -169,6 +169,9 @@ def init_db() -> None:
     with contextlib.suppress(sqlite3.OperationalError):
         db.execute("ALTER TABLE spans ADD COLUMN workflow_name TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS idx_workflow_name ON spans(workflow_name)")
+    # New in the sustaining split; rows recorded before this stay NULL.
+    with contextlib.suppress(sqlite3.OperationalError):
+        db.execute("ALTER TABLE spans ADD COLUMN workstream_name TEXT")
     db.execute(
         "UPDATE spans SET workflow_name = json_extract(attributes, '$.\"workflow.name\".stringValue') "
         "WHERE workflow_name IS NULL "
@@ -238,6 +241,7 @@ class SpanRow:
         "status_code",
         "trace_id",
         "workflow_name",
+        "workstream_name",
     )
 
     def __init__(
@@ -254,6 +258,7 @@ class SpanRow:
         agent_type,
         attributes,
         workflow_name=None,
+        workstream_name=None,
     ):
         self.trace_id = trace_id
         self.span_id = span_id
@@ -266,6 +271,7 @@ class SpanRow:
         self.agent_type = agent_type
         self.attributes = attributes
         self.workflow_name = workflow_name
+        self.workstream_name = workstream_name
 
     def as_tuple(self):
         return (
@@ -280,6 +286,7 @@ class SpanRow:
             self.agent_type,
             self.attributes,
             self.workflow_name,
+            self.workstream_name,
         )
 
 
@@ -417,6 +424,7 @@ def _extract_spans(otlp_data: dict) -> list[SpanRow]:
                         else None,
                         attributes=json.dumps(all_attrs),
                         workflow_name=_get_val(all_attrs.get("workflow.name")),
+                        workstream_name=_get_val(all_attrs.get("workstream.name")),
                     )
                 )
 
@@ -434,8 +442,9 @@ def ingest_spans(otlp_data: dict) -> int:
     db.executemany(
         """INSERT OR REPLACE INTO spans
            (trace_id, span_id, parent_span_id, name, start_time, end_time,
-            status_code, jira_issue, agent_type, attributes, workflow_name)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            status_code, jira_issue, agent_type, attributes, workflow_name,
+            workstream_name)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [s.as_tuple() for s in spans],
     )
     span_keys = [(s.trace_id, s.span_id) for s in spans]
@@ -693,7 +702,8 @@ def query_recent_traces(since_ns: int, workflow: str | None, limit: int) -> list
     root_where = " AND ".join(root_conditions)
 
     root_rows = db.execute(
-        f"""SELECT s.trace_id, s.name, s.start_time, s.end_time, s.status_code
+        f"""SELECT s.trace_id, s.name, s.start_time, s.end_time, s.status_code,
+                   s.workstream_name
             FROM spans s
             WHERE {root_where}
             ORDER BY s.start_time DESC
@@ -712,7 +722,8 @@ def query_recent_traces(since_ns: int, workflow: str | None, limit: int) -> list
         inprog_bindings.append(f"%{wf_filter}%")
     inprog_rows = db.execute(
         f"""SELECT s.trace_id, MIN(s.start_time) as first_start,
-                  MAX(s.workflow_name) as workflow_name
+                  MAX(s.workflow_name) as workflow_name,
+                  MAX(s.workstream_name) as workstream_name
             FROM spans s INDEXED BY idx_start_time
             JOIN span_issues si ON s.trace_id = si.trace_id AND s.span_id = si.span_id
             WHERE s.start_time >= ?{inprog_filter}
@@ -758,6 +769,7 @@ def query_recent_traces(since_ns: int, workflow: str | None, limit: int) -> list
             {
                 "trace_id": tid,
                 "workflow": r["name"],
+                "workstream": r["workstream_name"],
                 "issues": sorted(issues_by_trace.get(tid, [])),
                 "start_time": r["start_time"],
                 "end_time": r["end_time"],
@@ -779,6 +791,7 @@ def query_recent_traces(since_ns: int, workflow: str | None, limit: int) -> list
             {
                 "trace_id": tid,
                 "workflow": wf_name or "(in progress)",
+                "workstream": r["workstream_name"],
                 "issues": sorted(issues_by_trace.get(tid, [])),
                 "start_time": r["first_start"],
                 "end_time": None,

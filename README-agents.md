@@ -560,6 +560,11 @@ monitor, and clean up the pod.
 Each OpenShift triage pod requests 2 GiB of memory and has a 4 GiB combined
 limit. The worker requests 1,536 MiB with a 3 GiB limit, and the gateway
 requests 512 MiB with a 1 GiB limit.
+The OpenShift controller admits up to four active triage pods in its namespace.
+Production and staging also share the cluster's quota for pods with an active
+deadline. Requests waiting for capacity retry through Temporal for up to three
+hours. The same three-hour provisioning deadline covers pod scheduling and
+initial readiness.
 [Worker-pod template](openshift/templates/temporal-worker-pod.yml)
 
 An acknowledgement records the manual request ID and mode in Jira. The

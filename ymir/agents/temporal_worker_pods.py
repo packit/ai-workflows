@@ -18,11 +18,15 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError, FailureError
 
+from ymir.common.base_utils import redis_client
+from ymir.common.issue_lock import issue_lock
+
 PODMAN_LIMIT = 3
 WORKSPACE = "/git-repos"
 READY_FILE = f"{WORKSPACE}/.temporal-worker-ready"
 GATEWAY_URL = "http://127.0.0.1:8000/sse"
 POLL_SECONDS = 3
+CAPACITY_RETRY_DELAY = timedelta(seconds=15)
 Result = TypeVar("Result")
 
 WORKER_MOUNTS = {
@@ -83,6 +87,12 @@ class PodProvisioner(Protocol):
 
 class ContainerCommandError(RuntimeError):
     pass
+
+
+def _pod_capacity_unavailable(message: str) -> ApplicationError:
+    return ApplicationError(
+        message, type="WorkerPodCapacityUnavailable", next_retry_delay=CAPACITY_RETRY_DELAY
+    )
 
 
 async def _command(*command: str, data: str | None = None, check: bool = True) -> tuple[int, str]:
@@ -405,18 +415,34 @@ class InClusterPodAPI:
             host = f"[{host}]"
         self.url = f"https://{host}:{port}/api/v1/namespaces/{namespace}/pods"
 
-    async def request(self, method: str, name: str = "", body: dict | None = None) -> dict | None:
+    async def request(
+        self, method: str, name: str = "", body: dict | None = None, *, label_selector: str | None = None
+    ) -> dict | None:
         url = f"{self.url}/{name}" if name else self.url
         headers = {"Authorization": f"Bearer {self.token.read_text().strip()}"}
         async with (
             aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session,
             session.request(
-                method, url, json=body, headers=headers, ssl=self.ssl_context, allow_redirects=False
+                method,
+                url,
+                json=body,
+                headers=headers,
+                ssl=self.ssl_context,
+                allow_redirects=False,
+                params={"labelSelector": label_selector} if label_selector else None,
             ) as response,
         ):
             if response.status == 404 and name:
                 return None
             if not 200 <= response.status < 300:
+                if response.status == 403 and method == "POST":
+                    detail = await response.text()
+                    if "exceeded quota:" in detail:
+                        raise _pod_capacity_unavailable("Waiting for OpenShift pod quota")
+                if response.status in {400, 401, 403, 422}:
+                    raise ApplicationError(
+                        f"Kubernetes Pod {method} returned {response.status}", non_retryable=True
+                    )
                 raise ContainerCommandError(f"Kubernetes Pod {method} returned {response.status}")
             return await response.json()
 
@@ -433,8 +459,10 @@ class OpenShiftPodProvisioner:
         config: WorkerPodConfig,
         *,
         api: InClusterPodAPI | None = None,
+        max_active_pods: int | None = None,
     ):
         self.api = api
+        self.max_active_pods = max_active_pods
         self.namespace = namespace
         self.template = template
         self.address = address
@@ -494,15 +522,44 @@ class OpenShiftPodProvisioner:
         return state
 
     async def create(self, pod: WorkerPod) -> None:
+        if self.max_active_pods is None:
+            await self._create_if_missing(pod)
+            return
+        async with (
+            redis_client(os.environ["REDIS_URL"], socket_timeout=10) as redis,
+            issue_lock(
+                redis, self.namespace, prefix=f"ymir:temporal:{self.config.workflow}:admission:"
+            ) as token,
+        ):
+            if not token:
+                raise _pod_capacity_unavailable("Waiting to check execution pod capacity")
+            await self._create_if_missing(pod)
+
+    async def _active_pod_count(self) -> int:
+        selector = f"app=ymir-temporal-{self.config.workflow}"
+        if self.api:
+            state = await self.api.request("GET", label_selector=selector)
+        else:
+            _, raw = await self._run("get", "pods", "-l", selector, "-o", "json")
+            state = json.loads(raw)
+        return sum(
+            pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"} for pod in state["items"]
+        )
+
+    async def _create_if_missing(self, pod: WorkerPod) -> None:
         if not await self._inspect(pod):
+            if self.max_active_pods is not None and await self._active_pod_count() >= self.max_active_pods:
+                raise _pod_capacity_unavailable(f"All {self.max_active_pods} execution pod slots are in use")
             try:
                 manifest = self.manifest(pod)
                 if self.api:
                     await self.api.request("POST", body=manifest)
                 else:
                     await self._run("create", "-f", "-", data=json.dumps(manifest))
-            except ContainerCommandError:
+            except ContainerCommandError as error:
                 if not await self._inspect(pod):
+                    if "exceeded quota:" in str(error):
+                        raise _pod_capacity_unavailable("Waiting for OpenShift pod quota") from error
                     raise
 
     async def ready(self, pod: WorkerPod) -> bool:
@@ -566,17 +623,22 @@ async def run_in_worker_pod(
     run_timeout: timedelta,
     cleanup_retry_policy: RetryPolicy,
     cleanup_error_type: str = "WorkerPodCleanupFailed",
+    provision_timeout: timedelta | None = None,
 ) -> Result:
     """Run workflow steps on a pod's queue and confirm cleanup on every exit."""
     try:
         await workflow.execute_activity_method(
             activities.provision_pod,
             pod,
-            schedule_to_close_timeout=timedelta(minutes=6),
-            start_to_close_timeout=timedelta(minutes=5),
+            schedule_to_close_timeout=provision_timeout or timedelta(minutes=6),
+            start_to_close_timeout=provision_timeout or timedelta(minutes=5),
             heartbeat_timeout=timedelta(seconds=75),
             cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-            retry_policy=RetryPolicy(maximum_attempts=2),
+            retry_policy=(
+                RetryPolicy(maximum_interval=timedelta(seconds=30))
+                if provision_timeout
+                else RetryPolicy(maximum_attempts=2)
+            ),
         )
         watch = workflow.start_activity_method(
             activities.watch_pod,

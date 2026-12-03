@@ -594,6 +594,11 @@ fixtures and output directory options apply in this mode. Finish pending
 Redis triage work before cutting over an existing OpenShift installation.
 [OpenShift cutover](openshift/README.md#cut-over-triage-to-temporal)
 
+Retry an issue marked `ymir_triage_errored` with
+`make -C openshift retry-triage ISSUE=RHEL-12345`. Historical failures that
+still have an `error_list` entry can be retried by error ID.
+[Retry failed tasks](openshift/README.md#retrying-failed-tasks)
+
 #### Coordinate a package stream in Temporal
 
 The shared controller coordinates downstream fix handoffs for new triage

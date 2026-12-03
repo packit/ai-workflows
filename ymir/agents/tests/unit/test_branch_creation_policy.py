@@ -162,9 +162,13 @@ async def _fake_mcp_tools(*_args, **_kwargs):
 
 
 def _task_payload(data, *, branch: str = "rhel-9.9.0") -> bytes:
-    task = Task.from_issue("RHEL-99999")
-    task.metadata["target_branch"] = branch
-    task.metadata["triage_result"] = {"data": data.model_dump()}
+    task = Task(
+        metadata={
+            "issue": "RHEL-99999",
+            "target_branch": branch,
+            "triage_result": {"data": data.model_dump()},
+        }
+    )
     return task.model_dump_json().encode()
 
 

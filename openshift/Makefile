@@ -54,17 +54,6 @@ suspend-jira-issue-fetcher-todo:
 unsuspend-jira-issue-fetcher-todo:
 	oc patch cronjob jira-issue-fetcher-todo --type merge -p '{"spec":{"suspend":false}}'
 
-suspend-jira-issue-fetcher-sustaining:
-	oc patch cronjob jira-issue-fetcher-sustaining --type merge -p '{"spec":{"suspend":true}}'
-	oc patch cronjob jira-issue-fetcher-todo-sustaining --type merge -p '{"spec":{"suspend":true}}'
-
-unsuspend-jira-issue-fetcher-sustaining:
-	oc patch cronjob jira-issue-fetcher-sustaining --type merge -p '{"spec":{"suspend":false}}'
-	oc patch cronjob jira-issue-fetcher-todo-sustaining --type merge -p '{"spec":{"suspend":false}}'
-
-show-triage-queue:
-	$(call show_queue,triage_queue)
-
 show-rebase-queue-c9s:
 	$(call show_queue,rebase_queue_c9s)
 
@@ -116,9 +105,8 @@ show-error-list:
 	@oc exec deployment/valkey -- valkey-cli --tls --cert /tls/tls.crt --key /tls/tls.key --cacert /etc/pki/service-ca/service-ca.crt --no-raw LRANGE error_list 0 -1 | python3 scripts/error_list.py --file - $(if $(filter true TRUE 1 yes YES,$(INCLUDE_CLOSED)),--include-closed)
 
 # Requeue a specific error_list entry (by the [id=...] shown in show-error-list)
-# onto its priority trigger queue, clearing all ymir_* labels first and
-# resetting attempts to 0. By default it
-# avoids user-triggered maintainer feedback; set USER_TRIGGERED=true to opt in.
+# via Temporal for historical triage or its priority queue for downstream work.
+# Set USER_TRIGGERED=true to opt in to maintainer feedback.
 # Required: ERROR_ID
 requeue-error:
 	@if [ -z "$(ERROR_ID)" ]; then \
@@ -199,6 +187,14 @@ process:
 	oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin submit "$(ISSUE)" \
 		$(if $(filter true,$(FORCE_CVE_TRIAGE)),--force-cve-triage)
 
+retry-triage:
+	@if [ -z "$(ISSUE)" ]; then \
+		echo "Usage: make retry-triage ISSUE=RHEL-XXXX [WAIT=true]"; \
+		exit 1; \
+	fi
+	oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin submit "$(ISSUE)" \
+		--retry-errored $(if $(filter true,$(WAIT)),--wait)
+
 # Manually enqueue a reproducer job (also when TRIAGE_ENQUEUE_REPRODUCER=false).
 # Same interface as the local `make trigger-reproducer` target.
 # Required: JIRA_ISSUE, PACKAGE
@@ -274,8 +270,7 @@ unsuspend-sweeps:
 	run-mr-cleanup \
 	suspend-jira-issue-fetcher unsuspend-jira-issue-fetcher \
 	suspend-jira-issue-fetcher-todo unsuspend-jira-issue-fetcher-todo \
-	suspend-jira-issue-fetcher-sustaining unsuspend-jira-issue-fetcher-sustaining \
-	show-triage-queue show-rebase-queue-c9s show-rebase-queue-c10s \
+	show-rebase-queue-c9s show-rebase-queue-c10s \
 	show-backport-queue-c9s show-backport-queue-c10s \
 	show-rebuild-queue-c9s show-rebuild-queue-c10s \
 	show-triage-queue-sustaining \
@@ -290,6 +285,6 @@ unsuspend-sweeps:
 	logs-rebase-c9s-sustaining logs-rebase-c10s-sustaining \
 	logs-rebuild-c9s-sustaining logs-rebuild-c10s-sustaining \
 	logs-reproducer logs-mcp logs-valkey logs-phoenix \
-	logs-redis-commander logs-otel-collector process trigger-reproducer \
+	logs-redis-commander logs-otel-collector process retry-triage trigger-reproducer \
 	run-sweep-dependency run-sweep-y-stream run-sweep-pr-pending run-sweep-no-patch \
 	suspend-sweeps unsuspend-sweeps

@@ -20,7 +20,7 @@ the tool error, and prints a per-issue summary plus a per-tool-error breakdown
 Usage:
     make show-error-list                               # from openshift/ (preferred)
     python3 scripts/error_list.py                       # fetch via oc directly
-    python3 scripts/error_list.py --queue triage_queue  # any list
+    python3 scripts/error_list.py --queue rebase_queue_c9s  # any list
     python3 scripts/error_list.py --json                # machine-readable
     oc exec deployment/valkey -- valkey-cli --no-raw LRANGE error_list 0 -1 \
         | python3 scripts/error_list.py --file -

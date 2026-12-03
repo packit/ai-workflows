@@ -90,7 +90,12 @@ async def begin_triage_intent(request: TriagePublicationRequest, intent: TriageI
     if intent.retry_label:
         if intent.retry_comment and not skipped:
             await _post_comment(request, "retry-reason", intent.retry_comment)
-        remove.extend([intent.retry_label, JiraLabels.RETRY_NEEDED.value])
+        if intent.retry_label == JiraLabels.TRIAGE_ERRORED.value:
+            # Publication replaces the error label once a new result exists.
+            if not skipped:
+                remove.append(JiraLabels.RETRY_NEEDED.value)
+        else:
+            remove.extend([intent.retry_label, JiraLabels.RETRY_NEEDED.value])
     add = [] if skipped else [JiraLabels.TRIAGE_IN_PROGRESS.value]
     # A Jira label trigger carries a choice to persist the triage mode.
     if intent.triggered_by == "user" and not skipped and intent.triggers:

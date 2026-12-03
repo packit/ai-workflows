@@ -479,8 +479,7 @@ class JiraIssueFetcher:
         Get all existing issue keys from all Redis queues to avoid duplicates
         """
         try:
-            queued_triage_keys = await self._get_queued_triage_issue_keys(redis_conn)
-            queued_reproducer_keys = await self._get_queued_reproducer_issue_keys(redis_conn)
+            existing_keys = await self._get_queued_reproducer_issue_keys(redis_conn)
             # All Redis queues and lists to check
             queue_names = [
                 queue_name
@@ -495,8 +494,6 @@ class JiraIssueFetcher:
                     RedisQueues.REPRODUCER_QUEUE_TODO.value,
                 )
             ]
-
-            existing_keys = set(queued_triage_keys) | queued_reproducer_keys
 
             for queue_name in queue_names:
                 try:
@@ -602,6 +599,32 @@ class JiraIssueFetcher:
         except Exception as e:
             logger.error(f"Error checking existing queue items: {e}")
             raise
+
+    async def _get_queued_reproducer_issue_keys(self, redis_conn: redis.Redis) -> set[str]:
+        """Return reproducer issue keys from one atomic list/ZSET snapshot."""
+        items = await fix_await(
+            redis_conn.eval(
+                "local result = redis.call('LRANGE', KEYS[1], 0, -1); "
+                "for _, item in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do "
+                "table.insert(result, item); end; "
+                "for _, item in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do "
+                "table.insert(result, item); end; return result",
+                3,
+                RedisQueues.REPRODUCER_QUEUE.value,
+                RedisQueues.REPRODUCER_QUEUE_TODO.value,
+                RedisQueues.REPRODUCER_DELAYED_QUEUE.value,
+            )
+        )
+        issue_keys: set[str] = set()
+        for item in items:
+            try:
+                task = Task.model_validate_json(item)
+                issue_key = _issue_key_from_metadata(task.metadata.get("jira_issue"))
+                if issue_key:
+                    issue_keys.add(issue_key)
+            except ValueError as error:
+                logger.warning("Failed to parse queued reproducer task: %s", error)
+        return issue_keys
 
     async def submit_temporal_issues(self, issues: list[dict[str, Any]]) -> int | None:
         if not issues:

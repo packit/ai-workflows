@@ -20,6 +20,7 @@ from ymir.agents.triage.package_coordination import (
     PackageStreamActivities,
     PackageStreamWorkflow,
     plan_package_stream,
+    plan_package_stream_after_sibling_window,
     release_coordinated_triage,
 )
 from ymir.agents.triage.provisioning import TriagePodActivities
@@ -36,6 +37,7 @@ def _control_activities(client: Client, queue: str):
     return [
         *INGRESS_ACTIVITIES,
         plan_package_stream,
+        plan_package_stream_after_sibling_window,
         release_coordinated_triage,
         coordination.submit_package_coordination,
         coordination.submit_sibling_triage,

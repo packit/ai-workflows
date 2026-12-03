@@ -3,6 +3,7 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -190,7 +191,7 @@ async def test_package_workflow_waits_without_pod_and_releases_independent_work(
         ),
     }
     handle = client.get_workflow_handle_for(PackageStreamWorkflow.run, issue.key.workflow_id)
-    async with Worker(client, **worker_config):
+    async with Worker(client, patch_activation_callback=lambda _: False, **worker_config):
         await submit.submit_package_coordination(issue)
         await asyncio.wait_for(capacity.wait(), 15)
         status = await handle.query(PackageStreamWorkflow.status)
@@ -224,6 +225,71 @@ async def test_package_workflow_waits_without_pod_and_releases_independent_work(
         if event.HasField("activity_task_scheduled_event_attributes")
     }
     assert activities == {"plan_package_stream", "submit_sibling_triage", "release_coordinated_triage"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not ADDRESS, reason="Set TEMPORAL_TEST_ADDRESS to a local Temporal server")
+async def test_sibling_deadline_releases_available_finding_without_searching_jira_again(monkeypatch):
+    item = make_work("RHEL-1", package=f"sample-{uuid4().hex}")
+    sibling = JiraMember("RHEL-2", [], "New", ["rhel-9.8.z"])
+    registered = JiraMember(item.issue, [WAITING], "New", ["rhel-9.8.z"])
+    submitted = asyncio.Event()
+    released = []
+    monkeypatch.setattr(coordination, "SIBLING_WINDOW", timedelta(seconds=4))
+
+    async def discover(*_args):
+        return [registered, sibling]
+
+    async def jira_get(path, *, params):
+        assert path == f"issue/{item.issue}"
+        return {
+            "fields": {
+                "status": {"name": registered.status},
+                "labels": registered.labels,
+                "fixVersions": [{"name": version} for version in registered.versions],
+            }
+        }
+
+    flexmock(coordination).should_receive("_discover").replace_with(discover).once()
+    flexmock(coordination).should_receive("jira_api_get").replace_with(jira_get).once()
+
+    @activity.defn(name="submit_sibling_triage")
+    async def submit_missing(issues: dict[str, str]) -> None:
+        assert issues == {sibling.issue: "initial"}
+        submitted.set()
+
+    @activity.defn(name="release_coordinated_triage")
+    async def release(work: CoordinatedTriage, decision: PlannedRelease) -> bool:
+        released.append((work.issue, decision))
+        return True
+
+    client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
+    queue = f"package-test-{uuid4().hex}"
+    submit = PackageStreamActivities(client, queue)
+    async with Worker(
+        client,
+        task_queue=queue,
+        workflows=[PackageStreamWorkflow],
+        activities=[
+            plan_package_stream,
+            coordination.plan_package_stream_after_sibling_window,
+            submit_missing,
+            release,
+        ],
+        workflow_runner=SandboxedWorkflowRunner(
+            restrictions=SandboxRestrictions.default.with_passthrough_modules(
+                PackageStreamWorkflow.__module__
+            )
+        ),
+    ):
+        await submit.submit_package_coordination(item)
+        await asyncio.wait_for(submitted.wait(), 15)
+        handle = client.get_workflow_handle(item.key.workflow_id)
+        status = await handle.query(PackageStreamWorkflow.status)
+        assert sibling.issue in status["blockers"][item.issue]
+        assert not released
+        await asyncio.wait_for(handle.result(), 15)
+        assert released == [(item.issue, PlannedRelease(item.handoffs))]
 
 
 @pytest.mark.parametrize("resolution", [Resolution.REBASE, Resolution.REBUILD])

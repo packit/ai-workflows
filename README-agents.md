@@ -557,6 +557,9 @@ and gateway secret references. The worker module uses `serve_worker_pod` to
 connect to Temporal, prepare the workspace, and report readiness. The workflow
 registers its own Activities and uses `run_in_worker_pod` to provision,
 monitor, and clean up the pod.
+Each OpenShift triage pod requests 2 GiB of memory and has a 4 GiB combined
+limit. The worker requests 1,536 MiB with a 3 GiB limit, and the gateway
+requests 512 MiB with a 1 GiB limit.
 [Worker-pod template](openshift/templates/temporal-worker-pod.yml)
 
 An acknowledgement records the manual request ID and mode in Jira. The

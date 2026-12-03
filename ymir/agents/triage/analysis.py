@@ -25,10 +25,12 @@ from ymir.agents.triage import agent as triage
 from ymir.agents.triage.agent import PreparedApplicability, TriageRunContext, TriageState
 from ymir.agents.triage.applicability import create_triage_applicability_agent
 from ymir.agents.triage.client import triage_issue_workflow_id
+from ymir.agents.triage.local_tools import call_local_tool
 from ymir.agents.triage.pydantic_agent import invoke_pydantic_tool
 from ymir.common.config import rhel_config_override
 from ymir.common.mock_repos import get_mock_local_tool_env
 from ymir.common.models import AssessedApplicabilityResult, CVEEligibilityResult, TriageOutputSchema
+from ymir.common.temporal_tls import TEMPORAL_TLS_PATHS
 from ymir.common.utils import mcp_tools
 from ymir.tools.privileged.jira import SetJiraFieldsToolInput
 from ymir.tools.unprivileged.commands import RunShellCommandTool
@@ -234,6 +236,13 @@ def _durable_tool(schema_tool, *, gateway: bool) -> Tool:
         if gateway:
             async with _gateway(deps.jira_issue, deps.rhel_config_override) as tools:
                 return await invoke_pydantic_tool(name, available_tools=tools, **arguments)
+
+        if url := os.getenv("YMIR_TRIAGE_LOCAL_TOOLS_URL"):
+            return await call_local_tool(
+                url, name, arguments, deps.working_directory, deps.rhel_config_override
+            )
+        if any(name in os.environ for name in TEMPORAL_TLS_PATHS):
+            raise RuntimeError("Local tools sidecar is required when Temporal TLS credentials are configured")
 
         options = {}
         if env := get_mock_local_tool_env(deps.jira_issue):

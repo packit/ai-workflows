@@ -14,6 +14,7 @@ from temporalio.contrib.opentelemetry import TracingInterceptor
 
 from ymir.agents.observability import setup_observability
 from ymir.agents.temporal_worker_pods import READY_FILE
+from ymir.common.temporal_tls import temporal_tls_config
 
 
 async def connect_worker_client(address: str, namespace: str) -> Client:
@@ -22,6 +23,7 @@ async def connect_worker_client(address: str, namespace: str) -> Client:
     return await Client.connect(
         address,
         namespace=namespace,
+        tls=temporal_tls_config(),
         plugins=[PydanticAIPlugin()],
         interceptors=[TracingInterceptor()],
     )

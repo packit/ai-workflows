@@ -8,6 +8,8 @@ from typing import Any
 from temporalio import client as temporal_client
 from temporalio import common as temporal_common
 
+from ymir.common.temporal_tls import temporal_tls_config
+
 CONTROL_QUEUE = "ymir-triage-control"
 INGRESS_WORKFLOW = "TriageIngressWorkflow"
 
@@ -36,7 +38,9 @@ class TriageIntent:
 
 async def connect_triage_ingress():
     address = os.environ["TEMPORAL_ADDRESS"]
-    return await temporal_client.Client.connect(address, namespace=os.getenv("TEMPORAL_NAMESPACE", "default"))
+    return await temporal_client.Client.connect(
+        address, namespace=os.getenv("TEMPORAL_NAMESPACE", "default"), tls=temporal_tls_config()
+    )
 
 
 async def submit_triage_intent(

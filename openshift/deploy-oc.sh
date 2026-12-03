@@ -195,6 +195,7 @@ apply configmap-kerberos-env.yml
 apply configmap-temporal-triage-env.yml
 
 # Temporal and its cluster-local database
+sh scripts/create_temporal_tls_secret.sh jotnar-ymir--jotnar-ymir
 apply imagestream-temporal.yml
 import_image temporal
 temporal_db_secret=$(oc get secret temporal-db --ignore-not-found -o name)
@@ -204,6 +205,7 @@ if [ -z "$temporal_db_secret" ]; then
     unset temporal_db_password
 fi
 apply networkpolicy-temporal.yml
+apply networkpolicy-temporal-db.yml
 apply configmap-temporal-db-init.yml
 apply pvc-temporal-db-data.yml
 apply service-temporal-db.yml

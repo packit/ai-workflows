@@ -44,8 +44,11 @@ the Temporal namespace because its history also contains proposed writes and
 downstream payloads.
 
 The OpenShift deployment runs Temporal with a cluster-local PostgreSQL
-database. An ingress network policy restricts both services to pods in the
-Ymir project. PostgreSQL credentials are stored in an OpenShift Secret.
+database. Its ingress policies allow the Temporal frontend's gRPC port only
+from the controller, execution workers, Jira producers, and operations jobs.
+PostgreSQL accepts traffic from Temporal's server pod on its database port.
+The Temporal frontend also requires a client certificate from the project's
+dedicated CA. PostgreSQL credentials are stored in an OpenShift Secret.
 Workflow history is stored on the database's persistent volume for recovery
 across pod restarts. Closed workflows are retained for seven days.
 
@@ -56,13 +59,18 @@ guest, the E2E controller mounts the guest's system Podman socket. Socket
 access grants control over that Podman instance. Each local controller cleans
 up its labelled pods and volumes on shutdown. Each execution pod uses a
 private workspace and a loopback MCP gateway. Provider
-credentials go to the worker, and the gateway receives the existing Jira and
-packaging credentials.
-Execution pods have service account token automounting disabled in OpenShift.
+credentials and the Temporal client key go to the worker. The privileged
+gateway receives the existing Jira and packaging credentials. Model-directed
+shell and filesystem tools run in a separate loopback-only container with
+the same workspace and without access to the worker's credentials or process
+namespace. Execution pods have service account token automounting disabled
+in OpenShift.
 
 Jira discovery, the CLI, and postponed-issue sweeps submit triage directly
-to Temporal. Access to the Temporal endpoint and namespace permits submitting
-triage requests. Jira discovery checks the trigger author's Jira group and
+to Temporal. Network access and possession of a trusted client certificate
+permit submitting triage requests and reading workflow history in the
+namespace. Treat the controllers, producers, and administrative jobs as
+trusted clients. Jira discovery checks the trigger author's Jira group and
 uses the changelog event as the request identity. The controller reads that
 event before consuming its label and records acknowledgements and terminal
 failures through the Jira gateway. The controller's projected service account

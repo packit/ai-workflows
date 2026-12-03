@@ -54,6 +54,9 @@ spec:
               cpu: 600m
               memory: 1Gi
           volumeMounts:
+            - name: temporal-tls
+              mountPath: /etc/temporal-tls
+              readOnly: true
             - name: rhel-config
               mountPath: /home/beeai/rhel-config.json
               subPath: rhel-config.json
@@ -62,6 +65,13 @@ spec:
               mountPath: /etc/pki/service-ca
               readOnly: true
       volumes:
+        - name: temporal-tls
+          secret:
+            secretName: temporal-mtls  # pragma: allowlist secret
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: client.crt, path: client.crt}
+              - {key: client.key, path: client.key}
         - name: rhel-config
           configMap:
             name: rhel-config

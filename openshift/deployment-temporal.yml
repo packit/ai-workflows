@@ -83,8 +83,26 @@ spec:
               value: "3"
             - name: SQL_VIS_MAX_IDLE_CONNS
               value: "3"
-            - name: TEMPORAL_ALLOW_NO_AUTH
+            - name: TEMPORAL_TLS_REQUIRE_CLIENT_AUTH
               value: "true"
+            - name: TEMPORAL_TLS_SERVER_CERT
+              value: /etc/temporal-tls/server.crt
+            - name: TEMPORAL_TLS_SERVER_KEY
+              value: /etc/temporal-tls/server.key
+            - name: TEMPORAL_TLS_SERVER_CA_CERT
+              value: /etc/temporal-tls/ca.crt
+            - name: TEMPORAL_TLS_INTERNODE_SERVER_NAME
+              value: temporal
+            - name: TEMPORAL_TLS_FRONTEND_CERT
+              value: /etc/temporal-tls/server.crt
+            - name: TEMPORAL_TLS_FRONTEND_KEY
+              value: /etc/temporal-tls/server.key
+            - name: TEMPORAL_TLS_CLIENT1_CA_CERT
+              value: /etc/temporal-tls/ca.crt
+            - name: TEMPORAL_TLS_CLIENT2_CA_CERT
+              value: /etc/temporal-tls/ca.crt
+            - name: TEMPORAL_TLS_FRONTEND_SERVER_NAME
+              value: temporal
             - name: POSTGRES_PWD
               valueFrom:
                 secretKeyRef:
@@ -93,7 +111,7 @@ spec:
           ports:
             - containerPort: 7233
           readinessProbe:
-            grpc:
+            tcpSocket:
               port: 7233
           securityContext:
             allowPrivilegeEscalation: false
@@ -106,10 +124,20 @@ spec:
             limits:
               memory: 1Gi
           volumeMounts:
+            - name: temporal-tls
+              mountPath: /etc/temporal-tls
+              readOnly: true
             - name: dynamic-config
               mountPath: /etc/temporal/config/dynamicconfig
               readOnly: true
       volumes:
+        - name: temporal-tls
+          secret:
+            secretName: temporal-mtls  # pragma: allowlist secret
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: server.crt, path: server.crt}
+              - {key: server.key, path: server.key}
         - name: dynamic-config
           configMap:
             name: temporal-dynamic-config

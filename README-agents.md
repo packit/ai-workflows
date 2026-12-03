@@ -558,8 +558,11 @@ connect to Temporal, prepare the workspace, and report readiness. The workflow
 registers its own Activities and uses `run_in_worker_pod` to provision,
 monitor, and clean up the pod.
 Each OpenShift triage pod requests 3 GiB of memory and has a 6 GiB combined
-limit. The worker requests 2 GiB with a 4 GiB limit, and the gateway requests
-1 GiB with a 2 GiB limit.
+limit. The worker requests 1.5 GiB with a 3 GiB limit, the local-tools
+container requests 512 MiB with a 1 GiB limit, and the privileged gateway
+requests 1 GiB with a 2 GiB limit. Model-directed local tools use the shared
+workspace through the loopback-only tools service. The worker alone mounts the
+Temporal mTLS client key.
 The OpenShift controller admits up to two active triage pods in its namespace
 by default. Set `YMIR_TRIAGE_MAX_ACTIVE_PODS` to a positive integer in the
 `temporal-triage-env` ConfigMap and restart the controller to change the cap.

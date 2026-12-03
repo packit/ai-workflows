@@ -578,6 +578,37 @@ The controller, execution pods, and Jira producers all connect to
 service account to provision execution pods with the existing worker and
 gateway images.
 
+`make deploy` creates the project-local `temporal-mtls` Secret on first use.
+It requires OpenSSL on the machine running the deploy script. The Secret
+contains server and client certificate pairs and a CA bundle. The deploy
+script discards the signing key. For staging installs that apply manifests
+directly, run this from the repository root before applying Temporal workloads:
+
+```bash
+sh openshift/scripts/create_temporal_tls_secret.sh jotnar-ymir--staging
+```
+
+The frontend requires mTLS on port 7233. The network policy allows that
+port from the triage controller, execution pods, producers, and operations
+jobs. PostgreSQL accepts port 5432 from the Temporal server pod. The worker
+mounts the client key separately from the model's local tool container.
+
+Pause producers and let execution pods finish before enabling mTLS on an
+existing installation. Roll out the server, controller, and producer
+manifests together, then resume submissions. When rotating certificates,
+replace the Secret with compatible credentials before they expire and
+restart long-running clients and the server to load the new files.
+
+Operators can use the Temporal CLI from the controller:
+
+```bash
+oc exec deployment/triage-controller -- temporal workflow list
+```
+
+For a direct port-forward, configure the approved client certificate, key,
+and CA files and set `--tls-server-name temporal` to verify the service's
+identity through the local endpoint.
+
 Workflow state stays in the cluster-local `temporal-db-data` claim across
 pod restarts. The Temporal namespace retains closed workflow history for
 seven days. Jira and GitLab remain the durable records for recovery after

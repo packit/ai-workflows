@@ -614,9 +614,11 @@ server excludes package-stream coordination spans, and each sibling triage
 starts its own trace with its analysis and applicability activity.
 
 Eligible sibling rebases with the same target version and rebuilds with the same
-dependency and side tag share one existing downstream handoff. Known issue
-blockers remain visible while independent fixes proceed after the sibling triage
-barrier. The bridge still dispatches individual backport tasks and uses the
+dependency and side tag share one downstream handoff across trigger sources.
+When a batch includes a maintainer request, the first such Jira key leads it and
+the shared task uses the priority queue and maintainer-triggered notifications.
+Known issue blockers remain visible while independent fixes proceed after the
+sibling triage barrier. The bridge still dispatches individual backport tasks and uses the
 existing downstream MR consolidation path.
 
 OpenShift deployment runs a one-shot coordination recovery job after the shared

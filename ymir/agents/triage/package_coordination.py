@@ -223,12 +223,15 @@ def combine_compatible_handoffs(pending: list[CoordinatedTriage], ready: dict[st
             kind = ("rebuild", data.dependency_issue, data.dependency_component, data.side_tag)
         else:
             continue
-        groups.setdefault((kind, item.request.analysis.user_triggered), []).append(item)
+        groups.setdefault(kind, []).append(item)
 
     for group in groups.values():
         if len(group) < 2:
             continue
-        primary, *siblings = group
+        # The shared downstream task inherits the primary's queue and trigger mode.
+        # Give an explicit request priority, using Jira key order within each mode.
+        primary = next((item for item in group if item.request.analysis.user_triggered), group[0])
+        siblings = [item for item in group if item is not primary]
         decision = ready[primary.issue]
         resolution = primary.state.triage_result.resolution.value
         for index, handoff in enumerate(decision.handoffs):

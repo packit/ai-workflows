@@ -80,6 +80,14 @@ The artifact downloader sends the bearer token only to HTTPS pod-log URLs in
 the configured namespace on the exact Konflux or KubeArchive origin. It rejects
 redirects and other caller-supplied URLs before making a request.
 
+### 1.1. Downstream service dependencies
+
+The triage agent depends on the following external services:
+
+| service | purpose | data exchanged | trust model |
+|---|---|---|---|
+| **Brew files** (`internal_repos_host` in RHEL config) | Build artifact retrieval for dependency verification in rebuild decisions | **Outbound**: Package NVR-derived URLs constructed from Brew-validated Jira "Fixed in Build" references: `{internal_repos_host}/brewroot/packages/{package}/{version}/{release}/data/logs/{arch}/installed_pkgs.log`. **Inbound**: Build environment logs (`installed_pkgs.log`) containing installed package lists used to determine which dependency versions were present during the build. | Trusted Red Hat internal service. The verifier in `ymir/common/build_verification.py` uses `ymir/common/installed_packages.py` to extract dependency evidence. This data influences rebuild vs. ALREADY_FIXED resolution. Compromise or manipulation of Brew files responses could cause incorrect triage decisions. Mitigated by network-layer controls and the expectation that the configured files host is an internal Red Hat service. The parser requires valid installed RPM records, parses identities as NEVRA, resolves each unique matching binary RPM through Brew to an authoritative source-package NEVR, and requires consistent architecture evidence before skipping a rebuild. |
+
 ## 2. Assets
 
 | asset | description | sensitivity |

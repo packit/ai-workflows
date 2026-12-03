@@ -5,7 +5,6 @@ Common utility functions shared across the BeeAI system.
 import asyncio
 import logging
 import os
-import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -13,7 +12,6 @@ from pathlib import Path
 from typing import Any, TypeVar, overload
 
 import httpx
-import koji
 from beeai_framework.middleware.trajectory import GlobalTrajectoryMiddleware
 from beeai_framework.tools import Tool, ToolError
 from beeai_framework.tools.mcp import MCPTool
@@ -25,22 +23,11 @@ from pydantic import BaseModel
 from specfile import Specfile
 from specfile.sourcelist import Sourcelist
 from specfile.sources import Patches, Sources
-from specfile.utils import EVR
 
-from ymir.common.base_utils import is_cs_branch
 from ymir.common.config import current_rhel_config_override
-from ymir.common.constants import BREWHUB_URL, CENTOS_STREAM_KOJIHUB_URL
 from ymir.common.logging_setup import get_trajectory_writeable
-from ymir.common.version_utils import (
-    construct_internal_branch_name,
-    get_maintenance_majors,
-    parse_rhel_version,
-)
 
 logger = logging.getLogger(__name__)
-
-FIXED_IN_BUILD_CUSTOM_FIELD = "customfield_10578"
-DOWNSTREAM_COMPONENT_CUSTOM_FIELD = "customfield_10669"  # Downstream Component Name
 
 ToolResultT = TypeVar("ToolResultT", bound=BaseModel)
 
@@ -247,39 +234,6 @@ async def mcp_tools(
             raise
 
 
-def _evr_from_build(build: dict) -> EVR:
-    """Extract an EVR from a Koji build dict."""
-    return EVR(
-        epoch=build.get("epoch") or 0,
-        version=build["version"],
-        release=build["release"],
-    )
-
-
-_YSTREAM_RELEASE_RE = re.compile(r"^(?P<base>.+)\.el(?P<major>\d+)$")
-_ZSTREAM_RELEASE_RE = re.compile(r"^(?P<base>.+)\.el(?P<major>\d+)_\d+$")
-
-
-def _is_inherited_ystream_build(latest: EVR, fixed: EVR) -> bool:
-    """Whether a Y-stream build is the same build as a Z-stream fixed build.
-
-    True only when *latest* carries a plain Y-stream dist tag (``.el9``, used by
-    CentOS Stream and the Brew Y-stream), *fixed* carries a Z-stream dist tag
-    (``.el9_9``) for the same major, and epoch, version and the release base
-    (``1`` in ``1.el9``) are identical.
-    """
-    latest_match = _YSTREAM_RELEASE_RE.match(latest.release)
-    fixed_match = _ZSTREAM_RELEASE_RE.match(fixed.release)
-    return bool(
-        latest_match
-        and fixed_match
-        and latest.epoch == fixed.epoch
-        and latest.version == fixed.version
-        and latest_match["major"] == fixed_match["major"]
-        and latest_match["base"] == fixed_match["base"]
-    )
-
-
 def get_all_sources(spec: Specfile) -> Sources:
     """Collect source tags and entries from every ``%sourcelist`` section."""
     parsed_sections = spec.parsed_sections
@@ -292,217 +246,6 @@ def get_all_patches(spec: Specfile) -> Patches:
     parsed_sections = spec.parsed_sections
     patchlists = [Sourcelist.parse(s, context=spec) for s in parsed_sections if s.id == "patchlist"]
     return Patches(spec.tags(parsed_sections.package).content, patchlists, context=spec)
-
-
-def _get_latest_koji_build(koji_url: str, tag: str, package: str) -> dict | None:
-    """Query a single Koji tag for the latest build of *package*."""
-    builds = koji.ClientSession(koji_url).listTagged(
-        package=package,
-        tag=tag,
-        latest=True,
-        inherit=True,
-        strict=False,
-    )
-    return builds[0] if builds else None
-
-
-def _get_koji_build(koji_url: str, nvr: str) -> dict | None:
-    """Look up a build by NVR on the given Koji instance."""
-    return koji.ClientSession(koji_url).getBuild(nvr)
-
-
-def parse_koji_build_source(build: dict) -> tuple[str, str]:
-    """Return the repository and ref recorded in Koji build metadata."""
-    source = build.get("source")
-    if not isinstance(source, str):
-        raise ValueError("Koji build has no source")
-
-    repository, separator, source_ref = source.rpartition("#")
-    if not separator or not repository or not source_ref:
-        raise ValueError(f"Koji build has an invalid source: {source!r}")
-    return repository, source_ref
-
-
-class NoBuildFoundError(Exception):
-    """Raised when no build exists in any of the queried tags (as opposed to a lookup failure)."""
-
-
-async def _get_latest_build_from_tags(
-    package: str,
-    *tags: str,
-) -> tuple[EVR, str]:
-    """Return the highest-EVR tagged build and its source ref.
-
-    Query all tags concurrently on Brew, then fetch the selected build's
-    metadata to read its source ref.
-
-    Args:
-        package: Package name to look up in each tag.
-        *tags: Brew tags to query in order; the first wins an EVR tie.
-
-    Returns:
-        The selected build's epoch-version-release and source ref.
-
-    Raises:
-        NoBuildFoundError: No queried tag contains a build of ``package``.
-        ValueError: The selected build has no valid source ref.
-    """
-    results = await asyncio.gather(
-        *(asyncio.to_thread(_get_latest_koji_build, BREWHUB_URL, tag, package) for tag in tags),
-    )
-    latest = None
-    for build in results:
-        if build is None:
-            continue
-        evr = _evr_from_build(build)
-        if latest is None or latest[0] < evr:
-            latest = (evr, build["build_id"])
-    if latest is None:
-        raise NoBuildFoundError(f"There are no builds of {package} in {' or '.join(tags)}")
-    evr, build_id = latest
-    session = koji.ClientSession(BREWHUB_URL)
-    metadata = await asyncio.to_thread(session.getBuild, build_id, strict=True)
-    _, source_ref = parse_koji_build_source(metadata)
-    return evr, source_ref
-
-
-async def get_latest_candidate_build(package: str, dist_git_branch: str) -> tuple[EVR, str]:
-    """Find the highest-EVR build in the branch's candidate or z-candidate tag."""
-    return await _get_latest_build_from_tags(
-        package,
-        f"{dist_git_branch}-candidate",
-        f"{dist_git_branch}-z-candidate",
-    )
-
-
-async def get_latest_z_pending_build(package: str, dist_git_branch: str) -> tuple[EVR, str]:
-    """Find the highest-EVR build in the branch's z-pending tag."""
-    return await _get_latest_build_from_tags(
-        package,
-        f"{dist_git_branch}-z-pending",
-    )
-
-
-async def get_latest_buildroot_build(package: str, dist_git_branch: str) -> tuple[EVR, str]:
-    """Find the highest-EVR build in the branch's buildrequires tag."""
-    return await _get_latest_build_from_tags(
-        package,
-        f"{dist_git_branch}-buildrequires",
-    )
-
-
-def _resolve_buildroot_checks(
-    target_branch: str, fix_version: str, rhel_config: dict | None = None
-) -> list[tuple[str, str]]:
-    """Return a list of (koji_hub_url, build_tag) pairs to verify.
-
-    For CS branches with a Z-stream fix_version, both the CS Koji
-    buildroot and the Brew Z-stream buildroot are checked (CS-first
-    approach produces two builds).  CS branches in maintenance phase
-    (z-stream only, no y-stream) are an exception: only the Brew
-    Z-stream buildroot is checked since CentOS Stream Koji is stale.
-    For internal RHEL branches with a Z-stream fix_version, only the
-    Brew Z-stream buildroot is checked.
-
-    Args:
-        target_branch: Dist-git branch receiving the dependency update.
-        fix_version: Jira fix version used to detect a Z-stream target.
-        rhel_config: Optional release configuration used to detect
-            maintenance-only RHEL majors.
-
-    Returns:
-        Koji hub URL and build tag pairs to check, in lookup order.
-    """
-    is_zstream = fix_version.lower().endswith(".z")
-
-    if is_cs_branch(target_branch):
-        if is_zstream and (parsed := parse_rhel_version(fix_version)):
-            major, minor, _ = parsed
-            rhel_branch = construct_internal_branch_name(major, minor)
-            if rhel_config and major in get_maintenance_majors(rhel_config):
-                return [(BREWHUB_URL, f"{rhel_branch}-z-build")]
-            return [
-                (CENTOS_STREAM_KOJIHUB_URL, f"{target_branch}-build"),
-                (BREWHUB_URL, f"{rhel_branch}-z-build"),
-            ]
-        return [(CENTOS_STREAM_KOJIHUB_URL, f"{target_branch}-build")]
-
-    suffix = "-z-build" if is_zstream else "-build"
-    return [(BREWHUB_URL, f"{target_branch}{suffix}")]
-
-
-async def check_build_in_buildroot(
-    target_branch: str,
-    dep_component: str,
-    fixed_in_build_nvr: str,
-    fix_version: str = "",
-) -> bool:
-    """Check if the dependency's fixed build (or newer) is in all relevant buildroots.
-
-    Queries the appropriate Koji instance(s) based on ``target_branch`` and
-    ``fix_version``.  For CS Z-stream fixes, both the CS Koji and Brew
-    Z-stream buildroots are checked (unless the major version is in
-    maintenance, in which case only Brew is checked).
-
-    Args:
-        target_branch: Dist-git branch whose buildroot is checked.
-        dep_component: Dependency package to find in the buildroot.
-        fixed_in_build_nvr: Brew NVR that first contains the required fix.
-        fix_version: Jira fix version used to select Y- or Z-stream tags.
-
-    Returns:
-        ``True`` when every selected buildroot has a build with EVR at least
-        that of ``fixed_in_build_nvr``. Returns ``False`` if the fixed build
-        or any required buildroot build is missing.
-    """
-    from ymir.common.config import load_rhel_config
-
-    rhel_config = await load_rhel_config()
-    checks = _resolve_buildroot_checks(target_branch, fix_version, rhel_config)
-
-    # Always resolve the fixed build's epoch from Brew — the NVR in
-    # Jira's "Fixed in Build" is a Brew NVR (e.g. .el9_8) and may
-    # not exist in CS Koji (which uses .el9).
-    fixed_build_future = asyncio.to_thread(_get_koji_build, BREWHUB_URL, fixed_in_build_nvr)
-    tag_futures = [
-        asyncio.to_thread(_get_latest_koji_build, koji_url, build_tag, dep_component)
-        for koji_url, build_tag in checks
-    ]
-    results = await asyncio.gather(fixed_build_future, *tag_futures)
-    fixed_build = results[0]
-    tag_results = list(zip([tag for _, tag in checks], results[1:], strict=True))
-
-    if not fixed_build:
-        logger.warning(f"Build {fixed_in_build_nvr} not found in Koji")
-        return False
-
-    fixed_evr = _evr_from_build(fixed_build)
-
-    for build_tag, latest in tag_results:
-        if not latest:
-            logger.info(f"No builds of {dep_component} found in {build_tag}")
-            return False
-
-        latest_evr = _evr_from_build(latest)
-
-        if latest_evr >= fixed_evr:
-            logger.info(f"{dep_component} in {build_tag}: {latest['nvr']} >= {fixed_in_build_nvr}")
-        elif not build_tag.endswith("-z-build") and _is_inherited_ystream_build(latest_evr, fixed_evr):
-            # The Y-stream build (e.g. .el9) is the same build the Z-stream fix
-            # (e.g. .el9_9) was made from. Z-stream buildroots keep the strict
-            # comparison.
-            logger.info(
-                f"{dep_component} in {build_tag}: {latest['nvr']} is the same "
-                f"version-release as {fixed_in_build_nvr} (inherited build)"
-            )
-        else:
-            logger.info(
-                f"{dep_component} in {build_tag}: "
-                f"{latest['nvr']} < {fixed_in_build_nvr} — not yet in buildroot"
-            )
-            return False
-
-    return True
 
 
 def extract_text_from_adf(adf_body) -> str:

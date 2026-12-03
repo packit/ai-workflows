@@ -8,6 +8,55 @@ builds after a human enables them on an MR. Local Compose and production
 OpenShift deployments select Konflux for agent validation by default; Copr can
 be selected explicitly.
 
+## Build identity and epoch resolution
+
+Jira's **Fixed in Build** field supplies an NVR without an authoritative epoch.
+Triage may parse it into a provisional `NEVR` to validate its syntax, but the
+parsed epoch is not authoritative. Rebuild dependency checks resolve the build
+against Brew and replace that provisional NEVR before comparing versions.
+An absent or explicitly null epoch in Brew metadata is treated as zero.
+Fixed dependency resolution and rebuilt-package
+verification use Brew.
+
+Resolved builds are immutable values containing an authoritative NEVR and the
+Brew fields needed by verification. The original Jira NVR remains separate.
+Installed binary RPMs are parsed as NEVRA and resolved through `getRPM()` and
+their source package's `getBuild()` metadata; binary and source package versions
+are never assumed to match. Each unique NEVRA is resolved once per verification.
+NVR strings are produced again only when serializing results or calling external
+APIs that require them.
+
+For modular issues, both closed and active Jira searches match the exact raw
+**Downstream Component Name** (`module:stream/package`), alongside the package
+component and fix version. Builds from another modular stream cannot establish
+whether the issue is already fixed. A missing Brew build or rejected NVR requires
+clarification; transport and service failures remain retryable.
+
+Verification examines every discovered closed and active Jira build reference.
+Transient Brew lookup, log retrieval, and Jira query failures propagate to the
+existing task retry handler. Final metadata problems and ambiguous results request
+clarification with all issue keys, NVRs, available Brew NEVRs and build IDs, and the
+collected errors. Neither a transient failure nor an inconclusive comparison
+authorizes a new rebuild.
+
+### Release-stream verification
+
+A "Fixed in Build" reference may name a build that is not available in the
+ticket's release stream. Membership is checked solely through explicit Brew
+tags; dist tags are not used.
+
+Ymir queries the release and matching pending/candidate tags with
+`listTagged(package=..., inherit=True, latest=False)` and compares exact build
+IDs. This includes builds visible through tag inheritance and older builds that
+remain valid after a newer build is tagged. The highest accepted closed build is
+selected only after all candidates are classified. A higher out-of-stream or
+in-progress build cannot hide a lower accepted build.
+
+Brew failures raise `TransientInfrastructureError` and retry. Invalid fix
+versions, missing build IDs, or missing stream configuration request
+clarification; no stream check fails open.
+
+
 ## System Architecture
 
 ```mermaid

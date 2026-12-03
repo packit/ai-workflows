@@ -9,7 +9,7 @@
 | Data Type | Retention | Status | Storage |
 |-----------|-----------|--------|---------|
 | **Git repository clones** | 7 days | ✅ Configured | `git-repos` volume |
-| **Phoenix observability traces** | Infinite (default) | ⚠️ Not configured | PostgreSQL (`phoenix-db-data`, 30Gi) |
+| **Phoenix observability traces** | Infinite (default) | ⚠️ Not configured | PostgreSQL (`phoenix-db-data`, 60Gi) |
 | **Redis task queues** (Jira interaction history) | Indefinite | ⚠️ Not configured | `valkey-data` (2Gi) |
 | **Canonical MR titles** | 30 days | ✅ Configured | `valkey-data` (2Gi) |
 | **Temporary build artifacts** | Agent execution only | ✅ Automatic | Within git clones |
@@ -39,7 +39,7 @@ REPO_CLEANUP_DAYS = 7
 
 **Current:** No retention policy configured (infinite retention). Phoenix uses PostgreSQL
 as its database backend (migrated from SQLite). Data is stored in the `phoenix-db-data`
-PVC (30Gi).
+PVC (60Gi).
 
 **Recommendation:** Add 7-day retention to align with git cleanup policy
 
@@ -62,6 +62,8 @@ env:
 
 **Queues:**
 - Input: `triage_queue`, `rebase_queue_c9s`, `rebase_queue_c10s`, `backport_queue_c9s`, `backport_queue_c10s`, `clarification_needed_queue`
+- Input (sustaining bucket, only used when the sustaining deployments are enabled): `triage_queue_sustaining`, `rebase_queue_{c9s,c10s}_sustaining`, `backport_queue_{c9s,c10s}_sustaining`, `rebuild_queue_{c9s,c10s}_sustaining`, each with its `_todo` priority twin
+- Delayed retries (ZSETs): `triage_queue_delayed`, `triage_queue_delayed_sustaining`
 - Results: `error_list`, `open_ended_analysis_list`, `completed_rebase_list`, `completed_backport_list`
 **Recommendation:** Configure eviction policy and set TTL on completed task lists
 
@@ -75,7 +77,7 @@ env:
 - ✅ Git clones: 7 days automatic cleanup
 
 **Missing Retention:**
-- ⚠️ Phoenix traces: No policy (defaults to infinite, stored in PostgreSQL on 30Gi volume)
+- ⚠️ Phoenix traces: No policy (defaults to infinite, stored in PostgreSQL on 60Gi volume)
 - ⚠️ Redis queues (Jira interaction history): No policy (defaults to indefinite, limited by 2Gi volume)
 
 **Next Review:** 2027-03-04

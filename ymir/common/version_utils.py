@@ -3,11 +3,21 @@ Shared version parsing utilities for RHEL version strings.
 
 This module provides functions for parsing and comparing RHEL version
 strings in various formats (e.g., rhel-9.8, rhel-9.7.z, rhel-9.0.0.z).
+
+This module must stay importable without ``specfile`` installed: the API
+image ships ``ymir/common`` with a minimal dependency set, and importing
+``ymir.common`` (which loads this module) must not require it.
 """
+
+from __future__ import annotations
 
 import asyncio
 import re
 import subprocess
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    pass
 
 _DIST_TAG_RE = re.compile(r"\.el(\d+)(_\d+)?")
 
@@ -316,10 +326,11 @@ def nvr_to_cs_nvr(nvr: str) -> str | None:
 
 def get_fix_version_variants(fix_version: str) -> list[str]:
     """
-    Return both Y-stream and Z-stream forms for a given fixVersion.
+    Return the original, Y-stream, and canonical Z-stream fixVersion forms.
 
     During GA transitions, the same release may appear as either
-    rhel-X.Y or rhel-X.Y.z. Returns both so JQL queries can match either.
+    rhel-X.Y, rhel-X.Y.z, or rhel-X.Y.0.z. Always include all canonical forms
+    so a normalized input still matches Jira issues using explicit ``.0.z``.
 
     Returns [fix_version] unchanged if parsing fails.
     """
@@ -328,7 +339,16 @@ def get_fix_version_variants(fix_version: str) -> list[str]:
         return [fix_version]
 
     major, minor, _is_zstream = parsed
-    return [f"rhel-{major}.{minor}", f"rhel-{major}.{minor}.z"]
+    return list(
+        dict.fromkeys(
+            (
+                f"rhel-{major}.{minor}",
+                f"rhel-{major}.{minor}.z",
+                f"rhel-{major}.{minor}.0.z",
+                fix_version,
+            )
+        )
+    )
 
 
 async def is_older_zstream(

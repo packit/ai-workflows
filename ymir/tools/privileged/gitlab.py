@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import time
@@ -29,7 +30,12 @@ from ogr.services.gitlab.pull_request import GitlabPullRequest
 from pydantic import BaseModel, Field
 
 from ymir.common.base_utils import run_subprocess
-from ymir.common.constants import AIOHTTP_TIMEOUT, GITLAB_MR_PAGE_SIZE
+from ymir.common.constants import (
+    AIOHTTP_TIMEOUT,
+    GIT_SUBPROCESS_MAX_RETRIES,
+    GIT_SUBPROCESS_RETRY_BACKOFF_BASE,
+    GITLAB_MR_PAGE_SIZE,
+)
 from ymir.common.gitlab_api import gitlab_headers, is_private_gitlab, search_gitlab_project_mrs
 from ymir.common.http_utils import aiohttp_get_with_retries
 from ymir.common.models import (
@@ -51,6 +57,11 @@ logger = logging.getLogger(__name__)
 
 _STDERR_HINT_MAX = 500
 
+# Git subprocess retries (clone/fetch) deliberately retry on ~all failures,
+# not just network symptoms: the stderr text is too unreliable to classify
+# (the same message can trail both transient and permanent causes), and the
+# cost of retrying a permanent failure a few times is acceptable.
+
 
 def _git_subprocess_error(stderr: str | None, message: str) -> ToolError:
     """Log a git subprocess failure at ERROR level and return a ToolError with a stderr hint."""
@@ -67,6 +78,8 @@ async def _run_git_cmd(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     timeout: float | None = 3600,
+    retry_transient: bool = False,
+    retry_cleanup_path: Path | None = None,
 ) -> str | None:
     """Run a git subprocess with structured logging, timing, and error handling.
 
@@ -76,29 +89,58 @@ async def _run_git_cmd(
         cwd: Working directory for the subprocess.
         env: Environment variables to pass to the subprocess.
         timeout: Timeout in seconds, or None for no timeout.
+        retry_transient: Retry failed commands with exponential backoff,
+            accepting that a permanent failure costs a few extra attempts,
+            mirroring the HTTP retry policy in aiohttp_get_with_retries.
+            Used for clone/fetch, whose failures are mostly network-related
+            and whose stderr cannot be reliably classified as transient.
+        retry_cleanup_path: Remove this directory before each retry. Needed
+            for `git clone`, whose failed attempts leave a populated
+            destination that git refuses to clone into again.
 
     Raises:
         ToolError: If the command fails or times out.
     """
-    logger.info("%s", label)
-    t0 = time.monotonic()
-    try:
-        coro = run_subprocess(command, cwd=cwd, env=env)
-        if timeout is not None:
-            returncode, stdout, stderr = await asyncio.wait_for(coro, timeout=timeout)
-        else:
-            returncode, stdout, stderr = await coro
-    except TimeoutError:
+    attempts = GIT_SUBPROCESS_MAX_RETRIES if retry_transient else 1
+    for attempt in range(attempts):
+        logger.info("%s", label)
+        t0 = time.monotonic()
+        try:
+            coro = run_subprocess(command, cwd=cwd, env=env)
+            if timeout is not None:
+                returncode, stdout, stderr = await asyncio.wait_for(coro, timeout=timeout)
+            else:
+                returncode, stdout, stderr = await coro
+        except TimeoutError:
+            elapsed = time.monotonic() - t0
+            logger.error("%s timed out after %.1fs", label, elapsed)
+            raise ToolError(f"{label} timed out after {int(timeout)}s") from None
         elapsed = time.monotonic() - t0
-        logger.error("%s timed out after %.1fs", label, elapsed)
-        raise ToolError(f"{label} timed out after {int(timeout)}s") from None
-    elapsed = time.monotonic() - t0
-    if returncode:
-        raise _git_subprocess_error(
-            stderr, f"{label} failed (exit_code={returncode}, elapsed={elapsed:.1f}s)"
-        )
-    logger.info("%s completed in %.1fs", label, elapsed)
-    return stdout
+        if returncode:
+            if retry_transient and attempt < attempts - 1:
+                if retry_cleanup_path is not None:
+                    # A failed `git clone` leaves a populated destination and
+                    # git refuses to clone into a non-empty directory — remove
+                    # the partial clone so the retry starts clean.
+                    await asyncio.to_thread(_remove_existing_clone_path, retry_cleanup_path)
+                delay = GIT_SUBPROCESS_RETRY_BACKOFF_BASE * (2**attempt) + random.uniform(0, 1)  # noqa: S311
+                logger.warning(
+                    "%s failed (exit_code=%d, elapsed=%.1fs), retrying in %.1fs (attempt %d/%d)",
+                    label,
+                    returncode,
+                    elapsed,
+                    delay,
+                    attempt + 1,
+                    attempts,
+                )
+                await asyncio.sleep(delay)
+                continue
+            raise _git_subprocess_error(
+                stderr, f"{label} failed (exit_code={returncode}, elapsed={elapsed:.1f}s)"
+            )
+        logger.info("%s completed in %.1fs", label, elapsed)
+        return stdout
+    return None  # unreachable: the loop always returns or raises
 
 
 # GitLab access levels: Guest (10), Reporter (20), Developer (30),
@@ -685,6 +727,7 @@ class CloneRepositoryTool(Tool[CloneRepositoryToolInput, ToolRunOptions, StringT
                     label=f"git fetch {safe_url} branch={branch}",
                     cwd=clone_path,
                     env=git_env,
+                    retry_transient=True,
                 )
 
                 await _run_git_cmd(
@@ -700,6 +743,8 @@ class CloneRepositoryTool(Tool[CloneRepositoryToolInput, ToolRunOptions, StringT
                     ["git", *auth_args, "clone", repository, str(clone_path)],
                     label=f"git clone {safe_url}",
                     env=git_env,
+                    retry_transient=True,
+                    retry_cleanup_path=clone_path,
                 )
 
         return StringToolOutput(result=f"Successfully cloned the specified repository to {clone_path}")
@@ -810,6 +855,7 @@ class FetchBranchTool(Tool[FetchBranchToolInput, ToolRunOptions, StringToolOutpu
                 cwd=clone_path,
                 env=git_env,
                 timeout=None,
+                retry_transient=True,
             )
 
         return StringToolOutput(result=f"Successfully fetched branch {branch} from {safe_url}")
@@ -865,6 +911,7 @@ class FetchCommitTool(Tool[FetchCommitToolInput, ToolRunOptions, StringToolOutpu
             cwd=clone_path,
             env=git_env,
             timeout=None,
+            retry_transient=True,
         )
 
         return StringToolOutput(result=destination)

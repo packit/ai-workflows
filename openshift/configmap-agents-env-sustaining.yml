@@ -1,0 +1,14 @@
+apiVersion: v1
+data:
+  # Component owners for sustaining streams are mailing lists, which GitLab
+  # cannot assign, so reviewer assignment stays off for this bucket.
+  ASSIGN_MR_REVIEWERS: "false"
+  # The SE deployment runs with Jira status transitions enabled.
+  JIRA_ALLOW_STATUS_CHANGES: "true"
+  # Build with Copr for every RHEL major the sustaining bucket handles,
+  # instead of the shared gateway's default Konflux backend.
+  COPR_RHEL_MAJORS: "8,9,10"
+immutable: false
+kind: ConfigMap
+metadata:
+  name: agents-env-sustaining

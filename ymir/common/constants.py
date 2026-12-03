@@ -1,3 +1,4 @@
+import os
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from string import Template
@@ -21,12 +22,33 @@ GITLAB_REDHAT_API_PREFIX = "/api/v4/projects/redhat%2F"
 
 YMIR_USER_AGENT = "redhat-ymir-agent"
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=30)
+# Generous cap used only by the GitHub patch-fetch tools: observed egress
+# latency to api.github.com reaches ~30s in the cluster and must not fail
+# otherwise-valid patch fetches. Connection establishment fails fast
+# (connect=10) and transient connection failures are retried by
+# aiohttp_get_with_retries.
+GITHUB_AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=120, connect=10)
+# Tighter cap for the GitHub metadata tools (get_github_pull_request,
+# get_github_compare): ExtractUpstreamRepositoryTool calls them through the
+# MCP gateway under its own 120s overall deadline, so a 120s-per-request cap
+# would let one hung request consume the entire budget. With retries
+# (3 attempts + backoff) a 30s cap keeps the worst case under the deadline.
+GITHUB_METADATA_AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 AIOHTTP_RETRYABLE_STATUS_CODES = frozenset({503})
 AIOHTTP_MAX_RETRIES = 3
 AIOHTTP_RETRY_BACKOFF_BASE = 2
+# Same policy for git subprocesses (clone/fetch): failures are retried with
+# exponential backoff regardless of the error text, accepting the cost of a
+# few extra attempts when the failure is permanent.
+GIT_SUBPROCESS_MAX_RETRIES = 3
+GIT_SUBPROCESS_RETRY_BACKOFF_BASE = 2
 
 BREWHUB_URL = "https://brewhub.engineering.redhat.com/brewhub"
 CENTOS_STREAM_KOJIHUB_URL = "https://kojihub.stream.centos.org/kojihub"
+
+FIXED_IN_BUILD_CUSTOM_FIELD = "customfield_10578"
+FIXED_IN_BUILD_JQL_FIELD = "cf[10578]"
+DOWNSTREAM_COMPONENT_CUSTOM_FIELD = "customfield_10669"
 
 JIRA_SEARCH_PATH = "rest/api/3/search/jql"
 
@@ -47,6 +69,29 @@ POST_PUSH_TESTING_TIMEOUT = timedelta(hours=3)
 POST_PUSH_TESTING_TIMEOUT_STR = "3 hours"
 
 
+def is_sustaining_deployment() -> bool:
+    """Return True when this process belongs to the sustaining bucket.
+
+    The bucket is a deployment-level property: the sustaining agent and fetcher
+    deployments run with ``SUSTAINING=true``, consume their own queue family
+    and mount their own Vertex credentials. Agents never decide the bucket from
+    a per-issue check.
+    """
+    return os.getenv("SUSTAINING", "false").lower() == "true"
+
+
+# Plain Jira label marking SE-owned (sustaining) issues. It is the
+# authoritative bucket signal at ingestion: deployment-scoped components follow
+# their own flag, while shared ones (fetchers, sweeps) use the issue label to
+# keep work in the right queue family.
+SUSTAINING_LABEL = "sustaining"
+
+
+def is_sustaining_issue(labels: list[str] | set[str] | None) -> bool:
+    """Return True when the issue carries the sustaining label."""
+    return bool(labels) and SUSTAINING_LABEL in labels
+
+
 class RedisQueues(Enum):
     """Constants for Redis queue names used by Ymir agents"""
 
@@ -55,6 +100,12 @@ class RedisQueues(Enum):
     # agent BRPOPs from [TRIAGE_QUEUE_TODO, TRIAGE_QUEUE] so Redis serves the
     # priority queue first whenever it has anything.
     TRIAGE_QUEUE_TODO = "triage_queue_todo"
+    # Sustaining-bucket twin of the triage queues. A separate list family keeps
+    # the two deployment pools (and their Vertex billing) from consuming each
+    # other's work; the source queue itself is the bucket signal, so retries
+    # replay into the same family without carrying any extra state.
+    TRIAGE_QUEUE_SUSTAINING = "triage_queue_sustaining"
+    TRIAGE_QUEUE_SUSTAINING_TODO = "triage_queue_sustaining_todo"
     REBASE_QUEUE_C9S = "rebase_queue_c9s"
     REBASE_QUEUE_C10S = "rebase_queue_c10s"
     BACKPORT_QUEUE_C9S = "backport_queue_c9s"
@@ -66,6 +117,16 @@ class RedisQueues(Enum):
     REBASE_QUEUE_C10S_TODO = "rebase_queue_c10s_todo"
     BACKPORT_QUEUE_C9S_TODO = "backport_queue_c9s_todo"
     BACKPORT_QUEUE_C10S_TODO = "backport_queue_c10s_todo"
+    # Sustaining-bucket twins of the downstream queues (SUSTAINING=true
+    # deployments). The _todo priority twins are derived by priority_twin().
+    REBASE_QUEUE_C9S_SUSTAINING = "rebase_queue_c9s_sustaining"
+    REBASE_QUEUE_C10S_SUSTAINING = "rebase_queue_c10s_sustaining"
+    BACKPORT_QUEUE_C9S_SUSTAINING = "backport_queue_c9s_sustaining"
+    BACKPORT_QUEUE_C10S_SUSTAINING = "backport_queue_c10s_sustaining"
+    REBASE_QUEUE_C9S_SUSTAINING_TODO = "rebase_queue_c9s_sustaining_todo"
+    REBASE_QUEUE_C10S_SUSTAINING_TODO = "rebase_queue_c10s_sustaining_todo"
+    BACKPORT_QUEUE_C9S_SUSTAINING_TODO = "backport_queue_c9s_sustaining_todo"
+    BACKPORT_QUEUE_C10S_SUSTAINING_TODO = "backport_queue_c10s_sustaining_todo"
     CLARIFICATION_NEEDED_QUEUE = "clarification_needed_queue"
     ERROR_LIST = "error_list"
     OPEN_ENDED_ANALYSIS_LIST = "open_ended_analysis_list"
@@ -75,6 +136,11 @@ class RedisQueues(Enum):
     REBUILD_QUEUE_C10S = "rebuild_queue_c10s"
     REBUILD_QUEUE_C9S_TODO = "rebuild_queue_c9s_todo"
     REBUILD_QUEUE_C10S_TODO = "rebuild_queue_c10s_todo"
+    # Sustaining-bucket twins of the rebuild queues.
+    REBUILD_QUEUE_C9S_SUSTAINING = "rebuild_queue_c9s_sustaining"
+    REBUILD_QUEUE_C10S_SUSTAINING = "rebuild_queue_c10s_sustaining"
+    REBUILD_QUEUE_C9S_SUSTAINING_TODO = "rebuild_queue_c9s_sustaining_todo"
+    REBUILD_QUEUE_C10S_SUSTAINING_TODO = "rebuild_queue_c10s_sustaining_todo"
     COMPLETED_REBUILD_LIST = "completed_rebuild_list"
     REBASE_QUEUE = "rebase_queue"
     BACKPORT_QUEUE = "backport_queue"
@@ -86,12 +152,17 @@ class RedisQueues(Enum):
     # {"mr_url": ..., "gating": bool}. Deliberately not in input_queues() --
     # its tasks carry no Jira issue key for the issue fetcher to dedup on.
     MR_TESTING_QUEUE = "mr_testing_queue"
+    # Sustaining twin of the consolidation hash, consumed by the sustaining
+    # consolidation workers. Also a hash, not a list.
+    MERGE_CONSOLIDATION_QUEUE_SUSTAINING = "merge_consolidation_queue_sustaining"
     REPRODUCER_QUEUE = "reproducer_queue"
     REPRODUCER_QUEUE_TODO = "reproducer_queue_todo"
     COMPLETED_REPRODUCER_LIST = "completed_reproducer_list"
-    # Redis ZSET (score = unix ready-time) for delayed reproducer retries.
+    # Redis ZSETs (score = unix ready-time) for delayed agent retries.
     # Not a BRPOP list — excluded from all_queues().
     REPRODUCER_DELAYED_QUEUE = "reproducer_queue_delayed"
+    TRIAGE_DELAYED_QUEUE = "triage_queue_delayed"
+    TRIAGE_DELAYED_QUEUE_SUSTAINING = "triage_queue_delayed_sustaining"
     # Redis scalar counter (INCR) assigning unique, stable ids to error_list
     # entries so a specific failure can be requeued by id. Not a list/hash/zset
     # — excluded from all_queues().
@@ -106,7 +177,10 @@ class RedisQueues(Enum):
             if q
             not in (
                 cls.MERGE_CONSOLIDATION_QUEUE,
+                cls.MERGE_CONSOLIDATION_QUEUE_SUSTAINING,
                 cls.REPRODUCER_DELAYED_QUEUE,
+                cls.TRIAGE_DELAYED_QUEUE,
+                cls.TRIAGE_DELAYED_QUEUE_SUSTAINING,
                 cls.ERROR_ID_COUNTER,
             )
         }
@@ -117,6 +191,8 @@ class RedisQueues(Enum):
         return {
             cls.TRIAGE_QUEUE.value,
             cls.TRIAGE_QUEUE_TODO.value,
+            cls.TRIAGE_QUEUE_SUSTAINING.value,
+            cls.TRIAGE_QUEUE_SUSTAINING_TODO.value,
             cls.REBASE_QUEUE_C9S.value,
             cls.REBASE_QUEUE_C10S.value,
             cls.BACKPORT_QUEUE_C9S.value,
@@ -129,6 +205,18 @@ class RedisQueues(Enum):
             cls.BACKPORT_QUEUE_C10S_TODO.value,
             cls.REBUILD_QUEUE_C9S_TODO.value,
             cls.REBUILD_QUEUE_C10S_TODO.value,
+            cls.REBASE_QUEUE_C9S_SUSTAINING.value,
+            cls.REBASE_QUEUE_C10S_SUSTAINING.value,
+            cls.BACKPORT_QUEUE_C9S_SUSTAINING.value,
+            cls.BACKPORT_QUEUE_C10S_SUSTAINING.value,
+            cls.REBUILD_QUEUE_C9S_SUSTAINING.value,
+            cls.REBUILD_QUEUE_C10S_SUSTAINING.value,
+            cls.REBASE_QUEUE_C9S_SUSTAINING_TODO.value,
+            cls.REBASE_QUEUE_C10S_SUSTAINING_TODO.value,
+            cls.BACKPORT_QUEUE_C9S_SUSTAINING_TODO.value,
+            cls.BACKPORT_QUEUE_C10S_SUSTAINING_TODO.value,
+            cls.REBUILD_QUEUE_C9S_SUSTAINING_TODO.value,
+            cls.REBUILD_QUEUE_C10S_SUSTAINING_TODO.value,
             cls.CLARIFICATION_NEEDED_QUEUE.value,
             cls.REBASE_QUEUE.value,
             cls.BACKPORT_QUEUE.value,
@@ -155,34 +243,126 @@ class RedisQueues(Enum):
         return f"{queue}_todo"
 
     @classmethod
-    def get_rebase_queue_for_branch(cls, target_branch: str | None, user_triggered: bool = False) -> str:
+    def triage_queue(cls, user_triggered: bool = False, sustaining: bool | None = None) -> str:
+        """Return this deployment's triage input queue; the priority twin if triggered."""
+        if sustaining is None:
+            sustaining = is_sustaining_deployment()
+        base = cls.TRIAGE_QUEUE_SUSTAINING.value if sustaining else cls.TRIAGE_QUEUE.value
+        return cls.priority_twin(base) if user_triggered else base
+
+    @classmethod
+    def triage_delayed_queue(cls, sustaining: bool | None = None) -> str:
+        """Return this deployment's delayed (ZSET) triage retry queue."""
+        if sustaining is None:
+            sustaining = is_sustaining_deployment()
+        return cls.TRIAGE_DELAYED_QUEUE_SUSTAINING.value if sustaining else cls.TRIAGE_DELAYED_QUEUE.value
+
+    @classmethod
+    def _select_bucket(
+        cls,
+        current_c9s: "RedisQueues",
+        current_c10s: "RedisQueues",
+        sustaining_c9s: "RedisQueues",
+        sustaining_c10s: "RedisQueues",
+        use_c9s: bool,
+        sustaining: bool | None,
+    ) -> str:
+        """Return the queue for the branch family and the deployment's bucket."""
+        if sustaining is None:
+            sustaining = is_sustaining_deployment()
+        if use_c9s:
+            return sustaining_c9s.value if sustaining else current_c9s.value
+        return sustaining_c10s.value if sustaining else current_c10s.value
+
+    @classmethod
+    def get_rebase_queue_for_branch(
+        cls,
+        target_branch: str | None,
+        user_triggered: bool = False,
+        sustaining: bool | None = None,
+    ) -> str:
         """Return rebase queue for the branch; the priority twin if user-triggered."""
-        base = (
-            cls.REBASE_QUEUE_C9S.value
-            if target_branch and cls._use_c9s_branch(target_branch)
-            else cls.REBASE_QUEUE_C10S.value
+        base = cls._select_bucket(
+            cls.REBASE_QUEUE_C9S,
+            cls.REBASE_QUEUE_C10S,
+            cls.REBASE_QUEUE_C9S_SUSTAINING,
+            cls.REBASE_QUEUE_C10S_SUSTAINING,
+            bool(target_branch and cls._use_c9s_branch(target_branch)),
+            sustaining,
         )
         return cls.priority_twin(base) if user_triggered else base
 
     @classmethod
-    def get_backport_queue_for_branch(cls, target_branch: str | None, user_triggered: bool = False) -> str:
+    def get_backport_queue_for_branch(
+        cls,
+        target_branch: str | None,
+        user_triggered: bool = False,
+        sustaining: bool | None = None,
+    ) -> str:
         """Return backport queue for the branch; the priority twin if user-triggered."""
-        base = (
-            cls.BACKPORT_QUEUE_C9S.value
-            if target_branch and cls._use_c9s_branch(target_branch)
-            else cls.BACKPORT_QUEUE_C10S.value
+        base = cls._select_bucket(
+            cls.BACKPORT_QUEUE_C9S,
+            cls.BACKPORT_QUEUE_C10S,
+            cls.BACKPORT_QUEUE_C9S_SUSTAINING,
+            cls.BACKPORT_QUEUE_C10S_SUSTAINING,
+            bool(target_branch and cls._use_c9s_branch(target_branch)),
+            sustaining,
         )
         return cls.priority_twin(base) if user_triggered else base
 
     @classmethod
-    def get_rebuild_queue_for_branch(cls, target_branch: str | None, user_triggered: bool = False) -> str:
+    def get_rebuild_queue_for_branch(
+        cls,
+        target_branch: str | None,
+        user_triggered: bool = False,
+        sustaining: bool | None = None,
+    ) -> str:
         """Return rebuild queue for the branch; the priority twin if user-triggered."""
-        base = (
-            cls.REBUILD_QUEUE_C9S.value
-            if target_branch and cls._use_c9s_branch(target_branch)
-            else cls.REBUILD_QUEUE_C10S.value
+        base = cls._select_bucket(
+            cls.REBUILD_QUEUE_C9S,
+            cls.REBUILD_QUEUE_C10S,
+            cls.REBUILD_QUEUE_C9S_SUSTAINING,
+            cls.REBUILD_QUEUE_C10S_SUSTAINING,
+            bool(target_branch and cls._use_c9s_branch(target_branch)),
+            sustaining,
         )
         return cls.priority_twin(base) if user_triggered else base
+
+    @classmethod
+    def get_backport_queue_for_container(cls, container_version: str, sustaining: bool | None = None) -> str:
+        """Return the backport input queue this agent deployment consumes."""
+        return cls._select_bucket(
+            cls.BACKPORT_QUEUE_C9S,
+            cls.BACKPORT_QUEUE_C10S,
+            cls.BACKPORT_QUEUE_C9S_SUSTAINING,
+            cls.BACKPORT_QUEUE_C10S_SUSTAINING,
+            container_version == "c9s",
+            sustaining,
+        )
+
+    @classmethod
+    def get_rebase_queue_for_container(cls, container_version: str, sustaining: bool | None = None) -> str:
+        """Return the rebase input queue this agent deployment consumes."""
+        return cls._select_bucket(
+            cls.REBASE_QUEUE_C9S,
+            cls.REBASE_QUEUE_C10S,
+            cls.REBASE_QUEUE_C9S_SUSTAINING,
+            cls.REBASE_QUEUE_C10S_SUSTAINING,
+            container_version == "c9s",
+            sustaining,
+        )
+
+    @classmethod
+    def get_rebuild_queue_for_container(cls, container_version: str, sustaining: bool | None = None) -> str:
+        """Return the rebuild input queue this agent deployment consumes."""
+        return cls._select_bucket(
+            cls.REBUILD_QUEUE_C9S,
+            cls.REBUILD_QUEUE_C10S,
+            cls.REBUILD_QUEUE_C9S_SUSTAINING,
+            cls.REBUILD_QUEUE_C10S_SUSTAINING,
+            container_version == "c9s",
+            sustaining,
+        )
 
     @classmethod
     def get_reproducer_queue(cls, user_triggered: bool = False) -> str:
@@ -255,6 +435,7 @@ class JiraLabels(Enum):
     YMIR_POSTPONED_PR_PENDING = "ymir_postponed_pr_pending"
 
     TRIAGED_NOT_AFFECTED = "ymir_triaged_not_affected"
+    TRIAGED_ALREADY_FIXED = "ymir_triaged_already_fixed"
 
     RETRY_NEEDED = "ymir_retry_needed"
 

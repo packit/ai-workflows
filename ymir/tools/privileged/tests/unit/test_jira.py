@@ -19,6 +19,7 @@ from ymir.tools.privileged.jira import (
     FixApproach,
     GetJiraDetailsTool,
     SearchJiraIssuesTool,
+    SearchJiraIssuesToolInput,
     SetJiraFieldsTool,
     Severity,
     VerifyIssueAuthorTool,
@@ -37,6 +38,64 @@ def _create_async_return(value):
         return value
 
     return async_return()
+
+
+@pytest.mark.asyncio
+async def test_search_jira_issues_follows_next_page_token():
+    tokens = []
+
+    @asynccontextmanager
+    async def post(url, json, headers):
+        assert json["maxResults"] == 50
+        tokens.append(json.get("nextPageToken"))
+
+        async def response_json():
+            if len(tokens) == 1:
+                return {"issues": [{"key": "RHEL-1", "fields": {}}], "nextPageToken": "next"}
+            return {"issues": [{"key": "RHEL-2", "fields": {}}], "isLast": True}
+
+        yield flexmock(json=response_json, raise_for_status=lambda: None, status=200)
+
+    flexmock(aiohttp.ClientSession).should_receive("post").replace_with(post)
+
+    tool_input = SearchJiraIssuesToolInput.model_construct(
+        jql="project = RHEL", fields=None, max_results=50, fetch_all=True
+    )
+    result = await SearchJiraIssuesTool()._run(tool_input, None, None)
+
+    assert [issue["key"] for issue in result.result] == ["RHEL-1", "RHEL-2"]
+    assert tokens == [None, "next"]
+
+
+@pytest.mark.asyncio
+async def test_search_jira_issues_follows_valid_pagination_beyond_ten_thousand_results():
+    page = 0
+
+    @asynccontextmanager
+    async def post(url, json, headers):
+        nonlocal page
+        page += 1
+        last = page == 201
+        payload = {"issues": [{"key": f"RHEL-{page}-{index}"} for index in range(50)]}
+        if not last:
+            payload["nextPageToken"] = f"page-{page}"
+        else:
+            payload["isLast"] = True
+
+        async def response_json():
+            return payload
+
+        yield flexmock(json=response_json, raise_for_status=lambda: None, status=200)
+
+    flexmock(aiohttp.ClientSession).should_receive("post").replace_with(post)
+
+    tool_input = SearchJiraIssuesToolInput.model_construct(
+        jql="project = RHEL", fields=None, max_results=50, fetch_all=True
+    )
+    result = await SearchJiraIssuesTool()._run(tool_input, None, None)
+
+    assert len(result.result) == 10050
+    assert page == 201
 
 
 @pytest.fixture(autouse=True)

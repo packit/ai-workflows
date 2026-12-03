@@ -1,9 +1,10 @@
 import logging
+import re
 from pathlib import Path
 from textwrap import dedent
 
 from beeai_framework.memory import UnconstrainedMemory
-from beeai_framework.tools import Tool
+from beeai_framework.tools import Tool, ToolError
 from pydantic import BaseModel, Field
 
 from ymir.agents.cve_applicability_agent import build_applicability_prompt, create_applicability_agent
@@ -16,8 +17,15 @@ from ymir.agents.utils import (
     is_reasoning_enabled,
     run_tool,
 )
+from ymir.common.brew import (
+    InvalidDependencyDataError,
+    PermanentValidationError,
+    TransientInfrastructureError,
+    check_build_in_buildroot,
+    resolve_brew_build,
+)
 from ymir.common.config import load_rhel_config
-from ymir.common.constants import JiraLabels
+from ymir.common.constants import FIXED_IN_BUILD_CUSTOM_FIELD, JiraLabels
 from ymir.common.cve import extract_cve_ids
 from ymir.common.models import (
     ApplicabilityResult,
@@ -27,10 +35,20 @@ from ymir.common.models import (
     Resolution,
     TriageEligibility,
 )
-from ymir.common.utils import FIXED_IN_BUILD_CUSTOM_FIELD, check_build_in_buildroot
 from ymir.common.version_utils import get_inherited_dependency_fix_version
 
 logger = logging.getLogger(__name__)
+
+
+def _jira_issue_not_accessible(error: Exception) -> bool:
+    """Return whether a Jira tool error means the issue is missing or forbidden."""
+    for exc in (error, getattr(error, "cause", None), error.__cause__):
+        if getattr(exc, "status", None) in (403, 404, 410):
+            return True
+    context = getattr(error, "context", None)
+    additional = context.get("additional_context") if isinstance(context, dict) else None
+    exception_text = str(additional.get("exception", "")) if isinstance(additional, dict) else ""
+    return bool(re.search(r"ClientResponseError: (403|404|410)\b", exception_text))
 
 
 def build_rebuild_siblings_jql(
@@ -46,6 +64,7 @@ def build_rebuild_siblings_jql(
         fix_version=fix_version,
         excluded_labels=[
             JiraLabels.TRIAGED_NOT_AFFECTED.value,
+            JiraLabels.TRIAGED_ALREADY_FIXED.value,
             JiraLabels.TRIAGED_BACKPORT.value,
             JiraLabels.TRIAGED_REBASE.value,
             *JiraLabels.deferred_triage_labels(),
@@ -105,9 +124,6 @@ async def find_rebuild_siblings(
         return [], ""
 
     try:
-        inherited_fix_version = get_inherited_dependency_fix_version(
-            rebuild_data.fix_version, await load_rhel_config()
-        )
         jql = build_rebuild_siblings_jql(
             issue_key=jira_issue,
             component=rebuild_data.package,
@@ -129,6 +145,14 @@ async def find_rebuild_siblings(
         return [], ""
 
     logger.info(f"Analyzing {len(candidates)} sibling candidates for {jira_issue}")
+
+    inherited_dependency_fix_version = None
+    try:
+        inherited_dependency_fix_version = get_inherited_dependency_fix_version(
+            rebuild_data.fix_version, await load_rhel_config()
+        )
+    except Exception as error:
+        logger.warning("Could not determine inherited dependency fix version: %s", error)
 
     analysis_tools = [t for t in available_tools if t.name in ["get_jira_details", "search_jira_issues"]]
     consolidated: list[ConsolidatedIssue] = []
@@ -169,7 +193,7 @@ async def find_rebuild_siblings(
                 jira_issue=jira_issue,
                 package=rebuild_data.package,
                 dependency_component=rebuild_data.dependency_component,
-                inherited_dependency_fix_version=inherited_fix_version,
+                inherited_dependency_fix_version=inherited_dependency_fix_version,
             )
             response = await analysis_agent.run(
                 prompt,
@@ -215,11 +239,28 @@ async def find_rebuild_siblings(
                             issue_key=analysis.dependency_issue,
                         )
                         fib = dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
+                        if not isinstance(fib, str) or not fib.strip():
+                            logger.warning(
+                                "Sibling %s: dependency issue has no valid Fixed in Build", candidate_key
+                            )
+                            summary_lines.append(
+                                f"* {candidate_key} — excluded (dependency has no valid Fixed in Build)"
+                            )
+                            continue
                         # fix_version is already normalized by run_triage_analysis
-                        if fib and not await check_build_in_buildroot(
+                        fib_build = await resolve_brew_build(fib)
+                        if fib_build is None:
+                            logger.warning(
+                                "Sibling %s: dependency build %s was not found in Brew", candidate_key, fib
+                            )
+                            summary_lines.append(
+                                f"* {candidate_key} — excluded (dependency build {fib} was not found in Brew)"
+                            )
+                            continue
+                        if fib_build and not await check_build_in_buildroot(
                             target_branch,
                             analysis.dependency_component,
-                            fib,
+                            fib_build.nevr,
                             fix_version=rebuild_data.fix_version or "",
                         ):
                             logger.info(
@@ -231,8 +272,41 @@ async def find_rebuild_siblings(
                                 f"({analysis.dependency_component} not yet in buildroot)"
                             )
                             continue
-                    except Exception as e:
-                        logger.warning(f"Buildroot check failed for sibling {candidate_key}: {e}")
+                    except InvalidDependencyDataError as e:
+                        logger.warning(f"Sibling {candidate_key}: mismatched dependency metadata: {e}")
+                        summary_lines.append(
+                            f"* {candidate_key} — excluded "
+                            f"(mismatched dependency metadata for {analysis.dependency_component})"
+                        )
+                        continue
+                    except PermanentValidationError as e:
+                        logger.warning("Sibling %s: invalid dependency build: %s", candidate_key, e)
+                        summary_lines.append(
+                            f"* {candidate_key} — excluded (invalid dependency build metadata)"
+                        )
+                        continue
+                    except TransientInfrastructureError:
+                        raise
+                    except ToolError as e:
+                        if _jira_issue_not_accessible(e):
+                            logger.warning(
+                                "Sibling %s dependency issue is not accessible: %s", candidate_key, e
+                            )
+                            summary_lines.append(
+                                f"* {candidate_key} — excluded (dependency issue not accessible)"
+                            )
+                            continue
+                        raise TransientInfrastructureError(
+                            f"Sibling {candidate_key} dependency verification failed: {e}"
+                        ) from e
+                    except (ConnectionError, OSError, TimeoutError) as e:
+                        raise TransientInfrastructureError(
+                            f"Sibling {candidate_key} dependency verification failed: {e}"
+                        ) from e
+                    except Exception:
+                        logger.exception("Buildroot check failed for sibling %s", candidate_key)
+                        summary_lines.append(f"* {candidate_key} — excluded (dependency verification failed)")
+                        continue
 
                 dep_parts = []
                 if analysis.dependency_component:
@@ -257,6 +331,8 @@ async def find_rebuild_siblings(
                 summary_lines.append(
                     f"* {candidate_key} — excluded (dependency fix not shipped or not a dependency rebuild)"
                 )
+        except TransientInfrastructureError:
+            raise
         except Exception as e:
             logger.warning(f"Failed to analyze sibling {candidate_key}: {e}")
             summary_lines.append(f"* {candidate_key} — excluded (analysis failed)")
@@ -278,10 +354,9 @@ def _build_sibling_analysis_prompt(
     inherited_exception = ""
     if inherited_dependency_fix_version:
         inherited_exception = (
-            "\n           - Exception: a dependency issue with fixVersion "
-            f"{inherited_dependency_fix_version}\n"
-            "             is also accepted. That fix is inherited into this\n"
-            "             issue's stream through CentOS Stream."
+            "\n             - Exception: a dependency issue with fixVersion "
+            f"{inherited_dependency_fix_version} is valid when this is a Y-stream ticket "
+            "that inherits that previous minor's fix."
         )
     return dedent(f"""\
         Analyze Jira issue {candidate_key} to determine if it requires
@@ -299,15 +374,17 @@ def _build_sibling_analysis_prompt(
         3. If yes, find the dependency issue:
            - Check issuelinks for linked issues with a different
              component than '{package}'
-           - If not found via issuelinks, extract the CVE ID from
-             the summary and use search_jira_issues with JQL:
-             project = RHEL AND summary ~ "<CVE-ID>" \
+            - Whether found via issuelinks or search_jira_issues, the
+              dependency issue MUST have the same fixVersion stream as
+              {candidate_key} (same major.minor).
+              {inherited_exception}
+            - If not found via issuelinks, extract the CVE ID from
+              the summary and use search_jira_issues with JQL:
+              project = RHEL AND summary ~ "<CVE-ID>" \
         AND component != "{package}"
-           - CRITICAL: The dependency issue MUST have the same
-             fixVersion stream as {candidate_key} (same major.minor).
              If multiple results are returned, pick only the one
              matching the same stream. Never use a tracker from a
-             different stream (e.g. rhel-10.0.z for a rhel-10.3 issue).{inherited_exception}
+             different stream (e.g. rhel-10.0.z for a rhel-10.3 issue).
            - If no matching CVE tracker found, look for a rebase/update
              ticket on the dependency component with a matching
              fixVersion that includes the CVE fix. Only use it if you

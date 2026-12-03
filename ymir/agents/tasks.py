@@ -24,6 +24,7 @@ from specfile import Specfile
 from ymir.agents.constants import BRANCH_PREFIX, JIRA_COMMENT_TEMPLATE, trace_viewer_issue_url
 from ymir.agents.utils import check_subprocess, mcp_tools, run_subprocess, run_tool
 from ymir.common.base_utils import find_spec, is_cs_branch, is_modular_branch, resolve_dist_git_namespace
+from ymir.common.brew import get_latest_candidate_build, get_latest_z_pending_build
 from ymir.common.config import load_rhel_config
 from ymir.common.constants import JiraLabels
 from ymir.common.merge_queue import (  # noqa: F401 — re-exported for agents and tests
@@ -49,7 +50,7 @@ from ymir.common.models import (
     Task,
 )
 from ymir.common.reproducer_lock import resolve_clone_root
-from ymir.common.utils import get_all_sources, get_latest_candidate_build, get_latest_z_pending_build
+from ymir.common.utils import get_all_sources
 from ymir.common.version_utils import (
     construct_internal_branch_name,
     is_older_zstream,
@@ -955,9 +956,14 @@ async def comment_in_jira(
     is_error: bool = False,
     user_triggered: bool = False,
 ) -> None:
+    """Post a workflow result or trigger-gated informational error.
+
+    Queue handlers must use ``post_terminal_error_comment`` for failures after
+    deciding that no outer task retry will be scheduled. A failed workflow
+    state alone does not establish terminality.
+    """
     # Mid-workflow errors (e.g. consolidation failures in backport/rebase) are
-    # trigger-gated here; crash-based and resolution-based terminal errors
-    # bypass this via post_terminal_error_comment() after retries are exhausted.
+    # trigger-gated here; terminal errors bypass this after retries are exhausted.
     if is_error and not user_triggered:
         logger.info(f"Skipping Jira error comment for {jira_issue} (not user-triggered)")
         return
@@ -977,14 +983,38 @@ async def post_terminal_error_comment(
     comment_text: str,
     available_tools: list[Tool],
 ) -> None:
-    """Post an error comment for a terminal failure, regardless of trigger."""
-    await _post_jira_comment(
-        jira_issue=jira_issue,
-        agent_type=agent_type,
-        comment_text=comment_text,
-        available_tools=available_tools,
-        is_error=True,
-    )
+    """Post an error comment for a terminal failure, regardless of trigger.
+
+    Terminal notification happens after the task retry budget is exhausted, so
+    retry transient Jira/tool failures here without restarting the completed
+    agent workflow.
+    """
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            await _post_jira_comment(
+                jira_issue=jira_issue,
+                agent_type=agent_type,
+                comment_text=comment_text,
+                available_tools=available_tools,
+                is_error=True,
+            )
+            return
+        except Exception as error:
+            last_error = error
+            if attempt == 3:
+                break
+            delay = 2 ** (attempt - 1)
+            logger.warning(
+                "Terminal Jira comment failed for %s (attempt %s/3): %s; retrying in %ss",
+                jira_issue,
+                attempt,
+                error,
+                delay,
+            )
+            await asyncio.sleep(delay)
+
+    raise last_error  # type: ignore[misc]
 
 
 async def _post_jira_comment(

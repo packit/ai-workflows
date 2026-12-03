@@ -11,6 +11,11 @@ the labels have already been cleared; retry the command using the same error ID.
 This resets Jira workflow labels and the retry budget; the saved task metadata
 is retained.
 
+`make show-error-list` hides entries whose Jira issue is closed (status
+category Done). It looks up the statuses through the MCP gateway. If the lookup
+fails, it prints a warning and shows every entry. Run
+`make show-error-list INCLUDE_CLOSED=true` to include closed issues.
+
 Successful workflows automatically clear matching failures from the newest
 1,000 entries in `error_list`, matching the issue, workflow queue, and target
 branch. Consolidated rebase and rebuild workflows scan once for the whole group.
@@ -117,6 +122,14 @@ Agents are deployed in the `jotnar-ymir--jotnar-ymir` project.
   ```
   You can obtain the file from our bitwarden.
 
+  For the sustaining bucket, create a second secret from that bucket's own
+  service-account key (and set the matching `GOOGLE_VERTEX_PROJECT` in
+  `configmap-chat-env-sustaining.yml`):
+
+  ```bash
+  oc create secret generic vertex-key-sustaining --from-file=jotnar-vertex-sustaining.json
+  ```
+
 - Verify the storage classes work on the cluster before deploying. The deployment
   uses **two** storage classes:
 
@@ -206,6 +219,37 @@ Agents are deployed in the `jotnar-ymir--jotnar-ymir` project.
   `./openshift/deploy-oc.sh` is the low-level apply/import command; running it
   directly bypasses revision review, confirmation, changelog generation, and
   tag creation.
+
+  The manifests reference images through local imagestream names (for example
+  `mr-cleanup:prod`). The cluster resolves such short names to digest-pinned
+  references only while an object is created or its image field changes; a
+  short name stored in a workload spec is never resolved again and its pods
+  fail with `ImagePullBackOff`. Two safeguards in `deploy-oc.sh` cover this:
+  `import_image` waits until every tag of a freshly applied image stream
+  references a digest of the requested tag generation and is still pullable
+  from the source registry before the following workload manifests are
+  applied, and after all manifests are applied the script verifies that every CronJob,
+  Deployment, StatefulSet, and DaemonSet in the namespace (not only the ones
+  from this repository) carries a fully-qualified image — the deployment
+  fails loudly otherwise.
+
+  Workloads without an `image.openshift.io/triggers` annotation (only a few
+  Deployments have one) keep the digest pinned at deploy time until the next
+  deploy re-resolves it; they do not follow later imagestream imports. To
+  verify a CronJob on the cluster, use its manual run target (for example
+  `make run-mr-cleanup` from `openshift/`): the created Job runs the image
+  stored in the CronJob spec, exactly like a scheduled run. Note that
+  `make run-mr-cleanup` from the repository root runs the container locally
+  via compose instead and never touches the cluster.
+
+  If the final image check fails, re-create the affected object so that
+  admission resolves the short name again — re-applying an unchanged manifest
+  is not enough because the image field does not change:
+
+  ```bash
+  oc delete cronjob mr-cleanup -n jotnar-ymir--jotnar-ymir
+  oc apply -f openshift/cronjob-mr-cleanup.yml -n jotnar-ymir--jotnar-ymir
+  ```
 
   Requirements:
 
@@ -520,6 +564,8 @@ To push a Jira issue into the triage queue (e.g. to force CVE triage):
 
 ```bash
 make process ISSUE=RHEL-XXXX
+# Sustaining bucket (only consumed by sustaining triage deployments):
+make process ISSUE=RHEL-XXXX SUSTAINING=true
 # or:
 oc rsh deployment/valkey valkey-cli --tls \
   --cert /tls/tls.crt --key /tls/tls.key \
@@ -562,15 +608,18 @@ Each `show-*-queue` target lists the Jira issue keys currently waiting in a queu
 
 ```bash
 make show-triage-queue          # triage_queue_todo + triage_queue
+make show-triage-queue-sustaining    # sustaining triage queues
 make show-rebase-queue-c9s      # rebase_queue_c9s_todo + rebase_queue_c9s
 make show-rebase-queue-c10s     # rebase_queue_c10s_todo + rebase_queue_c10s
 make show-backport-queue-c9s    # backport_queue_c9s_todo + backport_queue_c9s
 make show-backport-queue-c10s   # backport_queue_c10s_todo + backport_queue_c10s
 make show-rebuild-queue-c9s     # rebuild_queue_c9s_todo + rebuild_queue_c9s
 make show-rebuild-queue-c10s    # rebuild_queue_c10s_todo + rebuild_queue_c10s
+make show-*-queue-sustaining    # the same for every *_sustaining downstream queue
 make show-reproducer-queue      # reproducer_queue_todo + reproducer_queue
 make show-clarification-queue   # clarification_needed_queue (no priority twin)
-make show-error-list            # per-issue / per-tool-error breakdown via scripts/error_list.py
+make show-error-list            # per-issue / per-tool-error breakdown via scripts/error_list.py (open issues only)
+make show-error-list INCLUDE_CLOSED=true  # also entries of closed Jira issues
 ```
 
 ### Following pod logs
@@ -585,6 +634,7 @@ make logs-rebase-c9s       # rebase-agent-c9s
 make logs-rebase-c10s      # rebase-agent-c10s
 make logs-rebuild-c9s      # rebuild-agent-c9s
 make logs-rebuild-c10s     # rebuild-agent-c10s
+make logs-triage-sustaining    # same for every *-sustaining deployment
 make logs-reproducer       # reproducer-agent
 make logs-mcp              # mcp-gateway
 make logs-valkey           # valkey

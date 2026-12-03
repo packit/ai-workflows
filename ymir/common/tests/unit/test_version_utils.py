@@ -4,7 +4,7 @@ from flexmock import flexmock
 from ymir.common.version_utils import (
     detect_modular_issue,
     extract_downstream_package,
-    get_inherited_dependency_fix_version,
+    get_fix_version_variants,
     get_maintenance_rhel_branch,
     is_modular,
     is_older_zstream,
@@ -47,6 +47,19 @@ from ymir.common.version_utils import (
 def test_parse_rhel_version(version, expected):
     result = parse_rhel_version(version)
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    "fix_version, expected",
+    [
+        ("rhel-9.2", ["rhel-9.2", "rhel-9.2.z", "rhel-9.2.0.z"]),
+        ("rhel-9.2.z", ["rhel-9.2", "rhel-9.2.z", "rhel-9.2.0.z"]),
+        ("rhel-9.2.0.z", ["rhel-9.2", "rhel-9.2.z", "rhel-9.2.0.z"]),
+        ("invalid", ["invalid"]),
+    ],
+)
+def test_get_fix_version_variants_preserves_original_form(fix_version, expected):
+    assert get_fix_version_variants(fix_version) == expected
 
 
 @pytest.mark.parametrize(
@@ -367,23 +380,27 @@ class TestDetectModularIssue:
         )
 
 
-@pytest.mark.parametrize(
-    ("fix_version", "rhel_config", "expected"),
-    [
-        # Current Y-stream inherits the previous minor's Z-stream.
-        ("rhel-9.10", {"current_y_streams": {"9": "rhel-9.10"}}, "rhel-9.9.z"),
-        ("rhel-10.3", {"current_y_streams": {"10": "rhel-10.3"}}, "rhel-10.2.z"),
-        # Z-streams only accept their own stream.
-        ("rhel-9.9.z", {"current_y_streams": {"9": "rhel-9.10"}}, None),
-        ("rhel-9.2.0.z", {"current_y_streams": {"9": "rhel-9.10"}}, None),
-        # A stale Y-stream (after GA) is a Z-stream.
-        ("rhel-9.9", {"current_y_streams": {"9": "rhel-9.10"}}, None),
-        # Minor 0 has no previous minor.
-        ("rhel-10.0", {"current_y_streams": {"10": "rhel-10.0"}}, None),
-        # Unparseable or empty input.
-        ("invalid", {}, None),
-        ("", {}, None),
-    ],
-)
-def test_get_inherited_dependency_fix_version(fix_version, rhel_config, expected):
-    assert get_inherited_dependency_fix_version(fix_version, rhel_config) == expected
+def test_version_utils_importable_without_specfile():
+    """ymir/common must be importable without specfile (API image dependency set).
+
+    The API container image ships ymir/common with a minimal Python package set
+    that does not include specfile; importing ymir.common loads version_utils,
+    so a module-level specfile import breaks the API server at startup.
+    """
+    import subprocess
+    import sys
+
+    code = "\n".join(
+        [
+            "import sys",
+            "",
+            "class _Blocker:",
+            "    def find_spec(self, name, path=None, target=None):",
+            "        if name == 'specfile' or name.startswith('specfile.'):",
+            "            raise ImportError(name)",
+            "",
+            "sys.meta_path.insert(0, _Blocker())",
+            "import ymir.common  # noqa: F401",
+        ]
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

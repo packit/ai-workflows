@@ -1,14 +1,20 @@
 """Pod configuration and Temporal activity names for triage."""
 
+from datetime import timedelta
+
 from temporalio import activity
 
 from ymir.agents.temporal_worker_pods import WorkerPod, WorkerPodActivities, WorkerPodConfig
+
+TRIAGE_OPENSHIFT_POD_LIMIT = 4
+TRIAGE_PROVISION_TIMEOUT = timedelta(hours=3)
 
 TRIAGE_WORKER_POD = WorkerPodConfig(
     workflow="triage",
     module="ymir.agents.triage.worker",
     image="beeai-agent:c10s",
     jira_issue_env="YMIR_TRIAGE_ISSUE",
+    deadline_seconds=int((TRIAGE_PROVISION_TIMEOUT + timedelta(minutes=50)).total_seconds()),
 )
 
 

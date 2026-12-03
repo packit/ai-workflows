@@ -23,7 +23,7 @@ from ymir.agents.triage.analysis import (
     _gateway,
 )
 from ymir.agents.triage.client import triage_issue_workflow_id
-from ymir.agents.triage.provisioning import TriagePodActivities
+from ymir.agents.triage.provisioning import TRIAGE_PROVISION_TIMEOUT, TriagePodActivities
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.models import (
@@ -473,6 +473,9 @@ async def execute_triage_request(
         run_timeout=timedelta(minutes=43),
         cleanup_retry_policy=WRITE_RETRY,
         cleanup_error_type=POD_CLEANUP_FAILED,
+        provision_timeout=TRIAGE_PROVISION_TIMEOUT
+        if workflow.patched("triage-provision-timeout-v1")
+        else None,
     )
 
 

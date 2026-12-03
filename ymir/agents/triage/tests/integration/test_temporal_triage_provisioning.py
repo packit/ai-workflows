@@ -2,6 +2,8 @@
 
 import asyncio
 import os
+from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -11,6 +13,7 @@ from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 
+from ymir.agents import temporal_worker_pods
 from ymir.agents.temporal_worker_pods import (
     GATEWAY_URL,
     READY_FILE,
@@ -121,6 +124,7 @@ def test_openshift_triage_pod_manifest():
     assert manifest["metadata"]["labels"]["ymir-triage-execution"] == pod.name
     assert manifest["metadata"]["namespace"] == "testing"
     assert manifest["spec"]["automountServiceAccountToken"] is False
+    assert manifest["spec"]["activeDeadlineSeconds"] == (3 * 60 + 50) * 60
     assert {"name": "workspace", "emptyDir": {}} in manifest["spec"]["volumes"]
 
     worker, gateway = manifest["spec"]["containers"]
@@ -174,7 +178,7 @@ def test_shared_template_accepts_workflow_specific_settings():
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not ADDRESS, reason="Set TEMPORAL_TEST_ADDRESS to a local Temporal server")
-@pytest.mark.parametrize("failure", ["startup", "cancel", "lost"])
+@pytest.mark.parametrize("failure", ["startup", "cancel", "lost", "capacity"])
 async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
     monkeypatch.setenv("CHAT_MODEL", "test")
     monkeypatch.delenv("CHAT_MODEL_TRIAGE", raising=False)
@@ -182,6 +186,7 @@ async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
     started = []
     removed = []
     ready = False
+    monkeypatch.setattr(temporal_worker_pods, "CAPACITY_RETRY_DELAY", timedelta(seconds=1))
 
     async def read_publication_inputs(request):
         return PublicationInputs([], "New", request.dry_run)
@@ -192,6 +197,8 @@ async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
         async def create(self, pod):
             started.append(pod)
             created.set()
+            if failure == "capacity" and len(started) == 1:
+                raise temporal_worker_pods._pod_capacity_unavailable("Waiting for OpenShift pod quota")
 
         async def ready(self, pod):
             nonlocal ready
@@ -221,15 +228,24 @@ async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
             await asyncio.wait_for(handle.result(), timeout=20)
         history = await handle.fetch_history()
     [pod] = removed
-    assert started == [pod] and pod.dry_run and pod.jira_issue == intent.issue
+    assert started == [pod] * (2 if failure == "capacity" else 1)
+    assert pod.dry_run and pod.jira_issue == intent.issue
     scheduled = (
         event.activity_task_scheduled_event_attributes
         for event in history.events
         if event.HasField("activity_task_scheduled_event_attributes")
     )
     activity_queues = {event.activity_type.name: event.task_queue.name for event in scheduled}
+    [provision] = [
+        event.activity_task_scheduled_event_attributes
+        for event in history.events
+        if event.HasField("activity_task_scheduled_event_attributes")
+        and event.activity_task_scheduled_event_attributes.activity_type.name == "provision_triage_pod"
+    ]
+    assert provision.start_to_close_timeout.seconds == 3 * 3600
+    assert provision.schedule_to_close_timeout.seconds == 3 * 3600
     assert activity_queues["provision_triage_pod"] == activity_queues["delete_triage_pod"] == queue
-    if failure == "lost":
+    if failure in {"lost", "capacity"}:
         assert activity_queues["watch_triage_pod"] == queue
         assert activity_queues["read_publication_inputs"] == pod.task_queue
     else:
@@ -272,3 +288,56 @@ async def test_in_cluster_provisioner_deletes_only_the_observed_pod_uid():
     await backend.delete(pod)
     assert [method for method, _, _ in calls] == ["GET", "POST", "GET", "GET", "DELETE", "GET"]
     assert calls[-2] == ("DELETE", pod.name, {"preconditions": {"uid": "fixture-uid"}})
+
+
+@pytest.mark.asyncio
+async def test_openshift_provisioner_waits_for_one_of_four_live_pods(monkeypatch):
+    class API:
+        def __init__(self):
+            self.pods = {}
+
+        async def request(self, method, name="", body=None, *, label_selector=None):
+            if label_selector:
+                assert method == "GET" and label_selector == "app=ymir-temporal-triage"
+                return {"items": list(self.pods.values())}
+            if method == "POST":
+                body["metadata"]["uid"] = uuid4().hex
+                self.pods[body["metadata"]["name"]] = body
+                return body
+            if method == "DELETE":
+                assert body == {"preconditions": {"uid": self.pods[name]["metadata"]["uid"]}}
+                del self.pods[name]
+            return self.pods.get(name)
+
+    @asynccontextmanager
+    async def redis_client(*args, **kwargs):
+        yield object()
+
+    @asynccontextmanager
+    async def issue_lock(redis, namespace, *, prefix):
+        assert namespace == "testing" and prefix == "ymir:temporal:triage:admission:"
+        yield "held"
+
+    monkeypatch.setenv("REDIS_URL", "redis://fixture")
+    flexmock(temporal_worker_pods).should_receive("redis_client").replace_with(redis_client)
+    flexmock(temporal_worker_pods).should_receive("issue_lock").replace_with(issue_lock)
+
+    api = API()
+    first, replacement = [
+        OpenShiftPodProvisioner(
+            "testing", POD_TEMPLATE, "temporal:7233", "testing", TRIAGE_WORKER_POD, api=api, max_active_pods=4
+        )
+        for _ in range(2)
+    ]
+    pods = [WorkerPod(f"ymir-triage-{i}", f"RHEL-{i}", True) for i in range(1, 6)]
+    for pod in pods[:4]:
+        await first.create(pod)
+    with pytest.raises(ApplicationError, match="All 4 execution pod slots") as failure:
+        await replacement.create(pods[4])
+    assert not failure.value.non_retryable and failure.value.next_retry_delay
+    await replacement.create(pods[0])
+    assert len(api.pods) == 4
+
+    await replacement.delete(pods[0])
+    await replacement.create(pods[4])
+    assert set(api.pods) == {pod.name for pod in pods[1:]}

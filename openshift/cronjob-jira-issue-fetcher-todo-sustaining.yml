@@ -16,6 +16,7 @@ spec:
       labels:
         app: jira-issue-fetcher-todo-sustaining
         component: job
+        billing-bucket: sustaining
     spec:
       backoffLimit: 2
       activeDeadlineSeconds: 240  # 4 minutes max runtime (cron is */5, must not overlap)

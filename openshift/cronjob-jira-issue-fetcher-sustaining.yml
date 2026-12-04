@@ -17,6 +17,7 @@ spec:
       labels:
         app: jira-issue-fetcher-sustaining
         component: job
+        billing-bucket: sustaining
     spec:
       backoffLimit: 2
       # 10 minutes max runtime — a runaway-job safety net, not overlap
@@ -36,7 +37,7 @@ spec:
           containers:
           - name: jira-issue-fetcher-env
             image: 'jira-issue-fetcher:prod'
-            imagePullPolicy: Always
+            imagePullPolicy: IfNotPresent
             env:
             - name: SUSTAINING
               value: "true"

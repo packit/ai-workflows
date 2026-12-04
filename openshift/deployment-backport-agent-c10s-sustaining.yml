@@ -28,10 +28,12 @@ spec:
         - -m
         - ymir.agents.backport_agent
         env:
-        - name: SUSTAINING
-          value: "true"
         - name: CONTAINER_VERSION
           value: "c10s"
+        # Deployment-scoped bucket: consumes backport_queue_c10s_sustaining and
+        # dispatches to the *_sustaining downstream queues.
+        - name: SUSTAINING
+          value: "true"
         - name: REQUESTS_CA_BUNDLE
           value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
         - name: OPENINFERENCE_HIDE_INPUT_MESSAGES
@@ -43,6 +45,7 @@ spec:
             name: agents-env-sustaining
         - configMapRef:
             name: chat-env
+        # Overrides chat-env: sustaining Vertex credential and GCP project.
         - configMapRef:
             name: chat-env-sustaining
         - configMapRef:
@@ -57,10 +60,10 @@ spec:
           protocol: TCP
         resources:
           limits:
-            cpu: "1"
+            cpu: 600m
             memory: 4Gi
           requests:
-            cpu: 100m
+            cpu: 60m
             memory: 2Gi
         terminationMessagePath: /dev/termination-log
         terminationMessagePolicy: File
@@ -95,7 +98,7 @@ spec:
           name: rhel-config
       - name: vertex-key-sustaining
         secret:
-          secretName: vertex-key-sustaining  # pragma: allowlist secret
+          secretName: vertex-key-sustaining #pragma: allowlist secret
       - name: service-ca
         configMap:
           name: service-ca-bundle

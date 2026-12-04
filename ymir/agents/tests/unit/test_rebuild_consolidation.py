@@ -1,8 +1,6 @@
 import pytest
-from beeai_framework.tools import ToolError
 from flexmock import flexmock
 
-from ymir.agents import rebuild_consolidation
 from ymir.agents.rebuild_agent import _clear_rebuild_resolved_errors
 from ymir.common.models import ConsolidatedIssue, RebuildData
 

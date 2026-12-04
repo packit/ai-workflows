@@ -44,6 +44,7 @@ def test_temporal_network_and_client_scopes_match():
         [container] = template["spec"]["containers"]
         if app.startswith("jira-issue-fetcher"):
             assert container["image"] == "jira-issue-fetcher:prod"
+            assert {"configMapRef": {"name": "temporal-triage-env"}} in container["envFrom"]
         assert {"name": "temporal-tls", "mountPath": "/etc/temporal-tls", "readOnly": True} in (
             container["volumeMounts"]
         )
@@ -76,3 +77,11 @@ def test_temporal_server_requires_mtls_and_mounts_only_server_credentials():
     assert "TEMPORAL_ALLOW_NO_AUTH" not in env
     assert env["TEMPORAL_TLS_REQUIRE_CLIENT_AUTH"] == "true"
     assert temporal_keys(spec) == {"ca.crt", "server.crt", "server.key"}
+
+
+def test_shared_controller_capacity_and_sustaining_worker_replicas():
+    env = load_manifest("configmap-temporal-triage-env.yml")["data"]
+    assert env["YMIR_TRIAGE_MAX_ACTIVE_PODS"] == "6"
+    assert not (OPENSHIFT / "deployment-triage-agent-sustaining.yml").exists()
+    for workload in OPENSHIFT.glob("deployment-*-agent-*-sustaining.yml"):
+        assert load_manifest(workload.name)["spec"]["replicas"] == 1

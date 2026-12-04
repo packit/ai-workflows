@@ -117,11 +117,6 @@ class RedisQueues(Enum):
     REBUILD_QUEUE_C10S = "rebuild_queue_c10s"
     REBUILD_QUEUE_C9S_TODO = "rebuild_queue_c9s_todo"
     REBUILD_QUEUE_C10S_TODO = "rebuild_queue_c10s_todo"
-    # Sustaining-bucket twins of the rebuild queues.
-    REBUILD_QUEUE_C9S_SUSTAINING = "rebuild_queue_c9s_sustaining"
-    REBUILD_QUEUE_C10S_SUSTAINING = "rebuild_queue_c10s_sustaining"
-    REBUILD_QUEUE_C9S_SUSTAINING_TODO = "rebuild_queue_c9s_sustaining_todo"
-    REBUILD_QUEUE_C10S_SUSTAINING_TODO = "rebuild_queue_c10s_sustaining_todo"
     COMPLETED_REBUILD_LIST = "completed_rebuild_list"
     REBASE_QUEUE = "rebase_queue"
     BACKPORT_QUEUE = "backport_queue"

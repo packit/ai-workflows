@@ -94,6 +94,7 @@ case "$1" in
         exit 1
         ;;
     import-image)
+        printf '%s\n' "$*" >"$d/import.args"
         calls=$(cat "$d/import.calls" 2>/dev/null || echo 0)
         calls=$((calls + 1))
         echo "$calls" >"$d/import.calls"
@@ -415,3 +416,25 @@ def test_import_fails_when_import_command_always_fails(tmp_path):
 
     assert proc.returncode == 1
     assert call_count(tmp_path, "import.calls") == 5
+
+
+def test_temporal_import_checks_all_sources_and_preserves_imagestream_args(tmp_path):
+    refs = {
+        "server": "docker.io/temporalio/server@sha256:abc",
+        "admin-tools": "docker.io/temporalio/admin-tools@sha256:def",
+        "postgres": "quay.io/sclorg/postgresql-16-c9s@sha256:123",
+    }
+    proc = run_functions(
+        tmp_path, "import_image temporal", tags=tuple(refs), refs=refs, pullable=refs.values()
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (tmp_path / "state" / "import.args").read_text().strip() == "import-image temporal --all"
+    assert all(call_count(tmp_path, f"istag.{tag}.calls") >= 2 for tag in refs)
+
+
+def test_deploy_imports_temporal_before_starting_workloads():
+    script = DEPLOY_OC.read_text()
+    assert script.index("import_image temporal") < script.index("apply deployment-temporal-db.yml")
+    assert script.index("import_image temporal") < script.index("oc create -f job-temporal-namespace.yml")
+    assert script.index("import_image beeai-agent") < script.index("apply deployment-triage-controller.yml")
+    assert script.count("apply cronjob-jira-issue-fetcher-sustaining.yml") == 1

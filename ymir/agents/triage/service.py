@@ -48,7 +48,9 @@ async def main() -> None:
     heartbeat.unlink(missing_ok=True)
     address = os.environ["TEMPORAL_ADDRESS"]
     queue = os.getenv("TEMPORAL_TRIAGE_CONTROL_QUEUE", CONTROL_QUEUE)
-    client = await connect_worker_client(address, os.getenv("TEMPORAL_NAMESPACE", "default"))
+    client = await connect_worker_client(
+        address, os.getenv("TEMPORAL_NAMESPACE", "default"), shared_workstream=True
+    )
     if os.getenv("YMIR_PODMAN_URL"):
         provisioner = await PodmanPodProvisioner.from_compose(
             socket.gethostname(), address, client.namespace, TRIAGE_WORKER_POD

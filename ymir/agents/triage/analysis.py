@@ -143,6 +143,25 @@ async def read_buildroot(state: TriageState, override: dict | None) -> tuple[boo
         return await triage.read_rebuild_buildroot(state, tools)
 
 
+@activity.defn
+async def verify_existing_build(state: TriageState, override: dict | None) -> TriageState:
+    async with _gateway(state.jira_issue, override) as tools:
+        await triage.verify_already_fixed(state, tools)
+    return state
+
+
+@activity.defn
+async def verify_rebuild(state: TriageState, override: dict | None, defer_buildroot: bool) -> TriageState:
+    original = state.triage_result.model_copy(deep=True)
+    async with _gateway(state.jira_issue, override) as tools:
+        await triage.verify_rebuild_buildroot(state, tools)
+    # The package coordinator owns the buildroot barrier for normal runs and
+    # rechecks it before releasing work. Keep the rebuild pending there.
+    if defer_buildroot and state.triage_result.resolution == triage.Resolution.POSTPONED_DEPENDENCY:
+        state.triage_result = original
+    return state
+
+
 # The opt-in runner configures one worker per process. The same model and tool
 # registration must be used when replacing a worker for an open execution.
 triage_model_agent: Agent[TriageRunContext, TriageOutputSchema]
@@ -163,6 +182,7 @@ class TriageAnalysisWorkflow:
         if parent is None or parent.workflow_id != triage_issue_workflow_id(request.jira_issue):
             raise ApplicationError("Start analysis under the Jira issue Workflow ID", non_retryable=True)
 
+        verified_builds = workflow.patched("triage-verified-builds-v1")
         state = TriageState(jira_issue=request.jira_issue)
         triage_usage = None
         jira_fields = ()
@@ -195,7 +215,7 @@ class TriageAnalysisWorkflow:
 
             if step == "determine_target_branch":
                 state = await _execute(resolve_target, state, request)
-                step = triage.next_after_triage_target(state)
+                step = triage.next_after_triage_target(state, verified_builds)
 
             if step == "check_cve_applicability":
                 prepared = None
@@ -207,19 +227,30 @@ class TriageAnalysisWorkflow:
                             applicability = await applicability_agent.run(
                                 prepared.prompt, deps=app_context, **options
                             )
-                            step = triage.apply_cve_applicability(state, applicability.output)
+                            step = triage.apply_cve_applicability(
+                                state, applicability.output, verified_builds
+                            )
                         except (AgentRunError, ApplicationError, ActivityError, ValueError) as error:
                             workflow.logger.warning(
                                 "Applicability check failed for %s: %s", state.jira_issue, error
                             )
                             state.applicability_check_skipped = True
-                            step = triage.next_after_cve_applicability(state)
+                            step = triage.next_after_cve_applicability(state, verified_builds)
                 finally:
                     await _execute(cleanup_applicability, prepared.builddir if prepared else None)
                     state.applicability_local_clone = None
                     state.applicability_unpacked_sources = None
 
-            if step == "verify_rebuild_buildroot" and (not request.defer_rebuild_check or state.triage_only):
+            if verified_builds:
+                if step == "verify_already_fixed":
+                    state = await _execute(verify_existing_build, state, override)
+                if step == "verify_rebuild_buildroot":
+                    state = await _execute(
+                        verify_rebuild, state, override, request.defer_rebuild_check and not state.triage_only
+                    )
+            elif step == "verify_rebuild_buildroot" and (
+                not request.defer_rebuild_check or state.triage_only
+            ):
                 triage.apply_rebuild_buildroot(state, await _execute(read_buildroot, state, override))
 
         follow_up = request.follow_up_requested and not (request.triage_only_requested or state.triage_only)

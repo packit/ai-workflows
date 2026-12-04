@@ -25,10 +25,11 @@ TRIAGE_WORKER_POD = WorkerPodConfig(
 class OpenShiftTriagePodProvisioner(OpenShiftPodProvisioner):
     def manifest(self, pod: WorkerPod) -> dict:
         manifest = super().manifest(pod)
+        spec = manifest["spec"]
+        worker = next(container for container in spec["containers"] if container["name"] == "worker")
+        worker["env"].append({"name": "SUSTAINING", "value": str(pod.sustaining).lower()})
         if pod.sustaining:
             manifest["metadata"]["labels"]["billing-bucket"] = "sustaining"
-            spec = manifest["spec"]
-            worker = next(container for container in spec["containers"] if container["name"] == "worker")
             worker["envFrom"].extend(
                 {"configMapRef": {"name": name}} for name in ("agents-env-sustaining", "chat-env-sustaining")
             )

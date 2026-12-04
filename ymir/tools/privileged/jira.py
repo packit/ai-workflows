@@ -25,6 +25,7 @@ from ymir.common import (
     load_rhel_config,
 )
 from ymir.common.base_utils import get_jira_auth_headers
+from ymir.common.brew import _get_koji_build
 from ymir.common.constants import AIOHTTP_TIMEOUT, CENTOS_STREAM_KOJIHUB_URL, YMIR_COMMENT_MARKER
 from ymir.common.cve import CVE_ID_PATTERN
 from ymir.common.cve import extract_cve_ids as extract_cve_ids

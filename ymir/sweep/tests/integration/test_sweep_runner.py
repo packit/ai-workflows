@@ -17,6 +17,7 @@ import aiohttp
 import pytest
 
 from ymir.common import CVEEligibilityResult, TriageEligibility
+from ymir.common.brew import BrewBuild
 from ymir.common.constants import JiraLabels
 from ymir.common.models import Issue, IssueStatus
 from ymir.sweep.dependency import DependencySweep

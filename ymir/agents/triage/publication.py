@@ -25,6 +25,7 @@ from ymir.agents.triage.analysis import (
 from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
 from ymir.agents.triage.provisioning import TRIAGE_PROVISION_TIMEOUT, TriagePodActivities
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
+from ymir.common.config import rhel_config_override
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.models import (
     POSTPONED_RESOLUTIONS,
@@ -36,7 +37,7 @@ from ymir.common.models import (
     Task,
 )
 from ymir.common.utils import run_tool
-from ymir.common.version_utils import detect_modular_issue, parse_rhel_version
+from ymir.common.version_utils import detect_modular_issue, is_older_zstream, parse_rhel_version
 from ymir.tools.privileged.jira import SetJiraFieldsToolInput
 
 RECEIPT_TTL = int(timedelta(days=7).total_seconds())
@@ -269,8 +270,18 @@ async def publish_triage_finding(
     )
     if coordination_workflow_id := result.coordination_workflow_id:
         body += f"\n\nFollow-up is waiting on package-stream coordination ({coordination_workflow_id})."
-    if state.applicability_check_skipped:
-        body += "\n\n_Note: The CVE applicability check could not be performed._"
+    if output.resolution == Resolution.CLARIFICATION_NEEDED:
+        if state.applicability_findings:
+            body += f"\n\n*CVE applicability findings*: {state.applicability_findings}"
+        if state.applicability_check_skipped:
+            body += (
+                "\n\n_Note: CVE applicability check could not be performed; "
+                "manual applicability review is needed._"
+            )
+    elif state.applicability_check_skipped:
+        body += (
+            f"\n\n_Note: CVE applicability check could not be performed ({state.applicability_skip_reason})._"
+        )
     if state.hold_for_manual_branch_creation:
         body += "\n\n" + tasks.manual_branch_creation_comment(
             output.data.package, state.target_branch, state.jira_issue
@@ -326,7 +337,14 @@ async def apply_triage_labels(request: TriagePublicationRequest, add: list[str],
 
 
 @activity.defn
-async def reproducer_enabled(request: TriagePublicationRequest, package: str) -> bool:
+async def reproducer_enabled(
+    request: TriagePublicationRequest, package: str, fix_version: str | None, target_branch: str | None
+) -> bool:
+    with rhel_config_override(request.analysis.config_override):
+        for version in (fix_version, target_branch):
+            if version and await is_older_zstream(version):
+                activity.logger.info("Skipping reproducer for older z-stream %s", version)
+                return False
     async with _gateway(request.analysis.jira_issue, request.analysis.config_override) as tools:
         try:
             config = await tasks.fetch_reproducer_config(package, tools)
@@ -539,7 +557,9 @@ async def _run_request(
             downstream_component=state.downstream_component,
         )
         and (reproducer := triage._build_reproducer_input(state))
-        and await execute(reproducer_enabled, request, reproducer.package)
+        and await execute(
+            reproducer_enabled, request, reproducer.package, reproducer.fix_version, reproducer.target_branch
+        )
     ):
         handoffs.append(
             _task_handoff(

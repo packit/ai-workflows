@@ -131,6 +131,7 @@ def test_openshift_triage_pod_manifest(sustaining):
 
     containers = {container["name"]: container for container in manifest["spec"]["containers"]}
     worker, local_tools, gateway = (containers[name] for name in ("worker", "local-tools", "gateway"))
+    assert {"name": "SUSTAINING", "value": str(sustaining).lower()} in worker["env"]
     vertex_volume = next(volume for volume in manifest["spec"]["volumes"] if volume["name"] == "vertex-key")
     vertex_mount = next(mount for mount in worker["volumeMounts"] if mount["name"] == "vertex-key")
     chat_configs = [

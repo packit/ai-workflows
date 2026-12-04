@@ -199,7 +199,8 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
             HAVING COUNT(DISTINCT workflow_id) = 1 AND COUNT(DISTINCT run_id) = 1;
         CREATE TEMP VIEW IF NOT EXISTS grouped_trace_spans AS
             SELECT s.trace_id, s.span_id, s.parent_span_id, s.name, s.start_time, s.end_time,
-                   s.status_code, s.jira_issue, s.agent_type, s.attributes, s.workflow_name
+                   s.status_code, s.jira_issue, s.agent_type, s.attributes, s.workflow_name,
+                   s.workstream_name
             FROM spans s WHERE NOT EXISTS (
                 SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id
             )
@@ -210,12 +211,13 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
                        WHERE parent.trace_id = s.trace_id AND parent.span_id = s.parent_span_id
                    ) THEN s.parent_span_id ELSE substr(t.trace_id, 17) END,
                    s.name, s.start_time, s.end_time, s.status_code, t.jira_issue, s.agent_type,
-                   s.attributes, 'TriageWorkflow'
+                   s.attributes, 'TriageWorkflow', s.workstream_name
             FROM grouped_triage_sources t JOIN spans s ON s.trace_id = t.raw_trace_id
             UNION ALL
             SELECT t.trace_id, substr(t.trace_id, 17), '', 'TriageWorkflow', MIN(s.start_time),
                    MAX(s.end_time), 0, t.jira_issue, NULL,
-                   '{"temporal.grouped":{"boolValue":true}}', 'TriageWorkflow'
+                   '{"temporal.grouped":{"boolValue":true}}', 'TriageWorkflow',
+                   CASE WHEN COUNT(DISTINCT s.workstream_name) = 1 THEN MAX(s.workstream_name) END
             FROM grouped_triage_sources t JOIN spans s ON s.trace_id = t.raw_trace_id
             GROUP BY t.trace_id, t.jira_issue;
         CREATE TEMP VIEW IF NOT EXISTS grouped_trace_issues AS
@@ -533,6 +535,7 @@ def _extract_spans(otlp_data: dict) -> list[SpanRow]:
                         else None,
                         attributes=json.dumps(all_attrs),
                         workflow_name=workflow_name,
+                        workstream_name=_get_val(all_attrs.get("workstream.name")),
                     )
                 )
 
@@ -832,7 +835,7 @@ def query_recent_traces(
     root_where = " AND ".join(root_conditions)
 
     root_rows = db.execute(
-        f"""SELECT s.trace_id, s.name, s.start_time, s.end_time, s.status_code
+        f"""SELECT s.trace_id, s.name, s.start_time, s.end_time, s.status_code, s.workstream_name
             FROM {spans_table} s
             WHERE {root_where}
             ORDER BY s.start_time DESC

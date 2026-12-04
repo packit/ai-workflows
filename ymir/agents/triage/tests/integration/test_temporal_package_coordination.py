@@ -53,6 +53,11 @@ from ymir.common.models import (
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
 
 
+def test_already_fixed_member_is_triaged():
+    member = JiraMember("RHEL-1", [JiraLabels.TRIAGED_ALREADY_FIXED.value], "New", ["rhel-9.8"])
+    assert member.triaged
+
+
 def make_work(issue: str, *, package="sample") -> CoordinatedTriage:
     state = TriageState(
         jira_issue=issue,

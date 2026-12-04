@@ -401,6 +401,21 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
                     postponed = PostponedData.model_validate_json(payload)
                     assert postponed.jira_issue == ISSUE and postponed.pending_issues == [dependency]
 
+                monkeypatch.setenv("AUTO_CHAIN", "false")
+                eligibility.update(is_cve=False, eligibility=TriageEligibility.IMMEDIATELY.value)
+                eligibility.pop("pending_zstream_issues")
+                labels.clear()
+                no_chain = TriageIntent(ISSUE, uuid4().hex, "user", dry_run=False)
+                no_chain_request = await prepare_triage_intent(no_chain)
+                result = await submit(no_chain)
+                assert result["status"] == "completed"
+                assert result["output"]["resolution"] == Resolution.BACKPORT.value
+                await asyncio.wait_for(issue_handle.result(), timeout=20)
+                assert len(coordination_runs) == coordinator_count
+                finding = comments[no_chain_request.operation_id("finding")]
+                assert '"follow_up_requested": false' in finding
+                assert '"planned_follow_up": []' in finding
+
             async with redis_client(REDIS_URL) as redis:
                 assert await fix_await(redis.llen(FIX_QUEUE)) == 0
         finally:

@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
+from opentelemetry import trace
 from pydantic import ValidationError
 from pydantic_ai import Agent, ModelRetry, RunContext, Tool
 from pydantic_ai.durable_exec.temporal import AgentPlugin, TemporalDurability
@@ -74,9 +75,11 @@ async def _gateway(jira_issue: str, override: dict[str, Any] | None):
 
 @activity.defn
 async def read_eligibility(
-    jira_issue: str, override: dict | None, _retry_operational_errors: bool
+    jira_issue: str, override: dict | None, _retry_operational_errors: bool, ingress_run_id: str | None = None
 ) -> CVEEligibilityResult:
     # Keep the third argument for already scheduled activities.
+    if ingress_run_id:
+        trace.get_current_span().set_attribute("ymir.triage.ingress_run_id", ingress_run_id)
     async with _gateway(jira_issue, override) as tools:
         result = await triage.read_cve_eligibility(jira_issue, tools)
     if result.error and not triage.cve_eligibility_needs_input(result.error):
@@ -187,7 +190,9 @@ class TriageAnalysisWorkflow:
         triage_usage = None
         jira_fields = ()
         override = request.config_override
-        state.cve_eligibility_result = await _execute(read_eligibility, state.jira_issue, override, True)
+        state.cve_eligibility_result = await _execute(
+            read_eligibility, state.jira_issue, override, True, parent.run_id
+        )
         step = triage.apply_cve_eligibility(state, request.force_cve_triage)
 
         if step == "run_triage_analysis":

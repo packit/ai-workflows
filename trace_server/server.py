@@ -185,48 +185,93 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
     db.create_function("temporal_triage_issue", 1, _temporal_triage_issue, deterministic=True)
     db.create_function("triage_trace_id", 2, _triage_trace_id, deterministic=True)
     db.executescript("""
+        CREATE TEMP VIEW IF NOT EXISTS browser_trace_spans AS
+            SELECT * FROM spans
+            WHERE name != 'TriageIngressWorkflow' AND name NOT GLOB '*:TriageIngressWorkflow';
         CREATE TEMP VIEW IF NOT EXISTS grouped_triage_sources AS
-            SELECT raw_trace_id, triage_trace_id(MIN(workflow_id), MAX(run_id)) AS trace_id,
-                   temporal_triage_issue(MIN(workflow_id)) AS jira_issue
-            FROM (
-                SELECT trace_id AS raw_trace_id,
+            WITH temporal_spans AS (
+                SELECT trace_id AS raw_trace_id, span_id, parent_span_id, name,
                        json_extract(attributes, '$.temporalWorkflowID.stringValue') AS workflow_id,
-                       NULLIF(json_extract(attributes, '$.temporalRunID.stringValue'), '') AS run_id
+                       NULLIF(json_extract(attributes, '$.temporalRunID.stringValue'), '') AS run_id,
+                       NULLIF(json_extract(attributes, '$."ymir.triage.ingress_run_id".stringValue'), '')
+                           AS ingress_run_id
                 FROM spans WHERE workflow_name = 'TriageWorkflow'
+            ),
+            executions AS (
+                SELECT *, temporal_triage_issue(workflow_id) AS issue
+                FROM temporal_spans WHERE issue IS NOT NULL
+            ),
+            parent_candidates AS (
+                -- An analysis activity records the parent even when the client did not start a trace.
+                SELECT workflow_id, run_id, ingress_run_id
+                FROM executions
+                WHERE name = 'RunActivity:read_eligibility'
+                  AND workflow_id != 'triage/' || issue AND ingress_run_id IS NOT NULL
+                UNION ALL
+                -- Older instrumented traces already record the same relationship as a span edge.
+                SELECT child.workflow_id, child.run_id, parent.run_id
+                FROM executions child JOIN executions parent
+                  ON parent.raw_trace_id = child.raw_trace_id AND parent.span_id = child.parent_span_id
+                WHERE child.name = 'RunWorkflow:TriageAnalysisWorkflow'
+                  AND parent.name = 'StartChildWorkflow:TriageAnalysisWorkflow'
+                  AND parent.workflow_id = 'triage/' || child.issue
+                  AND child.workflow_id != parent.workflow_id
+            ),
+            analysis_parents AS (
+                SELECT workflow_id, run_id, MIN(ingress_run_id) AS ingress_run_id
+                FROM parent_candidates
+                GROUP BY workflow_id, run_id HAVING COUNT(DISTINCT ingress_run_id) = 1
+            ),
+            correlated AS (
+                SELECT raw_trace_id, issue, spans.workflow_id AS original_workflow_id,
+                       spans.run_id AS original_run_id,
+                       CASE WHEN parent.ingress_run_id IS NOT NULL THEN 'triage/' || issue
+                            WHEN spans.run_id IS NOT NULL THEN spans.workflow_id END AS workflow_id,
+                       COALESCE(parent.ingress_run_id, spans.run_id) AS run_id
+                FROM executions spans LEFT JOIN analysis_parents parent USING (workflow_id, run_id)
             )
-            WHERE temporal_triage_issue(workflow_id) IS NOT NULL
+            SELECT raw_trace_id, triage_trace_id(MIN(workflow_id), MIN(run_id)) AS trace_id,
+                   MIN(issue) AS jira_issue,
+                   CASE WHEN COUNT(DISTINCT original_workflow_id) = 1
+                              AND COUNT(DISTINCT original_run_id) = 1
+                        THEN triage_trace_id(MIN(original_workflow_id), MIN(original_run_id))
+                   END AS previous_trace_id
+            FROM correlated
             GROUP BY raw_trace_id
-            HAVING COUNT(DISTINCT workflow_id) = 1 AND COUNT(DISTINCT run_id) = 1;
+            HAVING COUNT(DISTINCT issue) = 1
+               AND COUNT(DISTINCT workflow_id) = 1 AND COUNT(DISTINCT run_id) = 1;
         CREATE TEMP VIEW IF NOT EXISTS grouped_trace_spans AS
             SELECT s.trace_id, s.span_id, s.parent_span_id, s.name, s.start_time, s.end_time,
                    s.status_code, s.jira_issue, s.agent_type, s.attributes, s.workflow_name,
                    s.workstream_name
-            FROM spans s WHERE NOT EXISTS (
+            FROM browser_trace_spans s WHERE NOT EXISTS (
                 SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id
             )
             UNION ALL
             SELECT t.trace_id, s.span_id,
                    CASE WHEN EXISTS (
-                       SELECT 1 FROM spans parent
+                       SELECT 1 FROM browser_trace_spans parent
                        WHERE parent.trace_id = s.trace_id AND parent.span_id = s.parent_span_id
                    ) THEN s.parent_span_id ELSE substr(t.trace_id, 17) END,
                    s.name, s.start_time, s.end_time, s.status_code, t.jira_issue, s.agent_type,
                    s.attributes, 'TriageWorkflow', s.workstream_name
-            FROM grouped_triage_sources t JOIN spans s ON s.trace_id = t.raw_trace_id
+            FROM grouped_triage_sources t JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id
             UNION ALL
             SELECT t.trace_id, substr(t.trace_id, 17), '', 'TriageWorkflow', MIN(s.start_time),
                    MAX(s.end_time), 0, t.jira_issue, NULL,
                    '{"temporal.grouped":{"boolValue":true}}', 'TriageWorkflow',
                    CASE WHEN COUNT(DISTINCT s.workstream_name) = 1 THEN MAX(s.workstream_name) END
-            FROM grouped_triage_sources t JOIN spans s ON s.trace_id = t.raw_trace_id
+            FROM grouped_triage_sources t JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id
             GROUP BY t.trace_id, t.jira_issue;
         CREATE TEMP VIEW IF NOT EXISTS grouped_trace_issues AS
-            SELECT si.trace_id, si.span_id, si.jira_issue FROM span_issues si WHERE NOT EXISTS (
+            SELECT si.trace_id, si.span_id, si.jira_issue
+            FROM span_issues si JOIN browser_trace_spans s USING (trace_id, span_id)
+            WHERE NOT EXISTS (
                 SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = si.trace_id
             )
             UNION ALL
             SELECT t.trace_id, s.span_id, t.jira_issue
-            FROM grouped_triage_sources t JOIN spans s ON s.trace_id = t.raw_trace_id;
+            FROM grouped_triage_sources t JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id;
     """)
 
 
@@ -632,9 +677,17 @@ def ingest_spans(otlp_data: dict) -> int:
     return len(spans)
 
 
-def query_issues() -> list[str]:
+def query_issues(*, group_triage: bool = False) -> list[str]:
     db = get_db()
-    rows = db.execute("SELECT DISTINCT jira_issue FROM span_issues ORDER BY jira_issue").fetchall()
+    if group_triage:
+        _init_grouped_trace_views(db)
+        rows = db.execute(
+            """SELECT DISTINCT si.jira_issue FROM span_issues si
+               JOIN browser_trace_spans s USING (trace_id, span_id)
+               ORDER BY si.jira_issue"""
+        )
+    else:
+        rows = db.execute("SELECT DISTINCT jira_issue FROM span_issues ORDER BY jira_issue")
     return [r[0] for r in rows]
 
 
@@ -642,7 +695,8 @@ def _query_trace_id(db: sqlite3.Connection, trace_id: str, group_triage: bool) -
     trace_id = _normalize_hex_id(trace_id, _TRACE_ID_RE)
     if group_triage:
         row = db.execute(
-            "SELECT trace_id FROM grouped_triage_sources WHERE raw_trace_id = ?", (trace_id,)
+            "SELECT trace_id FROM grouped_triage_sources WHERE raw_trace_id = ? OR previous_trace_id = ?",
+            (trace_id, trace_id),
         ).fetchone()
         if row:
             return row[0]
@@ -849,6 +903,8 @@ def query_recent_traces(
     # but no root Workflow span yet (NOT EXISTS uses idx_root_spans_v2).
     inprog_filter = ""
     inprog_bindings: list = [since_ns]
+    inprog_spans = "spans s INDEXED BY idx_start_time"
+    root_spans = "spans"
     if wf_filter:
         inprog_filter = " AND LOWER(s.workflow_name) LIKE ?"
         inprog_bindings.append(f"%{wf_filter}%")
@@ -858,15 +914,17 @@ def query_recent_traces(
         inprog_filter += (
             " AND NOT EXISTS (SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id)"
         )
+        inprog_spans = "browser_trace_spans s"
+        root_spans = "browser_trace_spans"
     inprog_rows = db.execute(
         f"""SELECT s.trace_id, MIN(s.start_time) as first_start,
                   MAX(s.workflow_name) as workflow_name,
                   MAX(s.workstream_name) as workstream_name
-            FROM spans s INDEXED BY idx_start_time
+            FROM {inprog_spans}
             JOIN span_issues si ON s.trace_id = si.trace_id AND s.span_id = si.span_id
             WHERE s.start_time >= ?{inprog_filter}
               AND NOT EXISTS (
-                SELECT 1 FROM spans r
+                SELECT 1 FROM {root_spans} r
                 WHERE r.trace_id = s.trace_id AND r.parent_span_id = '' AND r.name LIKE '%Workflow'
               )
             GROUP BY s.trace_id
@@ -1073,7 +1131,7 @@ class TraceHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"traces": traces, "count": len(traces)})
         elif path == "/traces":
             try:
-                issues = query_issues()
+                issues = query_issues(group_triage=params.get("view") in {"grouped", "agents"})
             except Exception as e:
                 logger.exception("Failed to query issues")
                 self._send_json(500, {"error": f"failed to query issues: {e}"})

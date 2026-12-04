@@ -12,6 +12,15 @@ apply() {
     oc apply -n jotnar-ymir--jotnar-ymir -f "$1"
 }
 
+apply_temporal_tls_deployment() {
+    local manifest
+    # Track the current bundle even when resuming an interrupted deploy.
+    manifest=$(oc patch --local -f "$1" --type=merge -o yaml \
+        -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"ymir.redhat.com/temporal-tls-revision\":\"$temporal_tls_revision\"}}}}}") ||
+        return 1
+    printf '%s\n' "$manifest" | oc apply -n jotnar-ymir--jotnar-ymir -f -
+}
+
 wait_for_imported_tags() {
     local image=$1
     local max_retries=30
@@ -194,7 +203,6 @@ apply configmap-kerberos-env.yml
 apply configmap-temporal-triage-env.yml
 
 # Temporal and its cluster-local database
-sh scripts/create_temporal_tls_secret.sh jotnar-ymir--jotnar-ymir
 apply imagestream-temporal.yml
 import_image temporal
 temporal_db_secret=$(oc get secret temporal-db --ignore-not-found -o name)
@@ -211,7 +219,8 @@ apply service-temporal-db.yml
 apply deployment-temporal-db.yml
 apply configmap-temporal-dynamic-config.yml
 apply service-temporal.yml
-apply deployment-temporal.yml
+temporal_tls_revision=$(sh scripts/create_temporal_tls_secret.sh jotnar-ymir--jotnar-ymir)
+apply_temporal_tls_deployment deployment-temporal.yml
 oc rollout status deployment/temporal --timeout=5m
 temporal_namespace_job=$(oc create -f job-temporal-namespace.yml -o name)
 oc wait --for=condition=complete "$temporal_namespace_job" --timeout=3m
@@ -278,7 +287,7 @@ import_image beeai-agent
 apply serviceaccount-triage-controller.yml
 apply role-triage-controller.yml
 apply rolebinding-triage-controller.yml
-apply deployment-triage-controller.yml
+apply_temporal_tls_deployment deployment-triage-controller.yml
 apply deployment-backport-agent-c9s.yml
 apply deployment-backport-agent-c10s.yml
 apply deployment-rebase-agent-c9s.yml

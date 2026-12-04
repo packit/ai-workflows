@@ -580,9 +580,9 @@ gateway images.
 
 `make deploy` creates the project-local `temporal-mtls` Secret on first use.
 It requires OpenSSL on the machine running the deploy script. The Secret
-contains server and client certificate pairs and a CA bundle. The deploy
-script discards the signing key. For staging installs that apply manifests
-directly, run this from the repository root before applying Temporal workloads:
+contains server and client certificate pairs and a CA certificate. The deploy
+script discards the signing key. For a fresh staging install, run this from
+the repository root before applying Temporal workloads:
 
 ```bash
 sh openshift/scripts/create_temporal_tls_secret.sh jotnar-ymir--staging
@@ -593,11 +593,22 @@ port from the triage controller, execution pods, producers, and operations
 jobs. PostgreSQL accepts port 5432 from the Temporal server pod. The worker
 mounts the client key separately from the model's local tool container.
 
-Pause producers and let execution pods finish before enabling mTLS on an
-existing installation. Roll out the server, controller, and producer
-manifests together, then resume submissions. When rotating certificates,
-replace the Secret with compatible credentials before they expire and
-restart long-running clients and the server to load the new files.
+When enabling mTLS on an existing installation, pause producers and let
+execution pods finish. Roll out Temporal, the controller, and the producer
+manifests before resuming submissions.
+
+At deploy time, the helper renews the CA and both certificate pairs when any
+certificate has fewer than 30 days left. If triage execution pods are active,
+pause producers, let the pods finish, and retry the deploy. Renewal briefly
+stops the controller.
+The deploy rolls Temporal with the new credentials, verifies mTLS by running
+the namespace job, then brings the controller back. Retry an interrupted deploy
+to finish rolling out the current certificate revision. Plan a deploy before
+the certificates expire.
+
+For manual staging renewal with the helper, restart Temporal and wait for its
+rollout before reapplying the controller deployment. Reconnect any external
+clients using the renewed CA and client certificate.
 
 Operators can use the Temporal CLI from the controller:
 

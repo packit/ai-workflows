@@ -118,9 +118,10 @@ that do not build need this because the gateway validates the token at startup.
 are logged in to the gateway cluster, then decodes
 `secret/konflux-bot-0-token` (namespace `jotnar-ymir--jotnar-ymir`) into
 `.secrets/konflux/token` (mode 0600). The gateway's read-only mount preserves
-host ownership. If an older Compose setup changed ownership, the script can
-still refresh that inode via `podman unshare`. The next build picks it up. The delivered
-token is rotated roughly every 12h, so re-run the command whenever a build
+host ownership. If an older Compose setup assigned the token to a subordinate
+UID, the script uses `podman unshare` to restore host ownership and refreshes the
+file in place. The next build picks it up. The delivered token is rotated
+roughly every 12h, so re-run the command whenever a build
 starts returning 401. Logins through the cluster's direct API address
 (`https://10.5.229.33:6443`) are also accepted. Override the defaults with
 `GATEWAY_API_URL`, `GATEWAY_API_ALT_URL`, `GATEWAY_NAMESPACE`, `SECRET_NAME`,

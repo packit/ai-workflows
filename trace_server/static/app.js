@@ -251,7 +251,7 @@ const api = {
   },
 
   async issues() {
-    const res = await fetch('/traces/');
+    const res = await fetch('/traces/?view=grouped');
     if (!res.ok) throw new Error(await res.text());
     return res.json();
   },

@@ -4,12 +4,16 @@ import asyncio
 import os
 import signal
 import socket
+from contextlib import suppress
 from pathlib import Path
 
+from temporalio.worker import Worker
+
 from ymir.agents.temporal_worker import connect_worker_client
-from ymir.agents.temporal_worker_pods import InClusterPodAPI, OpenShiftPodProvisioner, PodmanPodProvisioner
+from ymir.agents.temporal_worker_pods import InClusterPodAPI, PodmanPodProvisioner
 from ymir.agents.triage.client import CONTROL_QUEUE
-from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD
+from ymir.agents.triage.health import HEARTBEAT_INTERVAL_SECONDS, controller_heartbeat_path
+from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD, OpenShiftTriagePodProvisioner
 from ymir.agents.triage.worker import create_triage_control_worker
 
 
@@ -24,9 +28,24 @@ def _openshift_pod_limit() -> int:
     return limit
 
 
+async def _heartbeat_until_stopped(worker: Worker, stop: asyncio.Event, heartbeat: Path) -> None:
+    """Refresh health on the same event loop as the Temporal worker."""
+    try:
+        while not stop.is_set():
+            if worker.is_shutdown:
+                raise RuntimeError("Temporal triage controller worker stopped")
+            # The SDK validates the worker asynchronously after __aenter__.
+            if worker.is_running:
+                heartbeat.touch()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=HEARTBEAT_INTERVAL_SECONDS)
+    finally:
+        heartbeat.unlink(missing_ok=True)
+
+
 async def main() -> None:
-    ready = Path.home() / ".ymir-triage-controller-ready"
-    ready.unlink(missing_ok=True)
+    heartbeat = controller_heartbeat_path()
+    heartbeat.unlink(missing_ok=True)
     address = os.environ["TEMPORAL_ADDRESS"]
     queue = os.getenv("TEMPORAL_TRIAGE_CONTROL_QUEUE", CONTROL_QUEUE)
     client = await connect_worker_client(address, os.getenv("TEMPORAL_NAMESPACE", "default"))
@@ -40,7 +59,7 @@ async def main() -> None:
                 os.environ.setdefault(key, value)
     else:
         namespace = Path("/var/run/secrets/kubernetes.io/serviceaccount/namespace").read_text().strip()
-        provisioner = OpenShiftPodProvisioner(
+        provisioner = OpenShiftTriagePodProvisioner(
             namespace,
             Path(__file__).resolve().parents[3] / "temporal-worker-pod.yml",
             address,
@@ -55,11 +74,9 @@ async def main() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     try:
-        async with create_triage_control_worker(client, queue, provisioner):
-            ready.touch()
-            await stop.wait()
+        async with create_triage_control_worker(client, queue, provisioner) as worker:
+            await _heartbeat_until_stopped(worker, stop, heartbeat)
     finally:
-        ready.unlink(missing_ok=True)
         if isinstance(provisioner, PodmanPodProvisioner):
             await provisioner.cleanup()
 

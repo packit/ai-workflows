@@ -4,7 +4,12 @@ from datetime import timedelta
 
 from temporalio import activity
 
-from ymir.agents.temporal_worker_pods import WorkerPod, WorkerPodActivities, WorkerPodConfig
+from ymir.agents.temporal_worker_pods import (
+    OpenShiftPodProvisioner,
+    WorkerPod,
+    WorkerPodActivities,
+    WorkerPodConfig,
+)
 
 TRIAGE_PROVISION_TIMEOUT = timedelta(hours=3)
 
@@ -15,6 +20,26 @@ TRIAGE_WORKER_POD = WorkerPodConfig(
     jira_issue_env="YMIR_TRIAGE_ISSUE",
     deadline_seconds=int((TRIAGE_PROVISION_TIMEOUT + timedelta(minutes=50)).total_seconds()),
 )
+
+
+class OpenShiftTriagePodProvisioner(OpenShiftPodProvisioner):
+    def manifest(self, pod: WorkerPod) -> dict:
+        manifest = super().manifest(pod)
+        if pod.sustaining:
+            manifest["metadata"]["labels"]["billing-bucket"] = "sustaining"
+            spec = manifest["spec"]
+            worker = next(container for container in spec["containers"] if container["name"] == "worker")
+            worker["envFrom"].extend(
+                {"configMapRef": {"name": name}} for name in ("agents-env-sustaining", "chat-env-sustaining")
+            )
+            vertex_mount = next(mount for mount in worker["volumeMounts"] if mount["name"] == "vertex-key")
+            vertex_mount.update(
+                mountPath="/etc/secrets/jotnar-vertex-sustaining.json",
+                subPath="jotnar-vertex-sustaining.json",
+            )
+            vertex_volume = next(volume for volume in spec["volumes"] if volume["name"] == "vertex-key")
+            vertex_volume["secret"]["secretName"] = "vertex-key-sustaining"  # pragma: allowlist secret
+        return manifest
 
 
 class TriagePodActivities(WorkerPodActivities):

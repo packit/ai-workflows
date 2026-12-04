@@ -23,6 +23,7 @@ from ymir.agents.triage import package_coordination as coordination
 from ymir.agents.triage import publication as publication
 from ymir.agents.triage.agent import TriageState
 from ymir.agents.triage.analysis import TriageAnalysisRequest, TriageAnalysisResult
+from ymir.agents.triage.client import TriageBucket
 from ymir.agents.triage.package_coordination import (
     WAITING,
     CoordinatedTriage,
@@ -369,7 +370,10 @@ async def test_rebuild_dependency_is_checked_only_in_shared_planner():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("user_triggered", "triggered_by"), [(True, "user"), (False, "retry")])
-async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(user_triggered, triggered_by):
+@pytest.mark.parametrize("bucket", [None, "sustaining"])
+async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(
+    user_triggered, triggered_by, bucket
+):
     accepted = []
 
     async def jira(path, params=None):
@@ -383,7 +387,10 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(use
     async def findings(issue, account):
         assert account == "bot"
         assert issue != "RHEL-2"
-        return [{"coordination_workflow_id": "package-stream/fixture", "user_triggered": user_triggered}]
+        finding = {"coordination_workflow_id": "package-stream/fixture", "user_triggered": user_triggered}
+        if bucket:
+            finding["bucket"] = bucket
+        return [finding]
 
     async def submit(_client, intent, *, task_queue):
         accepted.append((intent, task_queue))
@@ -416,6 +423,7 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(use
     [(intent, queue)] = accepted
     assert queue == "control"
     assert intent.triggered_by == triggered_by and intent.retry_label == WAITING and not intent.dry_run
+    assert intent.bucket == (TriageBucket.SUSTAINING if bucket else TriageBucket.STANDARD)
 
     request = TriagePublicationRequest(
         TriageAnalysisRequest(intent.issue, {}, 1), intent.request_id, dry_run=intent.dry_run
@@ -532,3 +540,80 @@ async def test_package_discovery_uses_current_labels_for_the_submitting_issue():
     flexmock(coordination).should_receive("_search_members").replace_with(search)
     [member] = await coordination._discover(work.key, [work], [])
     assert member.labels == [WAITING]
+
+
+@pytest.mark.asyncio
+async def test_bucket_barriers_and_sibling_submissions_are_isolated():
+    standard = make_work("RHEL-1")
+    sustaining = make_work("RHEL-2")
+    sustaining.request.analysis.bucket = TriageBucket.SUSTAINING
+    members = {
+        "RHEL-1": JiraMember("RHEL-1", [WAITING], "New", ["rhel-9.8"]),
+        "RHEL-2": JiraMember("RHEL-2", [WAITING, "sustaining"], "New", ["rhel-9.8"]),
+        "RHEL-3": JiraMember("RHEL-3", [], "New", ["rhel-9.8"], "s1"),
+        "RHEL-4": JiraMember("RHEL-4", ["sustaining"], "New", ["rhel-9.8"], "s2"),
+    }
+    plan = await coordination._plan_package_stream(standard.key, [standard, sustaining], [], members)
+    assert plan.blockers["RHEL-1"].endswith("RHEL-3")
+    assert plan.blockers["RHEL-2"].endswith("RHEL-4")
+    assert plan.missing_triage == {"RHEL-3": "s1", "RHEL-4": {"updated": "s2", "bucket": "sustaining"}}
+
+    members["RHEL-3"].labels = [JiraLabels.TRIAGED.value]
+    plan = await coordination._plan_package_stream(
+        standard.key, [standard, sustaining], plan.members, members
+    )
+    assert "RHEL-1" in plan.ready and "RHEL-2" not in plan.ready
+
+
+@pytest.mark.asyncio
+async def test_sustaining_sibling_submitted_with_bucket():
+    seen = []
+
+    async def submit(_client, intent, *, task_queue):
+        seen.append((intent, task_queue))
+
+    flexmock(coordination).should_receive("submit_triage_intent").replace_with(submit).once()
+    await PackageStreamActivities(None, "control").submit_sibling_triage(
+        {"RHEL-4": {"updated": "s2", "bucket": "sustaining"}}
+    )
+    assert seen[0][0].bucket == TriageBucket.SUSTAINING and seen[0][1] == "control"
+
+
+@pytest.mark.asyncio
+async def test_admitted_finding_keeps_bucket_after_jira_label_change():
+    work = make_work("RHEL-1")
+    work.request.analysis.bucket = TriageBucket.SUSTAINING
+    member = JiraMember(work.issue, [WAITING], "New", ["rhel-9.8"])
+    plan = await coordination._plan_package_stream(work.key, [work], [], {work.issue: member})
+    assert work.issue in plan.ready
+    assert not plan.missing_triage
+
+
+@pytest.mark.asyncio
+async def test_new_bucket_gets_its_own_snapshot_after_standard_started():
+    standard, sustaining = make_work("RHEL-1"), make_work("RHEL-2")
+    sustaining.request.analysis.bucket = TriageBucket.SUSTAINING
+    members = {
+        "RHEL-1": JiraMember("RHEL-1", [WAITING], "New", ["rhel-9.8"]),
+        "RHEL-2": JiraMember("RHEL-2", [WAITING, "sustaining"], "New", ["rhel-9.8"]),
+        "RHEL-3": JiraMember("RHEL-3", ["sustaining"], "New", ["rhel-9.8"]),
+    }
+    first = await coordination._plan_package_stream(standard.key, [standard], [], members)
+    assert first.members == ["RHEL-1"] and "RHEL-1" in first.ready
+    second = await coordination._plan_package_stream(
+        standard.key, [standard, sustaining], first.members, members
+    )
+    assert "RHEL-1" in second.ready and second.blockers["RHEL-2"].endswith("RHEL-3")
+
+
+def test_compatible_handoffs_do_not_combine_buckets():
+    standard, sustaining = make_work("RHEL-1"), make_work("RHEL-2")
+    sustaining.request.analysis.bucket = TriageBucket.SUSTAINING
+    for item in (standard, sustaining):
+        item.state.triage_result = TriageOutputSchema(
+            resolution=Resolution.REBASE,
+            data=RebaseData(package="sample", version="2.0", jira_issue=item.issue, fix_version="rhel-9.8.z"),
+        )
+    ready = {item.issue: PlannedRelease(item.handoffs.copy()) for item in (standard, sustaining)}
+    coordination.combine_compatible_handoffs([standard, sustaining], ready)
+    assert set(ready) == {"RHEL-1", "RHEL-2"}

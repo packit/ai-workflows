@@ -298,6 +298,7 @@ def submit_triage(
     user_triggered: bool,
     triage_only: bool,
     force_cve_triage: bool,
+    bucket: str = "standard",
 ) -> None:
     cmd = [
         "oc",
@@ -318,6 +319,8 @@ def submit_triage(
         cmd.append("--triage-only")
     if force_cve_triage:
         cmd.append("--force-cve-triage")
+    if bucket != "standard":
+        cmd.extend(["--bucket", bucket])
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=90)  # noqa: S603
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -395,6 +398,7 @@ def main() -> None:
         action="store_true",
         help="Set user_triggered=true for maintainer comments and labels (priority queue either way)",
     )
+    ap.add_argument("--bucket", choices=("standard", "sustaining"), help="Override the triage bucket")
     args = ap.parse_args()
 
     blob = fetch_via_oc(args.queue, args.deployment)
@@ -430,9 +434,21 @@ def main() -> None:
         if args.dry_run:
             print(f"[dry-run] Would submit via {args.triage_deployment}, then remove from {args.queue}.")
             return
-        submit_triage(
-            args.triage_deployment, jira_issue, request_id, args.user_triggered, triage_only, force_cve_triage
+        bucket = args.bucket or (
+            "sustaining" if target_queue.removesuffix("_todo").endswith("_sustaining") else "standard"
         )
+        arguments = (
+            args.triage_deployment,
+            jira_issue,
+            request_id,
+            args.user_triggered,
+            triage_only,
+            force_cve_triage,
+        )
+        if bucket == "standard":
+            submit_triage(*arguments)
+        else:
+            submit_triage(*arguments, bucket=bucket)
         try:
             removed = remove_entry(args.deployment, args.queue, raw, args.error_id)
         except (SystemExit, ValueError) as exc:

@@ -618,6 +618,12 @@ The Temporal PostgreSQL image is pinned by digest in
 `imagestream-temporal.yml`. Update the digest as part of a deliberate
 database upgrade and validate the new image against the existing data.
 
+The single triage controller refreshes a heartbeat on its Temporal worker
+event loop every five seconds. OpenShift uses that heartbeat for readiness
+and liveness. A heartbeat older than 30 seconds fails the probes, and
+repeated liveness failures trigger a container restart. The startup probe
+allows five minutes for initialization.
+
 Each deploy runs a one-shot `triage-coordination-recovery` Job after the
 controller becomes ready. It resubmits orphaned waiting issues from Jira and
 prints any handoffs that need inspection in Jira and GitLab. Ordinary worker
@@ -643,6 +649,19 @@ of new triage requests. Reconcile accepted triage and package-stream workflows
 and their downstream effects before switching to the previous release.
 Restore unfinished work using Jira and GitLab.
 
+### Sustaining triage deployment
+
+Before the first Temporal deployment, include the Sustaining fetchers in the
+producer pause above. Drain `triage_queue_sustaining`,
+`triage_queue_sustaining_todo`, and `triage_queue_delayed_sustaining`. Scale
+`deployment/triage-agent-sustaining` to zero and recheck those queues after
+shutdown. The namespace needs the `vertex-key-sustaining` Secret with the
+`jotnar-vertex-sustaining.json` key.
+
+Run the normal `make deploy`. It applies the Sustaining fix workers and
+Temporal fetchers. Once the shared Temporal controller and Sustaining fix
+workers are ready, delete the scaled-down legacy deployment if it exists.
+
 ## Triggering the Pipeline Manually
 
 Submit a Jira issue to Temporal using the controller:
@@ -650,6 +669,8 @@ Submit a Jira issue to Temporal using the controller:
 ```bash
 make process ISSUE=RHEL-XXXX
 make process ISSUE=RHEL-XXXX FORCE_CVE_TRIAGE=true
+make process ISSUE=RHEL-XXXX SUSTAINING=true
+make retry-triage ISSUE=RHEL-XXXX SUSTAINING=true
 ```
 
 ### Triggering a reproducer job

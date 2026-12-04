@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from ymir.agents.triage.client import (
     CONTROL_QUEUE,
+    TriageBucket,
     TriageIntent,
     connect_triage_ingress,
     submit_triage_intent,
@@ -33,6 +34,7 @@ async def main(args: argparse.Namespace) -> None:
         force_cve_triage=args.force_cve_triage,
         triage_only=args.triage_only,
         retry_label=JiraLabels.TRIAGE_ERRORED.value if args.retry_errored else None,
+        bucket=TriageBucket(args.bucket),
     )
     result = await submit_triage_intent(client, intent, wait=args.wait, retain_result=True)
     if isinstance(result, str):
@@ -59,6 +61,7 @@ if __name__ == "__main__":
     submit.add_argument("--force-cve-triage", action="store_true")
     submit.add_argument("--user-triggered", action="store_true")
     submit.add_argument("--triage-only", action="store_true")
+    submit.add_argument("--bucket", choices=[bucket.value for bucket in TriageBucket], default="standard")
     submit.add_argument(
         "--retry-errored", action="store_true", help="Retry an issue marked ymir_triage_errored"
     )

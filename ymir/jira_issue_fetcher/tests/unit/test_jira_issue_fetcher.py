@@ -85,6 +85,21 @@ def create_async_mock_return_value(value):
     return async_return()
 
 
+@pytest.mark.parametrize(
+    "deployment,labels,expected",
+    [
+        ("false", [], "standard"),
+        ("false", ["sustaining"], None),
+        ("true", [], None),
+        ("true", ["sustaining"], "sustaining"),
+    ],
+)
+def test_temporal_intent_respects_deployment_bucket(fetcher, monkeypatch, deployment, labels, expected):
+    monkeypatch.setenv("SUSTAINING", deployment)
+    intent = fetcher._temporal_intent({"key": "RHEL-1", "fields": {"labels": labels}})
+    assert (intent.bucket if intent else None) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", WORKFLOW_LOCK_PREFIXES)
 async def test_active_workflow_lock_preserves_jira_triggers(fetcher, mock_redis_context, prefix):
@@ -302,6 +317,26 @@ async def test_get_existing_issue_keys_includes_reproducer_queues(fetcher, mock_
 
     assert "RHEL-REPRO-1" in result
     assert "RHEL-REPRO-TODO" in result
+
+
+@pytest.mark.asyncio
+async def test_existing_issue_keys_include_sustaining_downstream(fetcher, mock_redis_context):
+    mock_redis, _ = mock_redis_context
+    flexmock(fetcher).should_receive("_get_queued_reproducer_issue_keys").and_return(
+        create_async_mock_return_value(set())
+    )
+    sustaining_queue = RedisQueues.REBASE_QUEUE_C9S_SUSTAINING_TODO.value
+    for queue in RedisQueues.all_queues() - {
+        RedisQueues.REPRODUCER_QUEUE.value,
+        RedisQueues.REPRODUCER_QUEUE_TODO.value,
+    }:
+        items = []
+        if queue == sustaining_queue:
+            items = [Task(metadata={"jira_issue": "RHEL-99"}).model_dump_json()]
+        mock_redis.should_receive("lrange").with_args(queue, 0, -1).and_return(
+            create_async_mock_return_value(items)
+        )
+    assert "RHEL-99" in await fetcher._get_existing_issue_keys(mock_redis)
 
 
 @pytest.mark.asyncio
@@ -704,6 +739,19 @@ async def test_process_consolidation_labels_submits_job_for_non_modular_pair(fet
     submitted = await fetcher._process_consolidation_labels(issues)
 
     assert submitted == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployment", ["true", "false"])
+async def test_consolidation_does_not_pair_issues_across_buckets(
+    fetcher, mock_redis_context, monkeypatch, deployment
+):
+    monkeypatch.setenv("SUSTAINING", deployment)
+    issues = _consolidation_pair()
+    issues[1]["fields"]["labels"].append("sustaining")
+    flexmock(fetcher).should_receive("_label_added_by_rh_employee").and_return(True)
+    flexmock(jira_issue_fetcher_impl).should_receive("submit_merge_job").never()
+    assert await fetcher._process_consolidation_labels(issues) == 0
 
 
 @pytest.mark.asyncio

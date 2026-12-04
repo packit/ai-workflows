@@ -2,13 +2,14 @@
 
 import asyncio
 import os
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
 from flexmock import flexmock
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
-from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError
+from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError, WorkflowUpdateFailedError
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -16,7 +17,12 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 from ymir.agents.temporal_worker_pods import WorkerPod
 from ymir.agents.triage import ingress as ingress
 from ymir.agents.triage.analysis import TriageAnalysisRequest
-from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage.client import (
+    TriageBucket,
+    TriageIntent,
+    submit_triage_intent,
+    triage_issue_workflow_id,
+)
 from ymir.agents.triage.ingress import TriageIngressWorkflow
 from ymir.agents.triage.publication import TriagePublicationRequest, TriageRequestReceiptWorkflow
 from ymir.common.constants import JiraLabels
@@ -127,6 +133,12 @@ async def test_ingress_serializes_requests_and_reports_failure(monkeypatch):
             == first.update_id
         )
         assert first_update.accepted_request.input.name == "enqueue"
+        with pytest.raises(WorkflowUpdateFailedError) as rejected:
+            await submit_triage_intent(
+                publisher,
+                replace(automatic, request_id="different-bucket", bucket=TriageBucket.SUSTAINING),
+            )
+        assert "different bucket" in str(rejected.value.cause)
         assert await submit_triage_intent(publisher, automatic) == "coalesced"
         manual_result = asyncio.create_task(submit_triage_intent(publisher, manual, wait=True))
         async with asyncio.timeout(10):

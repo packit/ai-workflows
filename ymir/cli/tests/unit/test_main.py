@@ -24,6 +24,14 @@ _BASE_CREDS = {
 }
 
 
+def test_local_sustaining_is_rejected_before_starting_services(monkeypatch):
+    monkeypatch.delenv("TEMPORAL_ADDRESS", raising=False)
+    flexmock(cli_main).should_receive("start_services").never()
+    result = CliRunner().invoke(cli_main.app, ["RHEL-1", "--sustaining"])
+    assert result.exit_code != 0
+    assert "--sustaining requires TEMPORAL_ADDRESS" in result.output
+
+
 def _set_mock_env(env: dict | None = None, drop: Sequence[str] = ()):
     if env is None:
         env = {k: v for k, v in _BASE_CREDS.items() if k not in drop}
@@ -663,3 +671,15 @@ def test_cli_waits_for_the_temporal_request_and_prints_json(monkeypatch, tmp_pat
     assert result.exit_code == 0, result.output
     assert '"resolution": "backport"' in result.output
     assert (tmp_path / "RHEL-99999" / "triage_result.json").read_text().strip() == result.output.strip()
+
+
+def test_cli_submits_sustaining_bucket_to_temporal(monkeypatch):
+    monkeypatch.setenv("TEMPORAL_ADDRESS", "localhost:7233")
+
+    async def submit(intent, *, wait):
+        assert intent.bucket == cli_main.TriageBucket.SUSTAINING
+        return "accepted"
+
+    flexmock(cli_main).should_receive("_submit_triage").replace_with(submit).once()
+    result = CliRunner().invoke(cli_main.app, ["RHEL-1", "--sustaining", "--detach"])
+    assert result.exit_code == 0, result.output

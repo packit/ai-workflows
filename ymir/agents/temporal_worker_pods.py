@@ -50,6 +50,7 @@ class WorkerPod:
     name: str
     jira_issue: str | None
     dry_run: bool
+    sustaining: bool = False
 
     @property
     def task_queue(self) -> str:
@@ -316,6 +317,8 @@ class PodmanPodProvisioner:
             )
 
     async def create(self, pod: WorkerPod) -> None:
+        if pod.sustaining:
+            raise ApplicationError("The sustaining execution profile requires OpenShift", non_retryable=True)
         if self.dry_run_only and not pod.dry_run:
             raise ApplicationError("Local E2E pods require dry-run requests", non_retryable=True)
         while True:

@@ -24,7 +24,7 @@ from ymir.agents.cve_applicability_agent import APPLICABILITY_GATEWAY_TOOLS
 from ymir.agents.triage import agent as triage
 from ymir.agents.triage.agent import PreparedApplicability, TriageRunContext, TriageState
 from ymir.agents.triage.applicability import create_triage_applicability_agent
-from ymir.agents.triage.client import triage_issue_workflow_id
+from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
 from ymir.agents.triage.local_tools import call_local_tool
 from ymir.agents.triage.pydantic_agent import invoke_pydantic_tool
 from ymir.common.config import rhel_config_override
@@ -51,6 +51,7 @@ class TriageAnalysisRequest:
     follow_up_requested: bool = False
     config_override: dict[str, Any] | None = None
     defer_rebuild_check: bool = False
+    bucket: TriageBucket = TriageBucket.STANDARD
 
 
 @dataclass

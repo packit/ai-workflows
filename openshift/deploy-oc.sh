@@ -186,7 +186,6 @@ apply configmap-service-ca.yml
 # Shared ConfigMaps
 apply configmap-agents-env.yml
 apply configmap-chat-env.yml
-# Sustaining bucket config.
 apply configmap-agents-env-sustaining.yml
 apply configmap-chat-env-sustaining.yml
 apply configmap-endpoints-env.yml
@@ -289,6 +288,14 @@ apply deployment-rebuild-agent-c10s.yml
 apply deployment-reproducer-agent.yml
 apply deployment-mr-consolidation-agent-c9s.yml
 apply deployment-mr-consolidation-agent-c10s.yml
+apply deployment-backport-agent-c9s-sustaining.yml
+apply deployment-backport-agent-c10s-sustaining.yml
+apply deployment-rebase-agent-c9s-sustaining.yml
+apply deployment-rebase-agent-c10s-sustaining.yml
+apply deployment-rebuild-agent-c9s-sustaining.yml
+apply deployment-rebuild-agent-c10s-sustaining.yml
+apply deployment-mr-consolidation-agent-c9s-sustaining.yml
+apply deployment-mr-consolidation-agent-c10s-sustaining.yml
 
 # Recover orphaned package coordination once the controller is polling.
 oc rollout status deployment/triage-controller --timeout=5m
@@ -305,8 +312,12 @@ import_image jira-issue-fetcher
 apply configmap-jira-issue-fetcher-env.yml
 apply configmap-jira-issue-fetcher-filter-env.yml
 apply configmap-jira-issue-fetcher-todo-env.yml
+apply configmap-jira-issue-fetcher-filter-env-sustaining.yml
+apply configmap-jira-issue-fetcher-todo-env-sustaining.yml
 apply cronjob-jira-issue-fetcher.yml
 apply cronjob-jira-issue-fetcher-todo.yml
+apply cronjob-jira-issue-fetcher-sustaining.yml
+apply cronjob-jira-issue-fetcher-todo-sustaining.yml
 
 # Sustaining fetchers (CronJobs stay suspended until routing is enabled).
 apply configmap-jira-issue-fetcher-filter-env-sustaining.yml

@@ -22,7 +22,7 @@ from ymir.agents.triage.analysis import (
     TriageAnalysisWorkflow,
     _gateway,
 )
-from ymir.agents.triage.client import triage_issue_workflow_id
+from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
 from ymir.agents.triage.provisioning import TRIAGE_PROVISION_TIMEOUT, TriagePodActivities
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
 from ymir.common.constants import JiraLabels, RedisQueues
@@ -281,6 +281,7 @@ async def publish_triage_finding(
             "kind": "triage-finding",
             "issue": state.jira_issue,
             "request_id": request.request_id,
+            "bucket": request.analysis.bucket,
             "target_branch": state.target_branch,
             "dist_git_namespace": state.dist_git_namespace,
             "triage_only": state.triage_only,
@@ -406,7 +407,11 @@ def _downstream_handoff(
             Resolution.REBASE: RedisQueues.get_rebase_queue_for_branch,
             Resolution.REBUILD: RedisQueues.get_rebuild_queue_for_branch,
         }[resolution]
-        queue = queue_for_branch(state.target_branch, request.analysis.user_triggered)
+        queue = queue_for_branch(
+            state.target_branch,
+            request.analysis.user_triggered,
+            sustaining=request.analysis.bucket == TriageBucket.SUSTAINING,
+        )
     else:
         return None
     return _task_handoff(request, queue, state.model_dump(mode="json"), resolution.value)
@@ -465,6 +470,7 @@ async def execute_triage_request(
         f"ymir-triage-{execution_id}",
         request.analysis.jira_issue,
         request.dry_run,
+        sustaining=request.analysis.bucket == TriageBucket.SUSTAINING,
     )
     return await run_in_worker_pod(
         pod,

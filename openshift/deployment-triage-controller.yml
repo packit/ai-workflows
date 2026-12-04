@@ -38,10 +38,21 @@ spec:
           env:
             - name: REQUESTS_CA_BUNDLE
               value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+          startupProbe:
+            exec: &controller-health
+              command: ["/usr/bin/python3", "-m", "ymir.agents.triage.health"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
           readinessProbe:
-            exec:
-              command: ["test", "-f", "/home/beeai/.ymir-triage-controller-ready"]
+            exec: *controller-health
             periodSeconds: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            exec: *controller-health
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

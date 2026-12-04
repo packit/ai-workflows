@@ -24,12 +24,10 @@ spec:
         - -m
         - ymir.agents.mr_consolidation_agent
         env:
-        - name: CONTAINER_VERSION
-          value: "c10s"
-        # Deployment-scoped bucket: consumes merge_consolidation_queue_sustaining
-        # only; the hash is selected from this flag.
         - name: SUSTAINING
           value: "true"
+        - name: CONTAINER_VERSION
+          value: "c10s"
         - name: REQUESTS_CA_BUNDLE
           value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
         - name: OPENINFERENCE_HIDE_INPUT_MESSAGES
@@ -41,7 +39,6 @@ spec:
             name: agents-env-sustaining
         - configMapRef:
             name: chat-env
-        # Overrides chat-env: sustaining Vertex credential and GCP project.
         - configMapRef:
             name: chat-env-sustaining
         - configMapRef:
@@ -94,7 +91,7 @@ spec:
           name: rhel-config
       - name: vertex-key-sustaining
         secret:
-          secretName: vertex-key-sustaining #pragma: allowlist secret
+          secretName: vertex-key-sustaining  # pragma: allowlist secret
       - name: service-ca
         configMap:
           name: service-ca-bundle

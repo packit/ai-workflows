@@ -276,6 +276,31 @@ def test_triage_submission_uses_stable_request_id_and_flags():
     requeue_error.submit_triage("triage-controller", "RHEL-1", "error-list:123", True, True, True)
 
 
+def test_triage_submission_passes_sustaining_bucket():
+    captured = []
+
+    def run(cmd, **_kwargs):
+        captured.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"accepted", b"")
+
+    flexmock(subprocess).should_receive("run").replace_with(run).once()
+    requeue_error.submit_triage("triage-controller", "RHEL-1", "id", False, False, False, "sustaining")
+    assert captured[-2:] == ["--bucket", "sustaining"]
+
+
+@pytest.mark.parametrize("queue", ["triage_queue_sustaining", "triage_queue_sustaining_todo"])
+def test_historical_sustaining_queue_retries_in_same_bucket(monkeypatch, queue):
+    monkeypatch.setattr(sys, "argv", ["requeue_error.py", "42"])
+    entry = {"queue": queue, "task": {"metadata": {"issue": "RHEL-1"}}}
+    flexmock(requeue_error).should_receive("fetch_via_oc").and_return("blob")
+    flexmock(requeue_error).should_receive("find_entry").and_return(("raw", entry))
+    flexmock(requeue_error).should_receive("submit_triage").with_args(
+        "triage-controller", "RHEL-1", str, False, False, False, bucket="sustaining"
+    ).once()
+    flexmock(requeue_error).should_receive("remove_entry").and_return(1).once()
+    requeue_error.main()
+
+
 def test_triage_request_id_is_stable_and_scoped():
     assert requeue_error.triage_request_id("error_list", "raw", 42) == requeue_error.triage_request_id(
         "error_list", "raw", 42

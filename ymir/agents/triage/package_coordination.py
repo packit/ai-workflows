@@ -66,7 +66,12 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from ymir.agents.triage.agent import TriageState, read_rebuild_buildroot
 from ymir.agents.triage.analysis import _gateway
-from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage.client import (
+    TriageBucket,
+    TriageIntent,
+    submit_triage_intent,
+    triage_issue_workflow_id,
+)
 from ymir.agents.triage.publication import (
     PackageStream,
     RedisHandoff,
@@ -78,7 +83,7 @@ from ymir.agents.triage.publication import (
     stream_rank,
 )
 from ymir.common.base_utils import redis_client
-from ymir.common.constants import JiraLabels
+from ymir.common.constants import JiraLabels, is_sustaining_issue
 from ymir.common.jira_api import jira_api_get, jira_api_post
 from ymir.common.models import ConsolidatedIssue, RebaseData, RebuildData, Resolution, Task
 from ymir.common.version_utils import get_fix_version_variants
@@ -148,6 +153,21 @@ class JiraMember:
     def triaged(self) -> bool:
         return bool(_TRIAGED.intersection(self.labels)) or self.status in {"Closed", "Done"}
 
+    @property
+    def bucket(self) -> TriageBucket:
+        return TriageBucket.SUSTAINING if is_sustaining_issue(self.labels) else TriageBucket.STANDARD
+
+
+def _snapshot_entry(issue: str, bucket: TriageBucket) -> str:
+    # Unprefixed entries preserve existing workflow histories and status data.
+    return f"sustaining:{issue}" if bucket == TriageBucket.SUSTAINING else issue
+
+
+def _snapshot_identity(entry: str) -> tuple[str, TriageBucket]:
+    if entry.startswith("sustaining:"):
+        return entry.removeprefix("sustaining:"), TriageBucket.SUSTAINING
+    return entry, TriageBucket.STANDARD
+
 
 async def _search_members(jql: str) -> list[JiraMember]:
     members = {}
@@ -184,7 +204,8 @@ async def _discover(
     )
 
     current = await _read_pending_members(work)
-    own_keys = ", ".join(map(_jira_literal, sorted(set(current) | set(snapshot))))
+    snapshot_keys = {_snapshot_identity(entry)[0] for entry in snapshot}
+    own_keys = ", ".join(map(_jira_literal, sorted(set(current) | snapshot_keys)))
     matches = await _search_members(
         f"project = RHEL AND (key in ({own_keys}) OR ({package_selector} "
         f'AND fixVersion in ({versions}) AND status not in ("Closed", "Done")))'
@@ -262,7 +283,7 @@ class CoordinationPlan:
     blockers: dict[str, str]
     ready: dict[str, PlannedRelease]
     stale: list[str]
-    missing_triage: dict[str, str] = field(default_factory=dict)
+    missing_triage: dict[str, str | dict[str, str]] = field(default_factory=dict)
 
 
 def combine_compatible_handoffs(pending: list[CoordinatedTriage], ready: dict[str, PlannedRelease]) -> None:
@@ -282,7 +303,7 @@ def combine_compatible_handoffs(pending: list[CoordinatedTriage], ready: dict[st
             kind = ("rebuild", data.dependency_issue, data.dependency_component, data.side_tag)
         else:
             continue
-        groups.setdefault(kind, []).append(item)
+        groups.setdefault((item.request.analysis.bucket, *kind), []).append(item)
 
     for group in groups.values():
         if len(group) < 2:
@@ -347,26 +368,50 @@ async def _plan_package_stream(
     wait_for_siblings: bool = True,
 ) -> CoordinationPlan:
     target = stream_rank(key.version)
-    if not snapshot:
-        snapshot = sorted(
-            member.issue
+    # Each bucket gets a finite snapshot when its first finding joins the
+    # shared stream. Keep old unprefixed snapshot entries as standard work.
+    admitted = {item.issue: item.request.analysis.bucket for item in pending}
+
+    def bucket_of(member: JiraMember) -> TriageBucket:
+        return admitted.get(member.issue, member.bucket)
+
+    existing_buckets = {_snapshot_identity(entry)[1] for entry in snapshot}
+    active_buckets = {item.request.analysis.bucket for item in pending}
+    new_buckets = active_buckets - existing_buckets
+    snapshot = sorted(
+        set(snapshot)
+        | {
+            _snapshot_entry(member.issue, bucket_of(member))
             for member in by_key.values()
-            if any(stream_rank(version) == target for version in member.versions)
-        )
-    siblings = snapshot if wait_for_siblings else []
+            if bucket_of(member) in new_buckets
+            and any(stream_rank(version) == target for version in member.versions)
+        }
+    )
+    siblings_by_bucket = {bucket: [] for bucket in TriageBucket}
+    if wait_for_siblings:
+        for entry in snapshot:
+            issue, bucket = _snapshot_identity(entry)
+            bucket = admitted.get(issue, bucket)
+            if issue not in siblings_by_bucket[bucket]:
+                siblings_by_bucket[bucket].append(issue)
     pending_keys = {item.issue for item in pending}
-    missing = [issue for issue in siblings if issue not in by_key]
-    unregistered = [
-        issue
-        for issue in siblings
-        if issue in by_key
-        and WAITING in by_key[issue].labels
-        and issue not in pending_keys
-        and by_key[issue].status not in {"Closed", "Done"}
-    ]
-    untriaged = [issue for issue in siblings if issue in by_key and not by_key[issue].triaged]
     ready, blockers, stale = {}, {}, []
     for item in pending:
+        siblings = [
+            issue
+            for issue in siblings_by_bucket[item.request.analysis.bucket]
+            if issue not in by_key or bucket_of(by_key[issue]) == item.request.analysis.bucket
+        ]
+        missing = [issue for issue in siblings if issue not in by_key]
+        unregistered = [
+            issue
+            for issue in siblings
+            if issue in by_key
+            and WAITING in by_key[issue].labels
+            and issue not in pending_keys
+            and by_key[issue].status not in {"Closed", "Done"}
+        ]
+        untriaged = [issue for issue in siblings if issue in by_key and not by_key[issue].triaged]
         current = by_key.get(item.issue)
         if not current:
             blockers[item.issue] = "Jira discovery did not return this issue."
@@ -397,11 +442,21 @@ async def _plan_package_stream(
                 blockers[item.issue] = "Waiting for the fixed dependency in the target buildroot."
                 continue
         ready[item.issue] = PlannedRelease(item.handoffs.copy())
-    missing_triage = {
-        issue: by_key[issue].updated
-        for issue in untriaged
-        if not any(label.startswith("ymir_") for label in by_key[issue].labels)
-    }
+    missing_triage = {}
+    for bucket in active_buckets:
+        for issue in siblings_by_bucket[bucket]:
+            member = by_key.get(issue)
+            if (
+                member
+                and member.bucket == bucket
+                and not member.triaged
+                and not any(label.startswith("ymir_") for label in member.labels)
+            ):
+                missing_triage[issue] = (
+                    member.updated
+                    if bucket == TriageBucket.STANDARD
+                    else {"updated": member.updated, "bucket": bucket.value}
+                )
     combine_compatible_handoffs(pending, ready)
     return CoordinationPlan(snapshot, blockers, ready, stale, missing_triage)
 
@@ -482,7 +537,7 @@ class PackageStreamWorkflow:
     @workflow.query
     def status(self) -> dict:
         return {
-            "members": self.snapshot,
+            "members": [_snapshot_identity(entry)[0] for entry in self.snapshot],
             "pending": sorted(self.pending),
             "blockers": self.blockers,
             "sibling_deadline": self.sibling_deadline,
@@ -576,12 +631,14 @@ class PackageStreamActivities:
         self.queue = queue
 
     @activity.defn
-    async def submit_sibling_triage(self, issues: dict[str, str]) -> None:
-        for issue, updated in issues.items():
+    async def submit_sibling_triage(self, issues: dict[str, str | dict[str, str]]) -> None:
+        for issue, details in issues.items():
+            updated = details if isinstance(details, str) else details["updated"]
+            bucket = TriageBucket.STANDARD if isinstance(details, str) else TriageBucket(details["bucket"])
             with _independent_trace():
                 await submit_triage_intent(
                     self.client,
-                    TriageIntent(issue, f"discovery:{updated}", "discovery", dry_run=False),
+                    TriageIntent(issue, f"discovery:{updated}", "discovery", dry_run=False, bucket=bucket),
                     task_queue=self.queue,
                 )
 
@@ -649,6 +706,11 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
             recovered[issue] = "Waiting issue has no package-stream finding"
             continue
         try:
+            bucket = TriageBucket(findings[0].get("bucket", TriageBucket.STANDARD))
+        except ValueError:
+            recovered[issue] = "Waiting issue has an unknown triage bucket in its finding"
+            continue
+        try:
             owner = await _running_workflow(client, workflow_id)
             if owner is not None and issue in (await owner.query("status"))["pending"]:
                 continue
@@ -664,6 +726,7 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
                 dry_run=False,
                 force_cve_triage=findings[0].get("force_cve_triage") is True,
                 retry_label=WAITING,
+                bucket=bucket,
             ),
             task_queue=queue,
         )

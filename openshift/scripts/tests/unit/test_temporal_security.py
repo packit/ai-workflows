@@ -79,9 +79,8 @@ def test_temporal_server_requires_mtls_and_mounts_only_server_credentials():
     assert temporal_keys(spec) == {"ca.crt", "server.crt", "server.key"}
 
 
-def test_shared_controller_capacity_and_sustaining_worker_replicas():
+def test_shared_triage_controller_capacity():
     env = load_manifest("configmap-temporal-triage-env.yml")["data"]
     assert env["YMIR_TRIAGE_MAX_ACTIVE_PODS"] == "6"
+    assert load_manifest("deployment-triage-controller.yml")["spec"]["replicas"] == 1
     assert not (OPENSHIFT / "deployment-triage-agent-sustaining.yml").exists()
-    for workload in OPENSHIFT.glob("deployment-*-agent-*-sustaining.yml"):
-        assert load_manifest(workload.name)["spec"]["replicas"] == 1

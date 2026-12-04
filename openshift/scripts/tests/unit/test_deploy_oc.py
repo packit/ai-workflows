@@ -436,5 +436,10 @@ def test_deploy_imports_temporal_before_starting_workloads():
     script = DEPLOY_OC.read_text()
     assert script.index("import_image temporal") < script.index("apply deployment-temporal-db.yml")
     assert script.index("import_image temporal") < script.index("oc create -f job-temporal-namespace.yml")
-    assert script.index("import_image beeai-agent") < script.index("apply deployment-triage-controller.yml")
+    controller = script.index("apply_temporal_tls_deployment deployment-triage-controller.yml")
+    assert script.index("import_image beeai-agent") < controller
+    renewal = script.index("temporal_tls_revision=$(sh scripts/create_temporal_tls_secret.sh")
+    server = script.index("apply_temporal_tls_deployment deployment-temporal.yml")
+    namespace_ready = script.index('oc wait --for=condition=complete "$temporal_namespace_job"')
+    assert renewal < server < namespace_ready < controller
     assert script.count("apply cronjob-jira-issue-fetcher-sustaining.yml") == 1

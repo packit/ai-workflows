@@ -1,11 +1,13 @@
 """Unit tests for reproducer agent label and comment helpers."""
 
 import contextlib
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from flexmock import flexmock
+from pydantic import ValidationError
 
 from ymir.agents import reproducer_agent as r_agent
 from ymir.agents import tasks as agent_tasks
@@ -2464,3 +2466,645 @@ async def test_run_tmt_lint_no_tests_found(tmp_path, monkeypatch):
     ok, output = await r_agent.run_tmt_lint(tests_clone, "Regression/RHEL-1")
     assert ok is False
     assert "found no test" in output
+
+
+# ---------------------------------------------------------------------------
+# Merged-MR discovery and reference tests (PACKIT-5589)
+# ---------------------------------------------------------------------------
+
+
+def test_merged_mr_lookback_days_reads_env(monkeypatch):
+    monkeypatch.setenv("REPRODUCER_MERGED_MR_LOOKBACK_DAYS", "7")
+    assert r_agent._merged_mr_lookback_days() == 7
+    monkeypatch.setenv("REPRODUCER_MERGED_MR_LOOKBACK_DAYS", "abc")
+    assert r_agent._merged_mr_lookback_days() == r_agent._DEFAULT_MERGED_MR_LOOKBACK_DAYS
+    monkeypatch.setenv("REPRODUCER_MERGED_MR_LOOKBACK_DAYS", "-5")
+    assert r_agent._merged_mr_lookback_days() == 0
+    monkeypatch.delenv("REPRODUCER_MERGED_MR_LOOKBACK_DAYS", raising=False)
+    assert r_agent._merged_mr_lookback_days() == r_agent._DEFAULT_MERGED_MR_LOOKBACK_DAYS
+
+
+@pytest.mark.asyncio
+async def test_list_recent_merged_reproducer_mrs_queries_bounded_window():
+    captured_kwargs = {}
+
+    async def _mock_run_tool(name, available_tools=None, **kwargs):
+        assert name == "list_project_merge_requests"
+        captured_kwargs.update(kwargs)
+        return []  # fewer than a page — listing stops immediately
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    mrs = await r_agent._list_recent_merged_reproducer_mrs("https://gitlab.com/redhat/rhel/tests/bind", [])
+
+    assert mrs == []
+    # All authors and labels are included: only state and the time window filter.
+    assert captured_kwargs["state"] == "merged"
+    assert captured_kwargs["order_by"] == "updated_at"
+    assert captured_kwargs["sort"] == "desc"
+    assert "labels" not in captured_kwargs
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", captured_kwargs["updated_after"])
+
+
+@pytest.mark.asyncio
+async def test_list_recent_merged_reproducer_mrs_falls_back_on_error():
+    """Missing MR history must degrade to an empty result, never raise."""
+
+    async def _mock_run_tool(name, available_tools=None, **_kwargs):
+        raise RuntimeError("gitlab unreachable")
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    assert (
+        await r_agent._list_recent_merged_reproducer_mrs("https://gitlab.com/redhat/rhel/tests/bind", [])
+        == []
+    )
+
+    # Unsupported hosts are skipped before any tool call.
+    assert await r_agent._list_recent_merged_reproducer_mrs("https://github.com/a/b", []) == []
+
+
+@pytest.mark.asyncio
+async def test_list_recent_merged_reproducer_mrs_enforces_merged_at_bound():
+    """updated_at alone also moves on comments; merged_at is the real bound."""
+    mrs = [
+        {
+            "url": "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/60",
+            "title": "recent merge",
+            "merged_at": datetime.now(UTC).isoformat(),
+        },
+        {
+            "url": "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/61",
+            "title": "old merge, recently commented",
+            # Merged months ago: outside even a large lookback window.
+            "merged_at": "2026-01-01T00:00:00Z",
+        },
+        {
+            # Older gateways do not return merged_at: keep it, its listing was
+            # already bounded by updated_after.
+            "url": "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/62",
+            "title": "no merged_at field",
+        },
+    ]
+
+    async def _mock_run_tool(name, available_tools=None, **_kwargs):
+        return mrs
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    listed = await r_agent._list_recent_merged_reproducer_mrs("https://gitlab.com/redhat/rhel/tests/bind", [])
+
+    assert [mr["url"] for mr in listed] == [mrs[0]["url"], mrs[2]["url"]]
+
+
+@pytest.mark.parametrize(
+    ("mr", "needles", "expected"),
+    [
+        ({"title": "Add test for RHEL-77"}, ["RHEL-77"], True),
+        ({"description": "covers rhel-77 regression"}, ["RHEL-77"], True),
+        ({"title": "unrelated change"}, ["RHEL-77"], False),
+        ({"title": "Security: CVE-2026-9 fix"}, ["CVE-2026-9"], True),
+    ],
+)
+def test_merged_mr_references_needle(mr, needles, expected):
+    assert r_agent._merged_mr_references_needle(mr, needles) is expected
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("bind: [CVE-2026-9] ymir reproducer test", True),
+        ("expat: [CVE-2026-9] ymir reproducer test", False),
+        # Human titles without a package-looking prefix stay compatible.
+        ("Add regression test for RHEL-77", True),
+        ("Fix something: reword a phase", True),
+    ],
+)
+def test_merged_mr_title_prefix_matches(title, expected):
+    assert r_agent._merged_mr_title_prefix_matches({"title": title}, "bind") is expected
+
+
+async def _commit_all(repo: Path, message: str, date: str) -> str:
+    """Commit all pending changes with a fixed date and return the commit SHA."""
+    await check_subprocess(["git", "add", "-A"], cwd=repo)
+    await check_subprocess(
+        ["git", "commit", "-m", message],
+        cwd=repo,
+        env={"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date},
+    )
+    sha, _ = await check_subprocess(["git", "rev-parse", "HEAD"], cwd=repo)
+    return sha.strip()
+
+
+@pytest.mark.asyncio
+async def test_merged_mr_changed_paths_uses_commit_sha(tmp_path: Path):
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+
+    test_dir = repo / "Security" / "bind-parse-crash"
+    test_dir.mkdir(parents=True)
+    (test_dir / "main.fmf").write_text("summary: x\n")
+    (repo / "README").write_text("more\n")
+    sha = await _commit_all(repo, "add test", "2026-11-20T10:00:00 +0000")
+
+    paths = await r_agent._merged_mr_changed_paths(repo, {"squash_commit_sha": sha})
+    assert paths == {"Security/bind-parse-crash/main.fmf", "README"}
+
+    # Unknown SHAs and missing SHAs both degrade to None instead of raising.
+    assert await r_agent._merged_mr_changed_paths(repo, {"squash_commit_sha": "0" * 40}) is None
+    assert await r_agent._merged_mr_changed_paths(repo, {}) is None
+
+
+@pytest.mark.asyncio
+async def test_merged_mr_changed_paths_rejects_malformed_sha():
+    """A non-SHA value must never reach git as a revision argument."""
+
+    async def _fail_if_called(*_args, **_kwargs):
+        raise AssertionError("git must not be invoked for a malformed SHA")
+
+    flexmock(r_agent).should_receive("check_subprocess").replace_with(_fail_if_called)
+
+    paths = await r_agent._merged_mr_changed_paths(
+        Path("/tmp/irrelevant"), {"squash_commit_sha": "--output=/tmp/evil"}
+    )
+    assert paths is None
+
+
+def test_test_dirs_from_changed_paths_maps_only_test_directories(tmp_path: Path):
+    tests_clone = tmp_path / "tests-bind"
+    test_dir = tests_clone / "Security" / "CVE-1"
+    (test_dir / "sub").mkdir(parents=True)
+    (test_dir / "main.fmf").write_text("summary: x\n")
+    (test_dir / "sub" / "helper.sh").write_text("helper\n")
+    (tests_clone / "README.md").write_text("docs\n")
+
+    directories = r_agent._test_dirs_from_changed_paths(
+        tests_clone,
+        {
+            "Security/CVE-1/main.fmf",
+            "Security/CVE-1/sub/helper.sh",
+            "README.md",
+            "../outside.txt",
+        },
+    )
+
+    assert directories == ["Security/CVE-1"]
+
+
+@pytest.mark.asyncio
+async def test_discover_merged_reproducer_test_dir_correlates_by_mr_metadata(tmp_path: Path):
+    """A test whose files never mention the id is found via the MR that added it."""
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+
+    # Custom directory name: the clone-based conventional search cannot find it.
+    # An unrelated regression test exists too, but in an earlier commit — only
+    # the MR's own commit decides which directory is returned.
+    other_dir = repo / "Regression" / "another-test"
+    other_dir.mkdir(parents=True)
+    (other_dir / "main.fmf").write_text("summary: other\n")
+    await _commit_all(repo, "older unrelated test", "2026-11-01T10:00:00 +0000")
+
+    test_dir = repo / "Regression" / "bind-crash-loop"
+    test_dir.mkdir(parents=True)
+    (test_dir / "main.fmf").write_text("summary: crash\n")
+    sha = await _commit_all(repo, "add regression test", "2026-11-20T10:00:00 +0000")
+
+    merged_mrs = [
+        {
+            "url": "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/30",
+            "title": "Add regression test for RHEL-77",
+            "description": "",
+            "squash_commit_sha": sha,
+        }
+    ]
+
+    async def _mock_run_tool(name, available_tools=None, **_kwargs):
+        assert name == "list_project_merge_requests"
+        return merged_mrs
+
+    async def _mock_resolve(*_args, **_kwargs):
+        return "RHEL-77"
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(r_agent).should_receive("_resolve_reproducer_clone_root").replace_with(_mock_resolve)
+
+    input_data = ReproducerInputSchema(jira_issue="RHEL-77", package="bind")
+    directory, mr = await r_agent._discover_merged_reproducer_test_dir(
+        repo,
+        input_data,
+        "https://gitlab.com/redhat/rhel/tests/bind",
+        [],
+    )
+
+    assert directory == "Regression/bind-crash-loop"
+    assert mr == merged_mrs[0]
+
+
+@pytest.mark.asyncio
+async def test_discover_merged_reproducer_test_dir_ignores_unrelated_mr(tmp_path: Path):
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+    test_dir = repo / "Regression" / "bind-crash-loop"
+    test_dir.mkdir(parents=True)
+    (test_dir / "main.fmf").write_text("summary: crash\n")
+    sha = await _commit_all(repo, "add test", "2026-11-20T10:00:00 +0000")
+
+    async def _mock_run_tool(name, available_tools=None, **_kwargs):
+        return [
+            {
+                "url": "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/31",
+                "title": "Unrelated documentation change",
+                "squash_commit_sha": sha,
+            }
+        ]
+
+    async def _mock_resolve(*_args, **_kwargs):
+        return "RHEL-77"
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(r_agent).should_receive("_resolve_reproducer_clone_root").replace_with(_mock_resolve)
+
+    input_data = ReproducerInputSchema(jira_issue="RHEL-77", package="bind")
+    directory, mr = await r_agent._discover_merged_reproducer_test_dir(
+        repo,
+        input_data,
+        "https://gitlab.com/redhat/rhel/tests/bind",
+        [],
+    )
+    assert directory is None
+    assert mr is None
+
+
+@pytest.mark.asyncio
+async def test_discover_merged_reproducer_test_dir_needs_package_evidence_in_shared_repo(
+    tmp_path: Path,
+):
+    """CVE-only matches in a scoped repository need prefix or title evidence."""
+    repo = tmp_path / "tests-shared"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+
+    foreign_dir = repo / "Security" / "expat-test"
+    own_dir = repo / "packages" / "bind" / "Security" / "bind-test"
+    foreign_dir.mkdir(parents=True)
+    own_dir.mkdir(parents=True)
+    (foreign_dir / "main.fmf").write_text("summary: foreign\n")
+    (own_dir / "main.fmf").write_text("summary: own\n")
+    # One commit changed tests of both packages (a human MR touching several
+    # packages); another changed only the foreign test.
+    sha_both = await _commit_all(repo, "add tests for two packages", "2026-11-20T10:00:00 +0000")
+    other_foreign = repo / "Security" / "expat-other"
+    other_foreign.mkdir(parents=True)
+    (other_foreign / "main.fmf").write_text("summary: foreign 2\n")
+    sha_foreign_only = await _commit_all(repo, "foreign only", "2026-11-21T10:00:00 +0000")
+
+    input_data = ReproducerInputSchema(jira_issue="RHEL-77", package="bind", cve_id="CVE-2026-9")
+    repository_url = "https://gitlab.com/redhat/rhel/tests/shared"
+
+    def _mock_run_tool_with(mrs):
+        async def _mock_run_tool(name, available_tools=None, **_kwargs):
+            assert name == "list_project_merge_requests"
+            return mrs
+
+        return _mock_run_tool
+
+    # A different package's title prefix with changes outside our prefix: skip.
+    flexmock(r_agent).should_receive("run_tool").replace_with(
+        _mock_run_tool_with(
+            [
+                {
+                    "url": "https://gitlab.com/redhat/rhel/tests/shared/-/merge_requests/40",
+                    "title": "expat: add test for CVE-2026-9",
+                    "squash_commit_sha": sha_foreign_only,
+                }
+            ]
+        )
+    )
+    directory, mr = await r_agent._discover_merged_reproducer_test_dir(
+        repo,
+        input_data,
+        repository_url,
+        [],
+        test_directory_prefix="packages/bind",
+        scoped_repository=True,
+    )
+    assert directory is None
+    assert mr is None
+
+    # No title prefix but changes under the configured prefix: accept and
+    # prefer the scoped directory even though the MR touched a foreign one too.
+    flexmock(r_agent).should_receive("run_tool").replace_with(
+        _mock_run_tool_with(
+            [
+                {
+                    "url": "https://gitlab.com/redhat/rhel/tests/shared/-/merge_requests/41",
+                    "title": "Add a test for CVE-2026-9",
+                    "squash_commit_sha": sha_both,
+                }
+            ]
+        )
+    )
+    directory, mr = await r_agent._discover_merged_reproducer_test_dir(
+        repo,
+        input_data,
+        repository_url,
+        [],
+        test_directory_prefix="packages/bind",
+        scoped_repository=True,
+    )
+    assert directory == "packages/bind/Security/bind-test"
+    assert mr is not None
+
+
+@pytest.mark.asyncio
+async def test_discover_reference_test_directories_prefers_category_and_recency(tmp_path: Path):
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+
+    # Three Security tests with distinct commit dates plus one Regression test.
+    for name, date in (
+        ("Security/old-case", "2026-11-01T10:00:00 +0000"),
+        ("Security/new-case", "2026-11-20T10:00:00 +0000"),
+        ("Security/CVE-2026-9", "2026-11-15T10:00:00 +0000"),
+        ("Regression/bug-case", "2026-11-19T10:00:00 +0000"),
+    ):
+        directory = repo / name
+        directory.mkdir(parents=True)
+        (directory / "main.fmf").write_text("summary: x\n")
+        await _commit_all(repo, f"add {name}", date)
+
+    references = await r_agent._discover_reference_test_directories(
+        repo,
+        cve_id="CVE-2026-9",
+        # The directory the new test will occupy must not be offered.
+        exclude_directories=["Security/CVE-2026-9"],
+    )
+    assert references == ["Security/new-case", "Security/old-case"]
+
+    # Category is a ranking, not a filter: with only one Regression candidate
+    # the second slot fills with the newest other test (conventions example).
+    bug_references = await r_agent._discover_reference_test_directories(repo, cve_id=None)
+    assert bug_references == ["Regression/bug-case", "Security/new-case"]
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_tests_clone_reuses_recently_merged_mr_test(tmp_path: Path):
+    """No open MR + nothing on the default branch: a merged MR prevents a duplicate."""
+    working_dir = tmp_path / "Reproducer" / "RHEL-77"
+    working_dir.mkdir(parents=True)
+    repo = working_dir / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+    cve_id = "CVE-2026-9"
+
+    # The merged MR added a custom-named Security test without the CVE in files.
+    merged_dir = repo / "Security" / "bind-parse-crash"
+    merged_dir.mkdir(parents=True)
+    (merged_dir / "main.fmf").write_text("summary: merged\n")
+    (merged_dir / "runtest.sh").write_text("#!/bin/bash\n")
+    sha = await _commit_all(repo, "add bind test", "2026-11-20T10:00:00 +0000")
+
+    async def _mock_run_tool(name, available_tools=None, **kwargs):
+        if name == "clone_repository":
+            # The repository above already represents the cloned default branch.
+            return "ok"
+        if name == "list_project_merge_requests":
+            if kwargs.get("state") == "merged":
+                return [
+                    {
+                        "url": "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/55",
+                        "title": f"bind: add test for {cve_id}",
+                        "squash_commit_sha": sha,
+                    }
+                ]
+            return []  # no open reproducer MRs
+        raise AssertionError(f"unexpected tool {name}")
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    input_data = ReproducerInputSchema(jira_issue="RHEL-77", package="bind", cve_id=cve_id)
+    bootstrap = await _bootstrap_tests_clone(working_dir, input_data, [])
+
+    assert bootstrap.existing_test_directory == "Security/bind-parse-crash"
+    assert bootstrap.merged_mr_url == "https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/55"
+    # An existing test was found: no reference examples are needed.
+    assert bootstrap.reference_test_directories == []
+
+
+@pytest.mark.asyncio
+async def test_discover_shared_test_libraries_finds_all_layouts(tmp_path: Path):
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+
+    for path in (
+        "Library/network/lib.sh",
+        "Library/network/provision.sh",
+        "lib.sh",
+        "common/utils.sh",
+        "Security/CVE-1/helpers/parse.py",
+        "Security/CVE-1/main.fmf",
+        "README.md",
+    ):
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# helper\n" if path.endswith((".sh", ".py")) else "content\n")
+    await _commit_all(repo, "add helpers", "2026-11-20T10:00:00 +0000")
+
+    libraries = await r_agent._discover_shared_test_libraries(repo)
+
+    # beakerlib library grouped per Library/<name>, plain lib.sh reported as
+    # the file itself, helper directories reported as the directory. Order
+    # follows git ls-files (ASCII-sorted paths).
+    assert libraries == ["Library/network", "Security/CVE-1/helpers", "common", "lib.sh"]
+
+
+@pytest.mark.asyncio
+async def test_discover_shared_test_libraries_empty_repo(tmp_path: Path):
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+    assert await r_agent._discover_shared_test_libraries(repo) == []
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_tests_clone_collects_reference_tests_for_new_test(tmp_path: Path):
+    working_dir = tmp_path / "Reproducer" / "RHEL-78"
+    working_dir.mkdir(parents=True)
+    repo = working_dir / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+    cve_id = "CVE-2026-10"
+
+    for name, date in (
+        ("Security/new-case", "2026-11-20T10:00:00 +0000"),
+        ("Security/old-case", "2026-11-01T10:00:00 +0000"),
+        ("Regression/bug-case", "2026-11-19T10:00:00 +0000"),
+    ):
+        directory = repo / name
+        directory.mkdir(parents=True)
+        (directory / "main.fmf").write_text("summary: x\n")
+        await _commit_all(repo, f"add {name}", date)
+    (repo / "lib.sh").write_text("# shared helper\n")
+    await _commit_all(repo, "add shared lib", "2026-11-21T10:00:00 +0000")
+
+    async def _mock_run_tool(name, available_tools=None, **_kwargs):
+        if name == "clone_repository":
+            # The repository above already represents the cloned default branch.
+            return "ok"
+        if name == "list_project_merge_requests":
+            return []
+        raise AssertionError(f"unexpected tool {name}")
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    input_data = ReproducerInputSchema(jira_issue="RHEL-78", package="bind", cve_id=cve_id)
+    bootstrap = await _bootstrap_tests_clone(working_dir, input_data, [])
+
+    assert bootstrap.existing_test_directory is None
+    assert bootstrap.merged_mr_url is None
+    assert bootstrap.reference_test_directories == ["Security/new-case", "Security/old-case"]
+    assert bootstrap.shared_test_libraries == ["lib.sh"]
+
+
+@pytest.mark.asyncio
+async def test_configured_reference_test_comes_first(tmp_path: Path):
+    """A maintainer-configured example outranks automatically selected tests."""
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+
+    for name, date in (
+        ("Security/new-case", "2026-11-20T10:00:00 +0000"),
+        ("Security/golden-case", "2026-11-01T10:00:00 +0000"),
+    ):
+        directory = repo / name
+        directory.mkdir(parents=True)
+        (directory / "main.fmf").write_text("summary: x\n")
+        await _commit_all(repo, f"add {name}", date)
+
+    references, _, configured = await r_agent._prepare_reference_context(
+        repo,
+        ReproducerInputSchema(jira_issue="RHEL-90", package="bind", cve_id="CVE-2026-9"),
+        None,
+        None,
+        # The older test is the canonical one per package rules.
+        "Security/golden-case",
+    )
+
+    assert configured == "Security/golden-case"
+    # Configured first despite being older, then the recency pick; never twice.
+    assert references == ["Security/golden-case", "Security/new-case"]
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "Security/missing-case",  # not in the clone
+        "Security/not-a-test",  # exists but carries no main.fmf
+        "../outside",  # unsafe path
+    ],
+)
+@pytest.mark.asyncio
+async def test_configured_reference_test_falls_back_when_unusable(tmp_path: Path, configured: str):
+    """A stale or unsafe reference_test must not reach the agent."""
+    repo = tmp_path / "tests-bind"
+    repo.mkdir()
+    await _git_init_with_main(repo)
+
+    directory = repo / "Security" / "new-case"
+    directory.mkdir(parents=True)
+    (directory / "main.fmf").write_text("summary: x\n")
+    (repo / "Security" / "not-a-test").mkdir()
+    (repo / "Security" / "not-a-test" / "README").write_text("docs\n")
+    await _commit_all(repo, "add tests", "2026-11-20T10:00:00 +0000")
+
+    references, _, resolved = await r_agent._prepare_reference_context(
+        repo,
+        ReproducerInputSchema(jira_issue="RHEL-90", package="bind", cve_id="CVE-2026-9"),
+        None,
+        None,
+        configured,
+    )
+
+    assert resolved is None
+    assert references == ["Security/new-case"]
+
+
+def test_reference_test_config_validation():
+    """ymir.yaml reference_test is normalized and unsafe values are rejected."""
+    config = PackageReproducerConfig.model_validate(
+        {"enabled": True, "reference_test": "/Security/golden-case/"}
+    )
+    assert config.reference_test == "Security/golden-case"
+
+    assert PackageReproducerConfig.model_validate({"enabled": True}).reference_test is None
+
+    for invalid in ("../escape", "  "):
+        with pytest.raises(ValidationError):
+            PackageReproducerConfig.model_validate({"enabled": True, "reference_test": invalid})
+
+
+def test_render_prompt_marks_configured_reference_test():
+    bootstrap = PreparedTestsClone(
+        tests_clone=Path("/git-repos/Reproducer/RHEL-90/tests-bind"),
+        reference_test_directories=["Security/golden-case", "Security/new-case"],
+        reference_test="Security/golden-case",
+    )
+    rendered = _render_prompt(
+        ReproducerInputSchema(jira_issue="RHEL-90", package="bind"),
+        dry_run=True,
+        bootstrap=bootstrap,
+    )
+    assert "the package maintainers configured in `ymir.yaml`" in rendered
+    assert "Security/golden-case" in rendered
+
+    # Without a configured example the maintainer wording must not appear.
+    rendered_auto = _render_prompt(
+        ReproducerInputSchema(jira_issue="RHEL-90", package="bind"),
+        dry_run=True,
+        bootstrap=PreparedTestsClone(
+            tests_clone=Path("/git-repos/Reproducer/RHEL-90/tests-bind"),
+            reference_test_directories=["Security/new-case"],
+        ),
+    )
+    assert "maintainers configured" not in rendered_auto
+
+
+def test_render_prompt_includes_merged_mr_and_reference_context():
+    input_data = ReproducerInputSchema(jira_issue="RHEL-77", package="bind", cve_id="CVE-2026-9")
+    bootstrap = PreparedTestsClone(
+        tests_clone=Path("/git-repos/Reproducer/RHEL-77/tests-bind"),
+        existing_test_directory="Security/bind-parse-crash",
+        merged_mr_url="https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/55",
+    )
+
+    rendered = _render_prompt(input_data, dry_run=True, bootstrap=bootstrap)
+    assert "recently merged MR (https://gitlab.com/redhat/rhel/tests/bind/-/merge_requests/55)" in rendered
+    assert "already on the default branch at `Security/bind-parse-crash/`" in rendered
+
+    bootstrap_with_references = PreparedTestsClone(
+        tests_clone=Path("/git-repos/Reproducer/RHEL-78/tests-bind"),
+        reference_test_directories=["Security/new-case"],
+        shared_test_libraries=["lib.sh"],
+    )
+    rendered_new_test = _render_prompt(
+        ReproducerInputSchema(jira_issue="RHEL-78", package="bind"),
+        dry_run=True,
+        bootstrap=bootstrap_with_references,
+    )
+    assert "4.1.1. Learn From Existing Repository Tests" in rendered_new_test
+    assert "Security/new-case" in rendered_new_test
+    assert "Shared test libraries — always prefer them over custom code" in rendered_new_test
+    assert "lib.sh" in rendered_new_test
+    assert '"self-contained" design principle' in rendered_new_test
+    assert "that convention wins over the" in rendered_new_test
+
+    rendered_without_bootstrap = _render_prompt(
+        ReproducerInputSchema(jira_issue="RHEL-78", package="bind"), dry_run=True
+    )
+    assert "No reference tests were selected" in rendered_without_bootstrap

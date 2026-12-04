@@ -1,0 +1,31 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: temporal
+spec:
+  podSelector:
+    matchLabels:
+      app: temporal
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - triage-controller
+                  - ymir-temporal-triage
+                  - jira-issue-fetcher
+                  - jira-issue-fetcher-todo
+                  - jira-issue-fetcher-sustaining
+                  - jira-issue-fetcher-todo-sustaining
+                  - sweep-dependency
+                  - sweep-no-patch
+                  - sweep-pr-pending
+                  - sweep-y-stream
+                  - temporal-namespace
+                  - triage-coordination-recovery
+      ports:
+        - protocol: TCP
+          port: 7233

@@ -1,0 +1,182 @@
+apiVersion: v1
+kind: Pod
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: OnFailure
+  terminationGracePeriodSeconds: 25
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: worker
+      envFrom:
+        - configMapRef:
+            name: agents-env
+        - configMapRef:
+            name: chat-env
+        - configMapRef:
+            name: endpoints-env
+        - configMapRef:
+            name: temporal-triage-env
+        - secretRef:
+            name: sentry-env
+      env:
+        - name: REQUESTS_CA_BUNDLE
+          value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        - name: OPENINFERENCE_HIDE_INPUT_MESSAGES
+          value: "true"
+        - name: YMIR_TRIAGE_LOCAL_TOOLS_URL
+          value: http://127.0.0.1:8001/invoke
+      readinessProbe:
+        exec:
+          command: ["test", "-f", "/git-repos/.temporal-worker-ready"]
+        periodSeconds: 3
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 40m
+          memory: 1536Mi
+        limits:
+          cpu: 400m
+          memory: 3Gi
+      volumeMounts:
+        - name: workspace
+          mountPath: /git-repos
+        - name: temporal-tls
+          mountPath: /etc/temporal-tls
+          readOnly: true
+        - name: rhel-config
+          mountPath: /home/beeai/rhel-config.json
+          subPath: rhel-config.json
+          readOnly: true
+        - name: vertex-key
+          mountPath: /etc/secrets/jotnar-vertex-prod.json
+          subPath: jotnar-vertex-prod.json
+          readOnly: true
+        - name: service-ca
+          mountPath: /etc/pki/service-ca
+          readOnly: true
+    - name: local-tools
+      args: ["/usr/bin/python3", "-m", "ymir.agents.triage.local_tools"]
+      readinessProbe:
+        exec:
+          command:
+            - /usr/bin/python3
+            - -c
+            - import socket; socket.create_connection(("127.0.0.1", 8001), timeout=1).close()
+        periodSeconds: 3
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 20m
+          memory: 512Mi
+        limits:
+          cpu: 200m
+          memory: 1Gi
+      volumeMounts:
+        - name: workspace
+          mountPath: /git-repos
+        - name: rhel-config
+          mountPath: /home/beeai/rhel-config.json
+          subPath: rhel-config.json
+          readOnly: true
+    - name: gateway
+      image: mcp-server:prod
+      command: ["/opt/beeai-venv/bin/python", "-m", "ymir.tools.privileged.gateway"]
+      envFrom:
+        - secretRef:
+            name: gitlab-env
+        - secretRef:
+            name: github-readonly-env
+        - configMapRef:
+            name: jira-env
+        - secretRef:
+            name: jira-env
+        - configMapRef:
+            name: kerberos-env
+      env:
+        - name: SSE_PORT
+          value: "8000"
+        - name: KRB5CCNAME
+          value: FILE:/tmp/krb5cc
+        - name: REQUESTS_CA_BUNDLE
+          value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        - name: BUILD_BACKEND
+          value: konflux
+        - name: KONFLUX_API_URL
+          value: https://api.kflux-rhel-p01.fc38.p1.openshiftapps.com:6443
+        - name: KUBEARCHIVE_API_URL
+          value: https://kubearchive-api-server-product-kubearchive.apps.kflux-rhel-p01.fc38.p1.openshiftapps.com
+        - name: KONFLUX_PIPELINE_URL
+          value: https://gitlab.cee.redhat.com/rhel-on-konflux/rpmbuild-pipeline.git
+        - name: KONFLUX_TOKEN_FILE
+          value: /home/mcp/konflux/token
+        - name: FORK_NAMESPACE
+          value: redhat/rhel/bot-branches
+      readinessProbe:
+        exec:
+          command:
+            - /opt/beeai-venv/bin/python
+            - -c
+            - import socket; socket.create_connection(("127.0.0.1", 8000), timeout=1).close()
+        periodSeconds: 3
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 20m
+          memory: 1Gi
+        limits:
+          cpu: 200m
+          memory: 2Gi
+      volumeMounts:
+        - name: workspace
+          mountPath: /git-repos
+        - name: rhel-config
+          mountPath: /home/mcp/rhel-config.json
+          subPath: rhel-config.json
+          readOnly: true
+        - name: keytab
+          mountPath: /etc/secrets/redhat-ymir-agent.keytab
+          subPath: redhat-ymir-agent.keytab
+          readOnly: true
+        - name: konflux-token
+          mountPath: /home/mcp/konflux
+          readOnly: true
+  volumes:
+    - name: workspace
+      emptyDir: {}
+    - name: temporal-tls
+      secret:
+        secretName: temporal-mtls  # pragma: allowlist secret
+        items:
+          - key: ca.crt
+            path: ca.crt
+          - key: client.crt
+            path: client.crt
+          - key: client.key
+            path: client.key
+    - name: rhel-config
+      configMap:
+        name: rhel-config
+    - name: service-ca
+      configMap:
+        name: service-ca-bundle
+    - name: vertex-key
+      secret:
+        secretName: vertex-key  # pragma: allowlist secret
+    - name: keytab
+      secret:
+        secretName: redhat-ymir-agent-keytab  # pragma: allowlist secret
+    - name: konflux-token
+      secret:
+        secretName: konflux-bot-0-token  # pragma: allowlist secret

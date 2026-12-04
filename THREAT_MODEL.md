@@ -4,14 +4,83 @@
 
 Ymir (internally also referred to by its former name "Jötnar" in some
 identifiers — service accounts, Kerberos principals, the `quay.io/jotnar`
-registry namespace) is a set of LLM-driven agents, built on the BeeAI
-framework, that automate RHEL/CentOS Stream package maintenance, running as
-a fleet of OpenShift Deployments and CronJobs in the `jotnar-ymir` namespace
+registry namespace) is a set of LLM-driven agents that use BeeAI and Pydantic AI
+to automate RHEL/CentOS Stream package maintenance. Ymir runs as a fleet of
+OpenShift Deployments and CronJobs in the `jotnar-ymir` namespace
 on Red Hat's internal GPC cluster (bot identity `redhat-ymir-agent`). For
 the full architecture — agent roles, queues, and data flows — see
 [README.md](README.md), [README-agents.md](README-agents.md),
 [the `*_data_flow.md` docs](jira_data_flow.md); this section intentionally does not restate that architecture, to
 avoid the two going out of sync.
+
+Triage and its applicability check run through Pydantic AI and the provider SDKs.
+Model credentials remain scoped to model access. GitLab, Jira and build tool
+credentials remain in the existing MCP gateway. The Pydantic AI adapters expose
+the existing tool allowlists and preserve the issue metadata of each MCP call.
+The Jira gateway applies its dry-run configuration to model-driven Jira writes.
+Pydantic AI spans use the existing collector and carry
+the same class of prompt and tool data as the previous triage tracing.
+
+The opt-in Temporal triage experiment uses a loopback development server and
+a read-only loopback MCP fixture. The development server records fixture inputs,
+model responses, and tool results in its local workflow history. The optional
+Vertex smoke run uses the existing model credentials to send the mock issue
+data to Vertex. The fixture gateway serves its static data without Jira or
+GitLab credentials.
+
+The Temporal analysis runner accepts a configured MCP gateway.
+Its model toolsets expose the existing investigation tools and source workspace
+operations. Jira field writes, publication, and downstream dispatch are outside
+the analysis workflow. Workflow histories may contain Jira snapshots, prompts,
+model outputs, MCP results, and paths to transient worker artifacts.
+
+The Temporal publication worker uses the existing Jira gateway and Redis.
+The model can propose Jira field values through its tool, and a separate
+Activity applies the fill-only updates. Comment reconciliation checks the Jira
+author and operation marker before recognizing a write. Redis write access is
+trusted for operation claims, queue messages, and temporary delivery receipts.
+The Jira acknowledgement and finding are private comments. Restrict access to
+the Temporal namespace because its history also contains proposed writes and
+downstream payloads.
+
+The OpenShift deployment runs Temporal with a cluster-local PostgreSQL
+database. Its ingress policies allow the Temporal frontend's gRPC port only
+from the controller, execution workers, Jira producers, and operations jobs.
+PostgreSQL accepts traffic from Temporal's server pod on its database port.
+The Temporal frontend also requires a client certificate from the project's
+dedicated CA. PostgreSQL credentials are stored in an OpenShift Secret.
+Workflow history is stored on the database's persistent volume for recovery
+across pod restarts. Closed workflows are retained for seven days.
+
+The Temporal triage control worker provisions execution pods using the configured
+OpenShift identity or the local Podman API. The Compose, CLI, and E2E
+controllers mount the host user's rootless Podman socket. On a rootful TMT
+guest, the E2E controller mounts the guest's system Podman socket. Socket
+access grants control over that Podman instance. Each local controller cleans
+up its labelled pods and volumes on shutdown. Each execution pod uses a
+private workspace and a loopback MCP gateway. Provider
+credentials and the Temporal client key go to the worker. The privileged
+gateway receives the existing Jira and packaging credentials. Model-directed
+shell and filesystem tools run in a separate loopback-only container with
+the same workspace and without access to the worker's credentials or process
+namespace. Execution pods have service account token automounting disabled
+in OpenShift.
+
+Jira discovery, the CLI, and postponed-issue sweeps submit triage directly
+to Temporal. Network access and possession of a trusted client certificate
+permit submitting triage requests and reading workflow history in the
+namespace. Treat the controllers, producers, and administrative jobs as
+trusted clients. Jira discovery checks the trigger author's Jira group and
+uses the changelog event as the request identity. The controller reads that
+event before consuming its label and records acknowledgements and terminal
+failures through the Jira gateway. The controller's projected service account
+can create, inspect and delete Pods in the Ymir namespace. Execution pods have
+no mounted service account token.
+
+The package-stream coordinator uses the controller's Jira identity. It checks
+the latest triage finding from that account before releasing waiting work or
+resubmitting an issue during recovery. Triage findings are stored in Jira
+comments. Pending coordinator state remains in Temporal.
 
 Security-relevant assumptions this system makes about its environment:
 
@@ -40,8 +109,8 @@ Security-relevant assumptions this system makes about its environment:
   label-adder is a member of the "Red Hat Employee" Jira group. This is
   not the only enqueue path, however: a separate `jira-issue-fetcher`
   CronJob runs against a saved Jira filter ("Ymir early adopters + CVE
-  work to do") and independently pushes every matching issue into the
-  triage queue with no employee check. The filter's query and
+  work to do") and independently submits matching issues to Temporal triage with no employee
+  check. The filter's query and
   component-scope exclusions are version-controlled outside this repo, in
   [`cve-scope`](https://gitlab.cee.redhat.com/jotnar-project/cve-scope) —
   anyone able to get an issue into that filter's scope triggers
@@ -102,7 +171,7 @@ The triage agent depends on the following external services:
 | Local `.secrets/` credential bundle (dev machines, CI runners) | Co-located keytabs, GitLab PAT, Jira token, GCP keys | critical |
 | Jira API token | Read/write access to RHEL/PACKIT Jira issues, including status transitions that trigger errata creation and compose inclusion | high |
 | GCP Vertex AI service-account keys (dev/prod) | Access to hosted LLM inference; misuse enables cost abuse or model manipulation | high |
-| Redis/Valkey task queues (`triage_queue`, `merge_consolidation_queue`) | Integrity of in-flight automation state; controls which package/branch/issue is processed next | high |
+| Redis/Valkey task queues (`backport_queue_c10s`, `merge_consolidation_queue`) | Integrity of in-flight automation state; controls which package/branch/issue is processed next | high |
 | Container images (`quay.io/jotnar/*`) | Build supply-chain integrity for all deployed agent/service images | high |
 | Testing Farm API token | Ability to trigger test runs against package builds | medium |
 | Sumo Logic logs, OTEL traces (Phoenix), Sentry logs | May contain tool inputs/outputs; sensitive if credential redaction fails | medium |
@@ -112,7 +181,7 @@ The triage agent depends on the following external services:
 | entry_point | description | trust_boundary | reachable_assets |
 |---|---|---|---|
 | Jira issue content (title/description/comments) | Ingested by `jira-issue-fetcher` cronjobs and the triage agent via JQL search | untrusted Jira reporter content → LLM agent context / privileged tool arguments | Dist-git write access, GitLab PAT, Kerberos keytabs, source/patch integrity |
-| `ymir_todo` / `ymir_todo_triage` Jira label | Maintainer-facing trigger to enqueue processing of a specific issue (`ymir_todo_triage` requests a run that stops after triage) | Jira user → triage queue enqueue (gated by Red Hat-employee group check) | Redis/Valkey task queues, Jira API token |
+| `ymir_todo` / `ymir_todo_triage` Jira label | Maintainer-facing trigger to enqueue processing of a specific issue (`ymir_todo_triage` requests a run that stops after triage) | Jira user → Temporal triage submission (gated by Red Hat-employee group check) | Temporal workflow state, downstream Redis/Valkey task queues, Jira API token |
 | Jira webhook bot-mention commands | `POST /api/jira/webhook` accepts Jira Cloud comment webhooks; a bot-mention in the comment body triggers command dispatch (e.g. `consolidate`) | Jira commenter → Redis merge-consolidation queue enqueue (gated by HMAC signature + Red Hat-employee group check on comment author) | Redis/Valkey task queues |
 | GitLab MR comments / CI pipeline logs | Read by agents during iterate/fix loops on open MRs | untrusted GitLab.com commenter / CI log content → LLM agent context | Dist-git write access, GitLab PAT |
 | `GetPatchFromUrlTool` `patch_url` parameter | Tool argument that can originate from Jira issue text | attacker-influenceable input → outbound HTTP fetch (SSRF-shaped) | Internal network reachability within egress allow-list |
@@ -141,7 +210,7 @@ The triage agent depends on the following external services:
 | T10 | RPM spec files are parsed with the macro/shell-expanding `specfile` library and executed via `rpmbuild -bp`/`-bs` (not naive text parsing) while an agent rebases/backports a package; a spec crafted with `%(shell command)` macro syntax (e.g. via a malicious patch or a compromised upstream tarball) achieves arbitrary code execution during parsing/prep, independent of and in addition to the LLM's own tool-call surface (T2) | remote_auth | `Specfile()` calls in `ymir/tools/unprivileged/specfile.py` (`GetPackageInfoTool`, `AddChangelogEntryTool`, `UpdateReleaseTool`); `rpmbuild -bp`/`-bs` in `ymir/tools/unprivileged/wicked_git.py` (`RunPackagePrepTool`, `BuildSrpmTool`) | Pod filesystem/process (backport/rebase agent pods), source/patch integrity | high | possible | unmitigated | none — `rpmbuild` and the full RPM build toolchain run with standard container privileges only (`runAsNonRoot` + default `RuntimeDefault` seccomp, no restricted profile, no sandboxed macro evaluation) | `ymir/tools/unprivileged/specfile.py`, `ymir/tools/unprivileged/wicked_git.py`; tracked upstream as [PACKIT-4796](https://redhat.atlassian.net/browse/PACKIT-4796) |
 | T12 | Prompt-injected instructions in Jira issue or MR comment content drive an agent to repeatedly invoke costly privileged tools (`ReproduceTestingFarmRequestTool`, `build_package`) with varying arguments, exhausting the Testing Farm API quota or spamming Copr or Konflux validation builds under the automation's real identity | remote_auth | `ReproduceTestingFarmRequestTool`, `build_package` | Testing Farm API token, Copr/Konflux build capacity, Kerberos-authenticated build identity, Konflux token | high | possible | unmitigated | `ToolCallChecker` only blocks exact-duplicate calls (identical tool name + args) within a window of 10, so varying one argument bypasses it; `max_iterations` (default 20-255) caps total agent steps but not per-tool invocation count | `ymir/tools/privileged/gateway.py` (`_select_build_tools`) |
 | T7 | Attacker-influenced or malformed `jira_issue` string reaches a privileged filesystem operation (`shutil.rmtree`) without validation, deleting arbitrary directories on the shared clone volume | remote_auth | `clone_and_prep_sources`, `fork_and_prepare_dist_git` | Shared PVC `mcp-server-git-repos` (RWX, mounted by 6+ agent pods) | high | rare | mitigated | input validation rejects empty, absolute, or `..`-containing `jira_issue` values | commit `8b181341` (validate `jira_issue`), commit `3dad71ea` (don't ignore `shutil.rmtree` errors) |
-| T8 | Non-employee or compromised Jira account forces automated processing of an arbitrary issue via the `ymir_todo` label or a webhook bot-mention command (see T12 for what a legitimately-triggered issue's *content* can still drive an agent to do) | remote_auth | `ymir_todo` Jira label; Jira webhook bot-mention commands | Dist-git write access, Jira write access, compute/API budget | high | rare | mitigated | fetcher verifies label-adder is a Red Hat Employee Jira-group member via changelog walk (not JQL); atomic label flip before enqueue (fail-closed); webhook handler verifies comment author is a Red Hat Employee Jira-group member via `GET /rest/api/3/user?expand=groups` before dispatching any command (fail-closed on missing `accountId` or API error) | none |
+| T8 | Non-employee or compromised Jira account forces automated processing of an arbitrary issue via the `ymir_todo` label or a webhook bot-mention command (see T12 for what a legitimately-triggered issue's *content* can still drive an agent to do) | remote_auth | `ymir_todo` Jira label; Jira webhook bot-mention commands | Dist-git write access, Jira write access, compute/API budget | high | rare | mitigated | fetcher verifies label-adder is a Red Hat Employee Jira-group member via changelog walk. The Temporal workflow records authorized intent before consuming the trigger label. The webhook handler verifies comment author is a Red Hat Employee Jira-group member via `GET /rest/api/3/user?expand=groups` before dispatching any command (fail-closed on missing `accountId` or API error) | none |
 | T9 | Unbounded retention of Redis/Valkey queue data and Phoenix traces stores workflow state and tool inputs/outputs indefinitely | insider | Valkey queue storage; Phoenix trace PVC | Redis/Valkey task queues, Sumo Logic logs / OTEL traces | medium | likely | unmitigated | none — `data_retention_policy.md` explicitly flags this as unresolved; the 7-day cleanup job only covers git clones, not queues or traces | `data_retention_policy.md` self-identifies the gap |
 | T1 | Unauthenticated public route grants direct read/write access to live automation task queues | remote_unauth | `redis-commander` OpenShift Route | Redis/Valkey task queues | medium | rare | unmitigated | no `HTTP_USER`/`HTTP_PASSWORD` configured; only Red Hat employees can tamper with it | none |
 | T11 | Long-running Deployments (agents, mcp-gateway, phoenix) do not set `allowPrivilegeEscalation: false` or `capabilities: drop: [ALL]`, unlike CronJob pods which do | local_user | `openshift/deployment-*.yml` | Pod isolation guarantees | medium | rare | partially_mitigated | OpenShift's restrictive SCC already blocks privilege escalation and most capabilities cluster-wide regardless of pod spec, which is why this hasn't been prioritized; explicit `allowPrivilegeEscalation: false`/`capabilities: drop: [ALL]` would still be defense-in-depth against a future SCC relaxation | none |

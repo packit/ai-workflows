@@ -1,5 +1,15 @@
 # Contributing Guidelines
 
+## Running Temporal Triage Integration Tests
+
+```bash
+make check-temporal-triage-in-container
+```
+
+The target starts disposable Temporal and Valkey containers on an isolated
+network, runs the triage integration suites, and removes the containers and
+network on exit. CI runs the same target using its prebuilt test image.
+
 ## Running E2E Tests Locally
 
 E2E tests exercise a real LLM against mock Jira fixtures and git repos. They require test data
@@ -28,6 +38,7 @@ only need to clone it once; the tests run entirely offline against the local cop
 ### Running
 
 ```bash
+systemctl --user start podman.socket
 make run-triage-agent-e2e-tests
 make run-backport-agent-e2e-tests
 ```
@@ -35,6 +46,11 @@ make run-backport-agent-e2e-tests
 Both targets hardcode `MOCK_JIRA=true` and `DRY_RUN=true`. The mock Jira files are writable,
 so without `DRY_RUN=true` the agent would write comments back to them and corrupt the fixtures
 on subsequent runs.
+
+Local triage E2E runs use the rootless Podman socket. The TMT runner starts
+its guest's Podman socket before running the suite. The test controller starts
+a local Temporal server and provisions a separate dry-run pod per case. Up to
+six pods can run at once, each with its own worker, local gateway, and workspace.
 
 ## Merging Policy
 

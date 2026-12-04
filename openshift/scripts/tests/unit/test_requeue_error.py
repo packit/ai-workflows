@@ -153,7 +153,7 @@ def test_main_clears_labels_before_requeue(monkeypatch, capsys, mode) -> None:
     monkeypatch.setattr(
         sys, "argv", ["requeue_error.py", "42"] + (["--dry-run"] if mode == "dry-run" else [])
     )
-    entry = {"queue": "triage_queue", "task": {"metadata": {"issue": "RHEL-1"}, "attempts": 3}}
+    entry = {"queue": "backport_queue", "task": {"metadata": {"issue": "RHEL-1"}, "attempts": 3}}
     if mode == "missing-issue":
         entry["task"]["metadata"] = {}
     flexmock(requeue_error).should_receive("fetch_via_oc").and_return("blob")
@@ -168,7 +168,7 @@ def test_main_clears_labels_before_requeue(monkeypatch, capsys, mode) -> None:
         enqueue.never()
     else:
         cleanup.with_args("RHEL-1", "mcp-gateway", set).once().ordered()
-        enqueue.with_args("valkey", "error_list", "triage_queue_todo", "raw", str, 42).and_return(
+        enqueue.with_args("valkey", "error_list", "backport_queue_todo", "raw", str, 42).and_return(
             1
         ).once().ordered()
     if mode in ("cleanup-failed", "missing-issue"):
@@ -187,6 +187,7 @@ def test_main_clears_labels_before_requeue(monkeypatch, capsys, mode) -> None:
     [
         ("triage_queue", "triage"),
         ("triage_queue_todo", "triage"),
+        ("triage_queue_delayed", "triage"),
         ("rebase_queue_c9s", "rebase"),
         ("rebase_queue_c10s_todo", "rebase"),
         ("backport_queue_c9s", "backport"),
@@ -212,28 +213,98 @@ def test_labels_to_clear_backport_is_scoped() -> None:
     assert "ymir_reproducer_created" not in backport_labels
 
 
-def test_labels_to_clear_triage_includes_downstream() -> None:
-    triage_labels = _labels_to_clear("triage_queue")
-    assert "ymir_triage_errored" in triage_labels
-    assert "ymir_triaged" in triage_labels
-    assert "ymir_rebased" in triage_labels
-    assert "ymir_rebase_errored" in triage_labels
-    assert "ymir_backported" in triage_labels
-    assert "ymir_backport_errored" in triage_labels
-    assert "ymir_rebuilt" in triage_labels
-    assert "ymir_rebuild_errored" in triage_labels
-    assert "ymir_reproducer_created" in triage_labels
-    assert "ymir_reproducer_errored" in triage_labels
-    assert "ymir_mr_closed" in triage_labels
-    assert "ymir_manual_branch_needed" in triage_labels
-    assert "ymir_todo" not in triage_labels
-
-
 def test_labels_to_clear_returns_empty_for_unknown_queue() -> None:
     assert _labels_to_clear("unknown_queue") == set()
 
 
-@pytest.mark.parametrize("queue", ["triage_queue", "triage_queue_todo"])
-def test_requeue_triage_clears_already_fixed(queue):
-    assert "ymir_triaged_already_fixed" in _labels_to_clear(queue)
-    assert "ymir_triaged_already_fixed" not in _labels_to_clear("backport_queue_c9s")
+@pytest.mark.parametrize("mode", ["success", "failed", "dry-run", "remove-failed"])
+@pytest.mark.parametrize("queue", ["triage_queue", "triage_queue_todo", "triage_queue_delayed"])
+def test_historical_triage_submits_before_removing_record(monkeypatch, mode, queue):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["requeue_error.py", "42", "--user-triggered"] + (["--dry-run"] if mode == "dry-run" else []),
+    )
+    entry = {
+        "queue": queue,
+        "task": {"metadata": {"issue": "RHEL-1", "force_cve_triage": True}, "triage_only": True},
+    }
+    flexmock(requeue_error).should_receive("fetch_via_oc").and_return("blob")
+    flexmock(requeue_error).should_receive("find_entry").and_return(("raw", entry))
+    flexmock(requeue_error).should_receive("clear_ymir_labels").never()
+    flexmock(requeue_error).should_receive("atomic_requeue").never()
+    submit = flexmock(requeue_error).should_receive("submit_triage")
+    remove = flexmock(requeue_error).should_receive("remove_entry")
+    if mode == "dry-run":
+        submit.never()
+        remove.never()
+    elif mode == "failed":
+        submit.and_raise(SystemExit, "submission failed").once()
+        remove.never()
+    else:
+        submit.with_args("triage-controller", "RHEL-1", str, True, True, True).once().ordered()
+        remove.with_args("valkey", "error_list", "raw", 42).and_return(
+            0 if mode == "remove-failed" else 1
+        ).once().ordered()
+    if mode in ("failed", "remove-failed"):
+        with pytest.raises(SystemExit):
+            requeue_error.main()
+    else:
+        requeue_error.main()
+
+
+def test_triage_submission_uses_stable_request_id_and_flags():
+    cmd = [
+        "oc",
+        "exec",
+        "deployment/triage-controller",
+        "--",
+        "python3",
+        "-m",
+        "ymir.agents.triage.admin",
+        "submit",
+        "RHEL-1",
+        "--request-id",
+        "error-list:123",
+        "--user-triggered",
+        "--triage-only",
+        "--force-cve-triage",
+    ]
+    flexmock(subprocess).should_receive("run").with_args(cmd, capture_output=True, timeout=90).and_return(
+        subprocess.CompletedProcess(cmd, 0, b"accepted", b"")
+    ).once()
+    requeue_error.submit_triage("triage-controller", "RHEL-1", "error-list:123", True, True, True)
+
+
+def test_triage_submission_passes_sustaining_bucket():
+    captured = []
+
+    def run(cmd, **_kwargs):
+        captured.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0, b"accepted", b"")
+
+    flexmock(subprocess).should_receive("run").replace_with(run).once()
+    requeue_error.submit_triage("triage-controller", "RHEL-1", "id", False, False, False, "sustaining")
+    assert captured[-2:] == ["--bucket", "sustaining"]
+
+
+@pytest.mark.parametrize("queue", ["triage_queue_sustaining", "triage_queue_sustaining_todo"])
+def test_historical_sustaining_queue_retries_in_same_bucket(monkeypatch, queue):
+    monkeypatch.setattr(sys, "argv", ["requeue_error.py", "42"])
+    entry = {"queue": queue, "task": {"metadata": {"issue": "RHEL-1"}}}
+    flexmock(requeue_error).should_receive("fetch_via_oc").and_return("blob")
+    flexmock(requeue_error).should_receive("find_entry").and_return(("raw", entry))
+    flexmock(requeue_error).should_receive("submit_triage").with_args(
+        "triage-controller", "RHEL-1", str, False, False, False, bucket="sustaining"
+    ).once()
+    flexmock(requeue_error).should_receive("remove_entry").and_return(1).once()
+    requeue_error.main()
+
+
+def test_triage_request_id_is_stable_and_scoped():
+    assert requeue_error.triage_request_id("error_list", "raw", 42) == requeue_error.triage_request_id(
+        "error_list", "raw", 42
+    )
+    assert requeue_error.triage_request_id("error_list", "raw", 42) != requeue_error.triage_request_id(
+        "error_list", "other", 42
+    )

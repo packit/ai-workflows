@@ -25,7 +25,16 @@ _env = Environment(
 
 
 def render_template(template_name: str, input: BaseModel | None = None) -> str:
-    template = _env.get_template(template_name)
+    if template_name == "triage/prompt.j2":
+        template = Environment(
+            loader=FileSystemLoader(Path(__file__).resolve().parents[2] / "triage" / "prompts"),
+            autoescape=False,  # noqa: S701 — LLM prompts, not HTML
+            keep_trailing_newline=True,
+            trim_blocks=True,
+            lstrip_blocks=True,
+        ).get_template("prompt.j2")
+    else:
+        template = _env.get_template(template_name)
     return template.render(input.model_dump(mode="json") if input else {})
 
 

@@ -1,6 +1,7 @@
 # Package Maintenance Workflows as AI agents
 
-A set of AI agents implemented in the BeeAI Framework, interconnected via Redis, observed by Phoenix.
+A set of AI agents interconnected via Redis and observed by Phoenix. Triage runs in Temporal. Triage and
+its CVE applicability check use Pydantic AI. The other agents use BeeAI.
 Every agent can run individually or pick up tasks from a Redis queue.
 
 See [README.md](README.md) for general notes about setting up the development environment.
@@ -9,7 +10,7 @@ See [README.md](README.md) for general notes about setting up the development en
 
 Both agent images run catatonit as PID 1. It forwards signals to the agent and
 reaps orphaned subprocesses after they exit. Agents remain persistent queue
-workers; automatic recycling and a per-task pod model are not enabled.
+workers for the Redis workflows. Temporal triage uses a worker pod per request.
 
 CI runs `python3 scripts/check_agent_init.py` to verify that OpenShift agent
 containers preserve the image entrypoint. This YAML check requires PyYAML.
@@ -24,7 +25,33 @@ so missing Python dependencies fail before the image is published.
 
 ## Architecture
 
-Three agents process tasks through Redis queues:
+### Triage runtime
+
+The triage agent, its submission client, and the Temporal controller and
+execution worker live in [ymir.agents.triage](ymir/agents/triage/).
+
+Triage runs its eligibility, analysis, applicability, policy and Jira steps in
+Python. Pydantic AI runs the two model conversations and returns validated
+results. The workflow includes the main Jira issue in the prompt when prefetch
+succeeds. The triage agent can use `get_jira_details` to read the main issue or
+look up other trackers during analysis.
+The existing MCP session, tool schemas, local mock repository options,
+Jira labels, queue payloads and downstream build integrations are shared with
+the rest of Ymir. The rebuild workflow continues to use its BeeAI applicability
+agent with the same prompt and tools.
+
+`CHAT_MODEL_TRIAGE` overrides `CHAT_MODEL` in the triage worker and standalone
+mode. The Vertex Claude and Gemini routes use the existing Google project,
+location and application credentials. Triage also accepts the `anthropic:`,
+`gemini:` and `openai:` routes. `BEEAI_MAX_ITERATIONS` supplies the Pydantic AI
+model request limit and `BEEAI_MAX_RETRIES_PER_STEP` supplies its tool and output
+retry limits. The custom BeeAI context compaction and tool loop checker apply
+to BeeAI agents. Triage uses Pydantic AI's request limit and retry handling.
+
+Phoenix receives Pydantic AI OpenTelemetry spans through the existing collector.
+The triage E2E report reads usage from the Pydantic AI result.
+
+The packaging workflows use these agents:
 - **Triage Agent**: Analyzes JIRA issues and determines resolution path. It uses title, description, fields, and comments to find out root cause of the issue. It can ask for clarification, create tasks for other agents or may take no action if not needed.
 - **Rebase Agent**: Updates packages to newer upstream versions. A Rebase is only to be chosen when the issue explicitly instructs you to "rebase" or "update". It looks for upstream references that are linked, attached and present in the description or comments in the issue.
 - **Backport Agent**: Applies specific fixes/patches to packages. It looks for patches that are linked, attached and present in the description or comments in the issue. It tries to apply the patch and resolve any conflicts that may arise during the backport process.
@@ -468,19 +495,187 @@ make JIRA_ISSUE=RHEL-12345 FORCE_CVE_TRIAGE=true run-triage-agent-standalone
 
 Use commas to delimit multiple patch/commit URLs in `UPSTREAM_PATCHES`.
 
+### Test Temporal triage
+
+The live-model E2E suite submits through Temporal triage ingress in dry-run
+mode. For a local run, start the rootless Podman socket with
+`systemctl --user start podman.socket`. The controller starts its own
+Temporal development server. Each case gets its own pod, Temporal task queue, worker, loopback MCP
+gateway, and writable workspace. Each worker prepares its own mock repositories.
+The local limit is three active triage pods, shared across test invocations.
+The controller removes each pod and workspace when its case finishes and
+cleans up its remaining pods and volumes if interrupted. Set up
+the existing Jira and repository fixtures, then run the Make target. The metrics
+table reports `TemporalTriageIngress` for the cases it ran.
+[E2E fixture setup](CONTRIBUTING.md)
+
+```bash
+make run-triage-agent-e2e-tests DRY_RUN=true
+```
+
+The suite starts a local Temporal server and provisions a worker pod for each
+case. To use an existing development server, set `TEMPORAL_TRIAGE_ADDRESS` to
+an address reachable from the controller and execution pods. You can select
+individual cases with `TRIAGE_E2E_PYTEST_ARGS='-k RHEL-278652'`.
+
+Run the publication tests with a local Temporal server and a **disposable**
+Valkey instance. The tests use the actual downstream queue names.
+
+```bash
+TEMPORAL_TEST_ADDRESS=127.0.0.1:7233 TEMPORAL_TEST_REDIS_URL=redis://127.0.0.1:6389/0 \
+  uv run --extra test pytest \
+  ymir/agents/triage/tests/integration/test_temporal_triage_publication.py
+```
+
+### Run triage through Temporal
+
+Jira discovery, sweeps, the CLI, and retries submit directly to the issue
+workflow `triage/<JIRA-KEY>`. Triage uses `triggered_by` to select user priority.
+`user` covers CLI and authorized Jira requests and preserves that priority
+when recovering a user request. Admin submissions use `retry` without a Jira
+retry label and follow the standard package policy unless `--user-triggered`
+is passed.
+The shared worker runs Temporal task queues.
+OpenShift and local Compose provision a dedicated worker and gateway pod for
+each request. The local Compose pipeline, standalone Make target, and
+Compose-backed CLI and E2E tests use the host's rootless Podman API locally.
+Start the user socket before using these entry points:
+
+```bash
+systemctl --user start podman.socket
+```
+
+Compose mounts `${XDG_RUNTIME_DIR}/podman/podman.sock` into the triage
+controller. Set `YMIR_PODMAN_SOCKET` when using a different socket for the
+same Podman instance. The limit of three active triage pods is shared by
+local controllers and E2E invocations.
+
+The OpenShift worker-pod template supplies the shared workspace and loopback
+MCP gateway. A workflow's controller supplies `WorkerPodConfig` with its
+worker module and image, and can override the deadline, resources, environment,
+and gateway secret references. The worker module uses `serve_worker_pod` to
+connect to Temporal, prepare the workspace, and report readiness. The workflow
+registers its own Activities and uses `run_in_worker_pod` to provision,
+monitor, and clean up the pod.
+Each OpenShift triage pod requests 3 GiB of memory and has a 6 GiB combined
+limit. The worker requests 1.5 GiB with a 3 GiB limit, the local-tools
+container requests 512 MiB with a 1 GiB limit, and the privileged gateway
+requests 1 GiB with a 2 GiB limit. Model-directed local tools use the shared
+workspace through the loopback-only tools service. The worker alone mounts the
+Temporal mTLS client key.
+The OpenShift controller admits up to six active triage pods in its namespace
+by default. Set `YMIR_TRIAGE_MAX_ACTIVE_PODS` to a positive integer in the
+`temporal-triage-env` ConfigMap and restart the controller to change the cap.
+Production and staging also share the cluster's quota for pods with an active
+deadline. Requests waiting for capacity retry through Temporal for up to three
+hours. The same three-hour provisioning deadline covers pod scheduling and
+initial readiness.
+[Worker-pod template](openshift/templates/temporal-worker-pod.yml)
+
+An acknowledgement records the manual request ID and mode in Jira. The
+published finding records the disposition, target and planned follow-up.
+Jira comment attempts reconcile against a marker on a comment from the
+authenticated Jira account. If Jira's response is lost and the comment is
+still absent, retries check for the comment without submitting a second POST.
+An unresolved outcome needs investigation. Redis records a delivery receipt
+in the same Lua call that enqueues the task. Redis comment claims and delivery
+receipts expire after seven days.
+
+```bash
+make run-triage-agent-standalone JIRA_ISSUE=RHEL-15216 DRY_RUN=true MOCK_JIRA=true
+```
+
+The target starts the Compose triage controller and its dependencies, including
+Temporal, then submits a triage-only request and waits for its result. Compose
+keeps the services running for subsequent requests and for inspecting history
+at `http://localhost:8235`. `MOCK_JIRA` and the dry-run environment variables
+configure the local controller and gateway when Compose brings them up.
+
+Use `TEMPORAL_ADDRESS` to send the CLI to an existing controller. The CLI
+prints the result of its own request. Use `--detach` to return after admission
+and `--full` to request downstream processing. Reuse the request ID and dry-run
+mode to reconnect to the same request while its Temporal history is retained.
+
+```bash
+TEMPORAL_ADDRESS=127.0.0.1:7235 uv run ymir RHEL-287570 \
+  --dry-run --request-id triage-1
+```
+
+With no `TEMPORAL_ADDRESS`, the CLI submits to the Compose Temporal server
+in the `ymir-cli` namespace and prints the same JSON result. The local Jira
+fixtures and output directory options apply in this mode. Finish pending
+Redis triage work before cutting over an existing OpenShift installation.
+[OpenShift cutover](openshift/README.md#cut-over-triage-to-temporal)
+
+Retry an issue marked `ymir_triage_errored` with
+`make -C openshift retry-triage ISSUE=RHEL-12345`. Historical failures that
+still have an `error_list` entry can be retried by error ID.
+[Retry failed tasks](openshift/README.md#retrying-failed-tasks)
+
+#### Coordinate a package stream in Temporal
+
+The shared controller coordinates downstream fix handoffs for new triage
+requests. Reconcile old rebase sibling markers and outstanding downstream work
+before handing ownership to the new workflow.
+
+When a live triage run has a fix to hand off, it writes its finding and
+`ymir_triage_waiting_for_coordination`, releases its execution pod, and signals
+the shared `PackageStreamWorkflow`. The workflow exposes its finite sibling
+snapshot, pending issues, and blockers in the `status` query. Jira discovery
+walks every page within a bounded search. The coordinator requests missing
+triage for owned siblings through the regular triage workflow. Each sibling
+goes through the same CVE eligibility check before any model call. The
+coordinator waits on a Temporal timer between reads and wakes early when
+another triage result arrives. After 20 minutes from the start of coordination,
+the sibling barrier expires and the coordinator proceeds with the findings
+it has received. Compatible findings can still share a handoff. Any later
+finding can still be processed, and the coordinator continues checking
+rebuild dependencies before releasing the affected rebuilds.
+
+Use Temporal history and the `status` query to inspect coordination. The trace
+server excludes package-stream coordination spans, and each sibling triage
+starts its own trace with its analysis and applicability activity.
+
+Eligible sibling rebases with the same target version and rebuilds with the same
+dependency and side tag share one downstream handoff across trigger sources.
+When a batch includes a maintainer request, the first such Jira key leads it and
+the shared task uses the priority queue and maintainer-triggered notifications.
+Known issue blockers remain visible while independent fixes proceed after the
+sibling triage barrier. The bridge still dispatches individual backport tasks and uses the
+existing downstream MR consolidation path.
+
+OpenShift deployment runs a one-shot coordination recovery job after the shared
+controller becomes ready. The job reads Jira findings and resubmits waiting
+issues that lack active triage and coordination workflows. It reports potentially
+partly delivered handoffs in the deploy log for Jira and GitLab inspection.
+To run the same recovery scan manually, use the controller's Temporal settings
+and Jira credentials:
+
+```bash
+oc exec deployment/triage-controller -- \
+  python3 -m ymir.agents.triage.admin recover-coordination
+```
+
+For rollback, suspend the fetcher and sweep CronJobs and stop other triage
+submitters. Reconcile open package-stream workflows and their downstream
+handoffs, then stop those workflows before transferring ownership.
+[OpenShift cutover](openshift/README.md#cut-over-triage-to-temporal)
+
 ### CLI
 
-The `ymir` CLI runs the triage workflow inside a container, orchestrated via
-`compose.yaml`. Three infrastructure containers are started automatically
-before the triage agent runs:
+The `ymir` CLI starts a triage controller and its infrastructure through
+`compose.yaml` when you run it without `TEMPORAL_ADDRESS`.
 
-- **mcp-gateway-cli** (port 8000) — provides Jira, GitLab, and dist-git tools via
-  MCP over SSE. Uses `keep-id` UID mapping for host filesystem access.
+- **temporal** runs the development server and exposes the UI at `http://localhost:8235`.
+- **triage-cli** runs the control worker in the `ymir-cli` namespace and starts
+  a Podman execution pod for each request.
+- **mcp-gateway-cli** (port 8000) provides the controller's MCP gateway and the
+  image and settings for each execution pod's gateway.
 - **trace-server** (port 8082) — collects OpenTelemetry spans and serves a
   trace viewer UI.
+- **valkey** — stores temporary delivery receipts for local publication.
 
-Both are defined in `compose.yaml` under the `cli` profile. The compose
-file exposes their ports on `127.0.0.1`.
+These services are defined in `compose.yaml` under the `cli` profile.
 
 #### First-time setup
 
@@ -498,7 +693,8 @@ file exposes their ports on `127.0.0.1`.
 2. When using Vertex AI models (`vertexai:` prefix in `CHAT_MODEL`), place the
    service account key in `.secrets/jotnar-vertex-dev.json`.
 
-3. Install the CLI into a virtual environment:
+3. Start the rootless Podman socket with `systemctl --user start podman.socket`
+   and install the CLI into a virtual environment:
 
    ```bash
    python -m venv .venv
@@ -510,18 +706,19 @@ file exposes their ports on `127.0.0.1`.
 
 ```bash
 # Run triage (always start with --dry-run)
-ymir triage RHEL-12345 --dry-run
+ymir RHEL-12345 --dry-run
 ```
 
-Infrastructure containers are started automatically before the triage workflow.
-When it finishes, mcp-gateway-cli is stopped but the trace-server is left
-running so you can inspect collected traces.
+Temporal removes the execution pod before the CLI receives its result. The
+CLI then stops `triage-cli` and `mcp-gateway-cli`. Temporal, the trace server,
+and Valkey stay up. Select `ymir-cli` in the Temporal UI to see the workflow
+history.
 
 The `--compose-file` option defaults to `compose.yaml` in the current
 directory. Pass a different path if running from elsewhere:
 
 ```bash
-ymir triage RHEL-12345 --dry-run --compose-file /path/to/compose.yaml
+ymir RHEL-12345 --dry-run --compose-file /path/to/compose.yaml
 ```
 
 ##### Triage options
@@ -530,10 +727,9 @@ ymir triage RHEL-12345 --dry-run --compose-file /path/to/compose.yaml
 |------|-------------|
 | `--dry-run` | Skip Jira writes and downstream queues. **Always use for initial testing.** |
 | `--force-cve-triage` | Force triage even when CVE eligibility check says to skip. |
-| `--no-auto-chain` | Do not push results to downstream agent queues. |
 | `--secrets PATH` | Path to secrets directory (default: `.secrets`). |
 | `--compose-file PATH` | Path to compose.yaml for infrastructure containers (default: `compose.yaml`). |
-| `--work-dir PATH` | Directory for working files (git clones, triage results). A temporary directory is created if not specified. |
+| `--work-dir PATH` | Directory for the triage result JSON. A temporary directory is created if not specified. Each execution pod uses a separate temporary workspace for its clones. |
 | `--mock-jira PATH` | Path to mock Jira data directory. Sets `MOCK_JIRA=true` and configures the mock data path for the gateway container. |
 
 `--dry-run` and `--force-cve-triage` override any existing `DRY_RUN` /
@@ -543,10 +739,8 @@ ymir triage RHEL-12345 --dry-run --compose-file /path/to/compose.yaml
 `anthropic:` or `gemini:` models, the API key from `beeai-agent.env` is
 sufficient.
 
-Issues processed through the CLI are tagged with the `ymir_cli_triage` Jira
-label at the start of the run. The label persists on success as a
-usage-tracking marker and is removed on failure so the service fetcher
-can re-process the issue. In `--dry-run` mode no labels are written.
+The CLI requests triage only by default. When connected to an existing
+controller, use `--full` to request downstream processing.
 
 #### Testing with mock Jiras
 
@@ -555,7 +749,7 @@ To test against mock Jira data from the
 the `--mock-jira` flag with the path to the mock data directory:
 
 ```bash
-ymir triage RHEL-112546 --dry-run --mock-jira ../testing-jiras/jiras
+ymir RHEL-112546 --dry-run --mock-jira ../testing-jiras/jiras
 ```
 
 This sets `MOCK_JIRA=true` and `JIRA_MOCK_FILES_HOST` automatically for the

@@ -19,12 +19,23 @@ data:
         encoding: json
         tls:
           insecure_skip_verify: true
+    processors:
+      filter/trace-server:
+        error_mode: ignore
+        traces:
+          span:
+            - 'attributes["temporalWorkflowID"] != nil and IsMatch(attributes["temporalWorkflowID"], "^package-stream/")'
+            - 'attributes["workflow.name"] == "PackageStreamWorkflow"'
     extensions:
       health_check:
         endpoint: 0.0.0.0:13133
     service:
       extensions: [health_check]
       pipelines:
-        traces:
+        traces/phoenix:
           receivers: [otlp]
-          exporters: [otlphttp/phoenix, otlphttp/trace-server]
+          exporters: [otlphttp/phoenix]
+        traces/trace-server:
+          receivers: [otlp]
+          processors: [filter/trace-server]
+          exporters: [otlphttp/trace-server]

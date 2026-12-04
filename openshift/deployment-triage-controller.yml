@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: triage-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: triage-controller
+  template:
+    metadata:
+      labels:
+        app: triage-controller
+    spec:
+      serviceAccountName: triage-controller
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: beeai-agent:c10s
+          imagePullPolicy: Always
+          args: ["/usr/bin/python3", "-m", "ymir.agents.triage.service"]
+          envFrom:
+            - configMapRef:
+                name: agents-env
+            - configMapRef:
+                name: chat-env
+            - configMapRef:
+                name: endpoints-env
+            - configMapRef:
+                name: jira-env
+            - secretRef:
+                name: jira-env
+            - configMapRef:
+                name: temporal-triage-env
+          env:
+            - name: REQUESTS_CA_BUNDLE
+              value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+          startupProbe:
+            exec: &controller-health
+              command: ["/usr/bin/python3", "-m", "ymir.agents.triage.health"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            exec: *controller-health
+            periodSeconds: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            exec: *controller-health
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 60m
+              memory: 256Mi
+            limits:
+              cpu: 600m
+              memory: 1Gi
+          volumeMounts:
+            - name: temporal-tls
+              mountPath: /etc/temporal-tls
+              readOnly: true
+            - name: rhel-config
+              mountPath: /home/beeai/rhel-config.json
+              subPath: rhel-config.json
+              readOnly: true
+            - name: service-ca
+              mountPath: /etc/pki/service-ca
+              readOnly: true
+      volumes:
+        - name: temporal-tls
+          secret:
+            secretName: temporal-mtls  # pragma: allowlist secret
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: client.crt, path: client.crt}
+              - {key: client.key, path: client.key}
+        - name: rhel-config
+          configMap:
+            name: rhel-config
+        - name: service-ca
+          configMap:
+            name: service-ca-bundle

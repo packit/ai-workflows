@@ -16,6 +16,7 @@ RUN dnf -y install --allowerasing \
       python3-pip \
       python3-requests
 RUN pip3 install -v --no-cache-dir \
+      "temporalio==1.32.0" \
       "litellm<1.106.0,!=1.82.7,!=1.82.8" \
       beeai-framework[mcp]==0.1.85 \
       pydantic \
@@ -42,6 +43,7 @@ WORKDIR /home/sweepbot
 COPY ymir/sweep/ /home/sweepbot/ymir/sweep/
 COPY ymir/common/ /home/sweepbot/ymir/common/
 COPY ymir/tools/ /home/sweepbot/ymir/tools/
+COPY ymir/agents/triage/__init__.py ymir/agents/triage/client.py /home/sweepbot/ymir/agents/triage/
 
 RUN chgrp -R root /home/sweepbot && chmod -R g+rwX /home/sweepbot
 

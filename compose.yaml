@@ -4,6 +4,7 @@ x-beeai-env: &beeai-env
   GITLAB_TOKEN: ${GITLAB_TOKEN:-}
   UPSTREAM_SEARCH_API_URL: http://upstream-sea.hosted.upshift.rdu2.redhat.com:80/v1
   REDIS_URL: redis://valkey:6379/0
+  TEMPORAL_ADDRESS: temporal:7233
   COLLECTOR_ENDPOINT: http://otel-collector:4318/v1/traces
   TRACE_VIEWER_URL: ${TRACE_VIEWER_URL:-http://localhost:8082}
   GIT_REPO_BASEPATH: /git-repos
@@ -22,8 +23,13 @@ x-beeai-env: &beeai-env
   REQUESTS_CA_BUNDLE: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
   SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-development}
 
+# Map the local Podman user to the UID shared by the agent and gateway images.
+# The rootful TMT guest instead provisions its private fixture files for that UID.
+x-worker-userns: &worker-userns "${YMIR_E2E_USERNS:-keep-id:uid=1000,gid=1000}"
+
 # Base template for BeeAI agents
 x-beeai-agent: &beeai-agent
+  userns_mode: *worker-userns
   depends_on:
     - mcp-gateway
     - valkey
@@ -35,8 +41,8 @@ x-beeai-agent: &beeai-agent
   volumes:
     - ./ymir:/home/beeai/ymir:ro,z
     - git-repos:/git-repos:rw,U
-    - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-    - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+    - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+    - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
     - ./scripts:/home/beeai/scripts:ro,z
   restart: unless-stopped
 
@@ -58,7 +64,7 @@ x-beeai-agent-c9s: &beeai-agent-c9s
 x-beeai-agent-c10s: &beeai-agent-c10s
   <<: *beeai-agent
   image: beeai-agent:c10s
-  build:
+  build: &beeai-agent-c10s-build
     context: .
     dockerfile: Containerfile.c10s
     args:
@@ -71,6 +77,7 @@ x-beeai-agent-c10s: &beeai-agent-c10s
 services:
   mcp-gateway: &mcp-gateway
     image: mcp-gateway
+    userns_mode: *worker-userns
     build:
       context: .
       dockerfile: Containerfile.mcp
@@ -131,39 +138,32 @@ services:
       - ./ymir/tools:/home/mcp/ymir/tools:ro,z
       - ${JIRA_MOCK_FILES_HOST:-./ymir/tools/privileged/tests/data}:/home/mcp/ymir/tools/privileged/tests/data:rw,z
       - ./ymir/common:/home/mcp/ymir/common:ro,z
-      - .secrets/keytab:/home/mcp/keytab:ro,z,U
+      - .secrets/keytab:/home/mcp/keytab:ro,z
       - ${GIT_REPOS_HOST:-git-repos}:${GIT_REPO_BASEPATH:-/git-repos}:z
-      - .secrets/rhel-config.json:/home/mcp/rhel-config.json:ro,z,U
+      - .secrets/rhel-config.json:/home/mcp/rhel-config.json:ro,z
       # Rotated Konflux SA token. The start and Konflux e2e Make targets refresh
       # it automatically. Keep the existing file during refresh: replacing it
       # would require a gateway restart. For a Copr override, seed the empty
       # placeholder if no token file exists:
       #   cp templates/konflux/token .secrets/konflux/token
-      - ${KONFLUX_TOKEN_HOST:-.secrets/konflux/token}:/home/mcp/konflux-token:ro,z,U
+      - ${KONFLUX_TOKEN_HOST:-.secrets/konflux/token}:/home/mcp/konflux-token:ro,z
     command: ["python", "-m", "ymir.tools.privileged.gateway"]
     restart: unless-stopped
     profiles: ["agents", "e2e-test"]
 
   mcp-gateway-cli:
     <<: *mcp-gateway
-    # keep-id maps the host UID into the container so git clones written to
-    # the bind-mounted GIT_REPOS_HOST directory are owned by the calling user.
-    userns_mode: keep-id
     ports:
       - "127.0.0.1:8000:8000"
     restart: "no"
     profiles: ["cli"]
-    networks:
-      default:
-        aliases:
-          - mcp-gateway
 
   valkey:
     image: docker.io/valkey/valkey:8
     volumes:
       - valkey-data:/data
     restart: unless-stopped
-    profiles: ["agents", "e2e-test"]
+    profiles: ["agents", "e2e-test", "cli"]
 
   phoenix-db:
     image: quay.io/sclorg/postgresql-16-c9s
@@ -243,27 +243,66 @@ services:
     restart: unless-stopped
     profiles: ["agents"]
 
-  triage-agent:
+  temporal:
+    image: docker.io/temporalio/admin-tools:1.32.2
+    entrypoint: ["temporal"]
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--namespace", "ymir-cli"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    ports:
+      - "127.0.0.1:${TEMPORAL_UI_PORT:-8235}:8233"
+      - "127.0.0.1:${TEMPORAL_GRPC_PORT:-7235}:7233"
+    profiles: ["agents", "cli"]
+
+  triage-controller: &triage-controller
     <<: *beeai-agent-c10s
-    environment:
+    image: beeai-agent:triage-podman-controller
+    build:
+      <<: *beeai-agent-c10s-build
+      target: podman-controller
+    # Map the socket owner on the host to the worker user in the controller.
+    userns_mode: *worker-userns
+    security_opt:
+      - label=disable
+    depends_on:
+      mcp-gateway: {condition: service_started}
+      valkey: {condition: service_started}
+      otel-collector: {condition: service_started}
+      temporal: {condition: service_healthy}
+    environment: &triage-podman-env
       <<: *beeai-env
-    command: ["python", "-m", "ymir.agents.triage_agent"]
+      YMIR_PODMAN_URL: unix:///run/ymir-podman.sock
+      MOCK_JIRA: ${MOCK_JIRA:-false}
+    volumes:
+      - ./ymir:/home/beeai/ymir:ro,z
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
+      - &triage-podman-socket
+        type: bind
+        source: ${YMIR_PODMAN_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/1000}/podman/podman.sock}
+        target: /run/ymir-podman.sock
+        bind:
+          create_host_path: false
+    command: ["python3", "-m", "ymir.agents.triage.service"]
     profiles: ["agents"]
 
   triage-cli:
-    <<: *beeai-agent-c10s
-    depends_on: []
-    userns_mode: keep-id
+    <<: *triage-controller
+    depends_on:
+      mcp-gateway-cli: {condition: service_started}
+      valkey: {condition: service_started}
+      trace-server: {condition: service_started}
+      temporal: {condition: service_healthy}
     environment:
-      <<: *beeai-env
+      <<: *triage-podman-env
+      TEMPORAL_NAMESPACE: ymir-cli
+      MCP_GATEWAY_URL: http://mcp-gateway-cli:8000/sse
       COLLECTOR_ENDPOINT: http://trace-server:8080/v1/traces
       GOOGLE_APPLICATION_CREDENTIALS: /home/beeai/jotnar-vertex-dev.json
-    volumes:
-      - ./ymir:/home/beeai/ymir:ro,z
-      - ${GIT_REPOS_HOST:-git-repos}:${GIT_REPO_BASEPATH:-/git-repos}:rw,z
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
-    command: ["python", "-m", "ymir.agents.triage_agent"]
     restart: "no"
     profiles: ["cli"]
 
@@ -290,9 +329,23 @@ services:
 
   triage-agent-e2e-tests:
     <<: *beeai-agent-c10s
+    image: beeai-agent:triage-e2e
+    build:
+      <<: *beeai-agent-c10s-build
+      target: triage-e2e
+    # The system Podman socket on a rootful TMT guest is owned by root:root.
+    group_add:
+      - "0"
+    security_opt:
+      - label=disable
     environment:
-      <<: *beeai-env
+      <<: *triage-podman-env
       MOCK_REPOS_DIR: /home/beeai/mock_repos/triage
+      TEMPORAL_TRIAGE_ADDRESS: ${TEMPORAL_TRIAGE_ADDRESS:-local}
+      ALLOW_RHEL_CONFIG_OVERRIDE: ${ALLOW_RHEL_CONFIG_OVERRIDE:-false}
+      AUTO_CHAIN: "true"
+      TRIAGE_ENQUEUE_REPRODUCER: "false"
+      PYTEST_ADDOPTS: ${TRIAGE_E2E_PYTEST_ARGS:-}
       # SAFETY: These MUST be set to prevent E2E tests from writing to production Jira.
       # Tests use real issue keys (e.g., RHEL-174694) and will post comments to
       # production if these are not enforced. The Makefile passes them via -e flags,
@@ -303,16 +356,17 @@ services:
     volumes:  # YAML doesn't support list concatenation
       - ./ymir:/home/beeai/ymir:ro,z
       - git-repos:/git-repos:rw,U
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
       - ${MOCK_REPOS_HOST:-./ymir/agents/tests/e2e/mock_repos}:/home/beeai/mock_repos:ro,z
       - ${TMT_TEST_DATA:-./.tmt}/results.yaml:/home/beeai/results.yaml:rw,z,U
+      - *triage-podman-socket
     # the option about default loop is here because of litellm issue
     # https://github.com/BerriAI/litellm/issues/14521
     command:
       [
         "pytest",
-        "ymir/agents/tests/e2e/test_triage.py",
+        "ymir/agents/triage/tests/e2e/test_triage.py",
         "-o",
         "asyncio_default_test_loop_scope=session",
         "--log-disable=agent.trajectory",
@@ -332,8 +386,8 @@ services:
     volumes:
       - ./ymir:/home/beeai/ymir:ro,z
       - git-repos:/git-repos:rw,U
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
       - ${MOCK_REPOS_HOST:-./ymir/agents/tests/e2e/mock_repos}:/home/beeai/mock_repos:ro,z
     command:
       [
@@ -360,8 +414,8 @@ services:
     volumes:
       - ./ymir:/home/beeai/ymir:ro,z
       - git-repos:/git-repos:rw,U
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
       - ${MOCK_REPOS_HOST:-./ymir/agents/tests/e2e/mock_repos}:/home/beeai/mock_repos:ro,z
     command: ["pytest", "ymir/agents/tests/e2e/reproducer_agent/test_reproducer.py", "-o", "asyncio_default_test_loop_scope=session"]
     restart: "no"
@@ -430,8 +484,8 @@ services:
     volumes:
       - ./ymir:/home/beeai/ymir:ro,z
       - git-repos:/git-repos:rw,U
-      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z,U
-      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z,U
+      - .secrets/rhel-config.json:/home/beeai/rhel-config.json:ro,z
+      - .secrets/jotnar-vertex-dev.json:/home/beeai/jotnar-vertex-dev.json:ro,z
       - ${MOCK_REPOS_HOST:-./ymir/agents/tests/e2e/mock_repos}:/home/beeai/mock_repos:ro,z
     command: ["pytest", "ymir/agents/tests/e2e/mr_consolidation/test_mr_consolidation.py", "-o", "asyncio_default_test_loop_scope=session"]
     restart: "no"
@@ -446,6 +500,7 @@ services:
       dockerfile: Containerfile.jira-issue-fetcher
     environment:
       - REDIS_URL=redis://valkey:6379/0
+      - TEMPORAL_ADDRESS=temporal:7233
     env_file:
       - .secrets/jira-issue-fetcher.env
     restart: "no"
@@ -468,6 +523,7 @@ services:
       dockerfile: Containerfile.sweep
     environment:
       - REDIS_URL=redis://valkey:6379/0
+      - TEMPORAL_ADDRESS=temporal:7233
     env_file:
       - .secrets/sweep.env
     restart: "no"

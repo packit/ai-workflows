@@ -11,13 +11,11 @@ from ymir.common.models import MergeConsolidationJob
 logger = logging.getLogger(__name__)
 
 _CONSOLIDATION_HASH_KEY = RedisQueues.MERGE_CONSOLIDATION_QUEUE.value
-_SUSTAINING_CONSOLIDATION_HASH_KEY = RedisQueues.MERGE_CONSOLIDATION_QUEUE_SUSTAINING.value
 
 
 def _consolidation_hash_key() -> str:
-    """Return the consolidation hash for this process's deployment bucket."""
     if is_sustaining_deployment():
-        return _SUSTAINING_CONSOLIDATION_HASH_KEY
+        return RedisQueues.MERGE_CONSOLIDATION_QUEUE_SUSTAINING.value
     return _CONSOLIDATION_HASH_KEY
 
 

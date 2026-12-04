@@ -50,7 +50,7 @@ on subsequent runs.
 Local triage E2E runs use the rootless Podman socket. The TMT runner starts
 its guest's Podman socket before running the suite. The test controller starts
 a local Temporal server and provisions a separate dry-run pod per case. Up to
-three pods can run at once, each with its own worker, local gateway, and workspace.
+six pods can run at once, each with its own worker, local gateway, and workspace.
 
 ## Merging Policy
 

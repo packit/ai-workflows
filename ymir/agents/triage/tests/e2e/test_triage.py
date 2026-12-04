@@ -18,7 +18,7 @@ from temporalio.contrib.opentelemetry import TracingInterceptor
 from temporalio.testing import WorkflowEnvironment
 
 from ymir.agents.observability import setup_observability
-from ymir.agents.temporal_worker_pods import PODMAN_LIMIT, PodmanPodProvisioner
+from ymir.agents.temporal_worker_pods import PodmanPodProvisioner
 from ymir.agents.triage.agent import TriageState
 from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
 from ymir.agents.triage.ingress import TriageIngressWorkflow
@@ -36,6 +36,7 @@ from ymir.common.models import (
 )
 
 DEFAULT_FIXTURES_DIR = Path(__file__).parents[3] / "tests" / "e2e" / "mock_repos" / "triage"
+TRIAGE_E2E_POD_LIMIT = 6
 
 
 @dataclass
@@ -306,7 +307,7 @@ def observability_fixture():
 
 async def run_temporal_cases(cases: list[TriageAgentTestCase], address: str) -> None:
     queue = f"triage-e2e-{uuid4().hex}"
-    slots = asyncio.Semaphore(PODMAN_LIMIT)
+    slots = asyncio.Semaphore(TRIAGE_E2E_POD_LIMIT)
     tracer = trace.get_tracer(__name__)
     configs = load_all_fixture_configs(os.getenv("MOCK_REPOS_DIR") or str(DEFAULT_FIXTURES_DIR))
     client_options = {
@@ -381,6 +382,7 @@ async def run_temporal_cases(cases: list[TriageAgentTestCase], address: str) -> 
             TRIAGE_WORKER_POD,
             temporal_in_controller=address == "local",
             dry_run_only=True,
+            max_active_pods=TRIAGE_E2E_POD_LIMIT,
         )
         stack.push_async_callback(provisioner.cleanup)
         async with create_triage_control_worker(client, queue, provisioner):

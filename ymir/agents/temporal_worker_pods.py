@@ -130,7 +130,7 @@ def _worker_env(pod: WorkerPod, config: WorkerPodConfig, address: str, namespace
 
 
 class PodmanPodProvisioner:
-    """Reserve three Podman slots across local controllers for each workflow."""
+    """Reserve Podman slots across local controllers for each workflow."""
 
     def __init__(
         self,
@@ -145,6 +145,7 @@ class PodmanPodProvisioner:
         *,
         rootless: bool = True,
         dry_run_only: bool = False,
+        max_active_pods: int = PODMAN_LIMIT,
     ):
         self.command = command
         self.network = network
@@ -157,7 +158,7 @@ class PodmanPodProvisioner:
         self.config = config
         self.dry_run_only = dry_run_only
         self.suite_label = f"ymir-{config.workflow}-suite"
-        self.slots = [f"ymir-{config.workflow}-slot-{i + 1}" for i in range(PODMAN_LIMIT)]
+        self.slots = [f"ymir-{config.workflow}-slot-{i + 1}" for i in range(max_active_pods)]
         self.lock = asyncio.Lock()
 
     @classmethod
@@ -170,6 +171,7 @@ class PodmanPodProvisioner:
         *,
         temporal_in_controller: bool = False,
         dry_run_only: bool = False,
+        max_active_pods: int = PODMAN_LIMIT,
     ):
         command = ("podman-remote", "--url", os.environ["YMIR_PODMAN_URL"])
         _, raw = await _command(*command, "container", "inspect", controller)
@@ -208,6 +210,7 @@ class PodmanPodProvisioner:
             config,
             rootless=json.loads(rootless),
             dry_run_only=dry_run_only,
+            max_active_pods=max_active_pods,
         )
 
     async def _run(self, *args: str, check: bool = True):

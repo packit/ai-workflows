@@ -10,10 +10,12 @@ from temporalio import activity, workflow
 from temporalio.exceptions import ApplicationError, FailureError
 
 from ymir.agents.triage.analysis import TriageAnalysisRequest
-from ymir.agents.triage.client import TriageIntent, triage_issue_workflow_id
+from ymir.agents.triage.client import TriageBucket, TriageIntent, triage_issue_workflow_id
 from ymir.agents.triage.package_coordination import (
+    WAITING,
     CoordinatedTriage,
     PackageStreamActivities,
+    _triage_findings,
 )
 from ymir.agents.triage.publication import (
     POD_CLEANUP_FAILED,
@@ -32,9 +34,12 @@ from ymir.agents.triage.publication import (
 )
 from ymir.agents.triage.pydantic_agent import pydantic_model_settings
 from ymir.agents.utils import get_agent_execution_config, resolve_chat_model_override
-from ymir.common.constants import JiraLabels
+from ymir.common.constants import JiraLabels, is_sustaining_issue
+from ymir.common.jira_api import jira_api_get
 from ymir.common.models import IssueStatus
 from ymir.jira_issue_fetcher.jira_issue_fetcher import JiraIssueFetcher
+
+BUCKET_MISMATCH = "The requested triage bucket does not match the Jira sustaining label."
 
 
 @activity.defn
@@ -54,10 +59,12 @@ async def prepare_triage_intent(intent: TriageIntent) -> TriagePublicationReques
             user_triggered=intent.triggered_by == "user",
             triage_only_requested=intent.triage_only,
             follow_up_requested=not intent.triage_only and os.getenv("AUTO_CHAIN", "true").lower() == "true",
+            bucket=intent.bucket,
         ),
         intent.request_id,
         dry_run=intent.dry_run,
-        enqueue_reproducer=os.getenv("TRIAGE_ENQUEUE_REPRODUCER", "true").lower() == "true",
+        enqueue_reproducer=intent.bucket == TriageBucket.STANDARD
+        and os.getenv("TRIAGE_ENQUEUE_REPRODUCER", "true").lower() == "true",
     )
 
 
@@ -66,6 +73,22 @@ async def check_triage_intent(request: TriagePublicationRequest, intent: TriageI
     inputs = await read_publication_inputs(request)
     if inputs.dry_run != request.dry_run:
         raise ApplicationError("Triage controller has Jira writes disabled", non_retryable=True)
+    if is_sustaining_issue(inputs.labels) != (request.analysis.bucket == TriageBucket.SUSTAINING):
+        # An orphaned handoff keeps the billing and build policy of its recorded finding.
+        if not (
+            intent.retry_label == WAITING
+            and WAITING in inputs.labels
+            and intent.request_id.startswith("coordination-recovery:")
+        ):
+            return BUCKET_MISMATCH
+        account = (await jira_api_get("myself"))["accountId"]
+        findings = await _triage_findings(request.analysis.jira_issue, account)
+        if not (
+            findings
+            and findings[0].get("coordination_workflow_id")
+            and findings[0].get("bucket", TriageBucket.STANDARD) == request.analysis.bucket
+        ):
+            return BUCKET_MISMATCH
     if inputs.status in {IssueStatus.CLOSED.value, IssueStatus.DONE.value}:
         return f"Issue is already {inputs.status}. Skipping processing."
     if intent.triggered_by == "discovery" and any(label.startswith("ymir_") for label in inputs.labels):
@@ -121,6 +144,7 @@ async def record_triage_failure(request: TriagePublicationRequest, run_id: str) 
                 "request_id": request.request_id,
                 "workflow_id": workflow_id,
                 "run_id": run_id,
+                "bucket": request.analysis.bucket,
             }
         ),
     )
@@ -146,16 +170,19 @@ class TriageIngressWorkflow:
         self.waiting_for_result: set[str] = set()
         self.request_results: dict[str, dict] = {}
         self.pod_cleanup_failed = False
+        self.bucket: TriageBucket | None = None
 
     @workflow.update
     def enqueue(self, intent: TriageIntent) -> str:
         if intent.triggered_by == "discovery" and self.pending:
             return "coalesced"
+        self.bucket = intent.bucket
         self.pending.append(intent)
         return "accepted"
 
     @workflow.update
     async def enqueue_and_wait(self, intent: TriageIntent) -> dict:
+        self.bucket = intent.bucket
         self.waiting_for_result.add(intent.update_id)
         self.pending.append(intent)
         await workflow.wait_condition(lambda: intent.update_id in self.request_results)
@@ -185,6 +212,8 @@ class TriageIngressWorkflow:
             raise ApplicationError("Expected a request ID of 1 to 200 characters", non_retryable=True)
         if intent.triggered_by not in {"user", "discovery", "retry"}:
             raise ApplicationError("Unknown triage trigger", non_retryable=True)
+        if self.bucket is not None and self.bucket != intent.bucket:
+            raise ApplicationError("The active triage run belongs to a different bucket", non_retryable=True)
 
     @workflow.run
     async def run(self, issue: str) -> list[TriageIntentOutcome]:
@@ -207,7 +236,7 @@ class TriageIngressWorkflow:
                 request = await _run_activity(prepare_triage_intent, intent)
                 await claim_triage_request(request)
                 skipped = await _run_activity(check_triage_intent, request, intent)
-                if not request.dry_run:
+                if not request.dry_run and skipped != BUCKET_MISMATCH:
                     if intent.triggered_by == "user":
                         await _run_activity(
                             acknowledge_triage_request,
@@ -251,7 +280,9 @@ class TriageIngressWorkflow:
                     self._complete_request(intent, "failed", str(error))
                     if not intent.dry_run:
                         request = request or TriagePublicationRequest(
-                            TriageAnalysisRequest(self.issue, {}, 0), intent.request_id, dry_run=False
+                            TriageAnalysisRequest(self.issue, {}, 0, bucket=intent.bucket),
+                            intent.request_id,
+                            dry_run=False,
                         )
                         try:
                             await _run_activity(

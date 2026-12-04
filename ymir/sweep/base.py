@@ -17,9 +17,9 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal
 
-from ymir.agents.triage.client import TriageIntent, submit_triage_intent
+from ymir.agents.triage.client import TriageBucket, TriageIntent, submit_triage_intent
 from ymir.common.base_utils import fix_await
-from ymir.common.constants import JiraLabels
+from ymir.common.constants import JiraLabels, is_sustaining_issue
 from ymir.common.jira_api import add_issue_label, get_current_issues, remove_issue_label
 from ymir.common.models import FullIssue
 from ymir.sweep.comment_parser import CommentData, parse_ymir_comment
@@ -119,6 +119,9 @@ class SweepStrategy(ABC):
                 triage_only=JiraLabels.TRIAGE_ONLY.value in issue.labels,
                 retry_label=self.label.value,
                 retry_comment=comment,
+                bucket=(
+                    TriageBucket.SUSTAINING if is_sustaining_issue(issue.labels) else TriageBucket.STANDARD
+                ),
             ),
         )
         self.logger.info("Submitted %s for Temporal re-triage", issue.key)

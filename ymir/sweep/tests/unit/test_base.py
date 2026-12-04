@@ -161,6 +161,18 @@ async def test_run_counts_unblocked(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_sweep_routes_sustaining_issue(monkeypatch):
+    issue = _issue_with_comment()
+    issue.labels.append("sustaining")
+
+    async def submit(_client, intent):
+        assert intent.bucket == "sustaining"
+
+    monkeypatch.setattr("ymir.sweep.base.submit_triage_intent", submit)
+    await _UnblockedStrategy().on_unblock(issue, object())
+
+
+@pytest.mark.asyncio
 async def test_run_counts_still_blocked(monkeypatch):
     issue = _issue_with_comment()
     monkeypatch.setattr("ymir.sweep.base.get_current_issues", lambda jql, full=False: iter([issue]))

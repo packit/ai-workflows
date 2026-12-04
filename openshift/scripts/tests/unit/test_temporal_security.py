@@ -28,8 +28,7 @@ def test_temporal_network_and_client_scopes_match():
     clients = {"ymir-temporal-triage"}
     for path in (
         *sorted(OPENSHIFT.glob("cronjob-sweep-*.yml")),
-        OPENSHIFT / "cronjob-jira-issue-fetcher.yml",
-        OPENSHIFT / "cronjob-jira-issue-fetcher-todo.yml",
+        *sorted(OPENSHIFT.glob("cronjob-jira-issue-fetcher*.yml")),
         OPENSHIFT / "job-temporal-namespace.yml",
         OPENSHIFT / "job-triage-coordination-recovery.yml",
         OPENSHIFT / "deployment-triage-controller.yml",
@@ -39,9 +38,12 @@ def test_temporal_network_and_client_scopes_match():
         if manifest["kind"] == "CronJob":
             spec = spec["jobTemplate"]["spec"]
         template = spec["template"]
-        clients.add(template["metadata"]["labels"]["app"])
+        app = template["metadata"]["labels"]["app"]
+        clients.add(app)
         assert temporal_keys(template["spec"]) == {"ca.crt", "client.crt", "client.key"}
         [container] = template["spec"]["containers"]
+        if app.startswith("jira-issue-fetcher"):
+            assert container["image"] == "jira-issue-fetcher:prod"
         assert {"name": "temporal-tls", "mountPath": "/etc/temporal-tls", "readOnly": True} in (
             container["volumeMounts"]
         )

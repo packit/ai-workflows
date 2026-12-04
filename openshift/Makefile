@@ -113,7 +113,7 @@ requeue-error:
 		echo "Usage: make requeue-error ERROR_ID=42 [USER_TRIGGERED=true]"; \
 		exit 1; \
 	fi
-	python3 scripts/requeue_error.py $(ERROR_ID) $(if $(filter true TRUE 1 yes YES,$(USER_TRIGGERED)),--user-triggered)
+	python3 scripts/requeue_error.py $(ERROR_ID) $(if $(filter true TRUE 1 yes YES,$(USER_TRIGGERED)),--user-triggered) $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),--bucket sustaining)
 
 logs-triage:
 	oc logs -f deployment/triage-controller
@@ -185,7 +185,7 @@ process:
 		exit 1; \
 	fi
 	oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin submit "$(ISSUE)" \
-		$(if $(filter true,$(FORCE_CVE_TRIAGE)),--force-cve-triage)
+		$(if $(filter true,$(FORCE_CVE_TRIAGE)),--force-cve-triage) $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),--bucket sustaining)
 
 retry-triage:
 	@if [ -z "$(ISSUE)" ]; then \
@@ -193,7 +193,7 @@ retry-triage:
 		exit 1; \
 	fi
 	oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin submit "$(ISSUE)" \
-		--retry-errored $(if $(filter true,$(WAIT)),--wait)
+		--retry-errored $(if $(filter true,$(WAIT)),--wait) $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),--bucket sustaining)
 
 # Manually enqueue a reproducer job (also when TRIAGE_ENQUEUE_REPRODUCER=false).
 # Same interface as the local `make trigger-reproducer` target.

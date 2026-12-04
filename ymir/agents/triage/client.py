@@ -3,6 +3,7 @@
 import os
 from dataclasses import dataclass, field
 from datetime import timedelta
+from enum import StrEnum
 from typing import Any
 
 from temporalio import client as temporal_client
@@ -12,6 +13,11 @@ from ymir.common.temporal_tls import temporal_tls_config
 
 CONTROL_QUEUE = "ymir-triage-control"
 INGRESS_WORKFLOW = "TriageIngressWorkflow"
+
+
+class TriageBucket(StrEnum):
+    STANDARD = "standard"
+    SUSTAINING = "sustaining"
 
 
 def triage_issue_workflow_id(issue: str) -> str:
@@ -30,6 +36,7 @@ class TriageIntent:
     retry_label: str | None = None
     retry_comment: str | None = None
     config_override: dict[str, Any] | None = None
+    bucket: TriageBucket = TriageBucket.STANDARD
 
     @property
     def update_id(self) -> str:

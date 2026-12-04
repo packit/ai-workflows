@@ -25,7 +25,7 @@ from ymir.agents.temporal_worker_pods import (
 from ymir.agents.triage import ingress as ingress
 from ymir.agents.triage import service
 from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
-from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD
+from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD, OpenShiftTriagePodProvisioner
 from ymir.agents.triage.publication import PublicationInputs
 from ymir.agents.triage.worker import create_triage_control_worker
 
@@ -116,11 +116,12 @@ async def test_podman_pod_passes_request_mode_to_both_containers(dry_run_only, d
         assert (env.get("MOCK_JIRA") == "true") == dry_run_only
 
 
-def test_openshift_triage_pod_manifest():
-    backend = OpenShiftPodProvisioner(
+@pytest.mark.parametrize("sustaining", [False, True])
+def test_openshift_triage_pod_manifest(sustaining):
+    backend = OpenShiftTriagePodProvisioner(
         "testing", POD_TEMPLATE, "temporal.testing:7233", "testing", TRIAGE_WORKER_POD
     )
-    pod = WorkerPod("ymir-triage-fixture", "RHEL-987654", True)
+    pod = WorkerPod("ymir-triage-fixture", "RHEL-987654", True, sustaining=sustaining)
     manifest = backend.manifest(pod)
     assert manifest["metadata"]["labels"]["ymir-triage-execution"] == pod.name
     assert manifest["metadata"]["namespace"] == "testing"
@@ -130,6 +131,23 @@ def test_openshift_triage_pod_manifest():
 
     containers = {container["name"]: container for container in manifest["spec"]["containers"]}
     worker, local_tools, gateway = (containers[name] for name in ("worker", "local-tools", "gateway"))
+    vertex_volume = next(volume for volume in manifest["spec"]["volumes"] if volume["name"] == "vertex-key")
+    vertex_mount = next(mount for mount in worker["volumeMounts"] if mount["name"] == "vertex-key")
+    chat_configs = [
+        name
+        for source in worker["envFrom"]
+        if (name := source.get("configMapRef", {}).get("name", "")).startswith("chat-env")
+    ]
+    if sustaining:
+        assert manifest["metadata"]["labels"]["billing-bucket"] == "sustaining"
+        assert chat_configs == ["chat-env", "chat-env-sustaining"]
+        assert vertex_volume["secret"]["secretName"] == "vertex-key-sustaining"  # pragma: allowlist secret
+        assert vertex_mount["subPath"] == "jotnar-vertex-sustaining.json"
+    else:
+        assert "billing-bucket" not in manifest["metadata"]["labels"]
+        assert chat_configs == ["chat-env"]
+        assert vertex_volume["secret"]["secretName"] == "vertex-key"  # pragma: allowlist secret
+        assert vertex_mount["subPath"] == "jotnar-vertex-prod.json"
     assert worker["resources"]["requests"]["memory"] == "1536Mi"
     assert worker["resources"]["limits"]["memory"] == "3Gi"
     assert local_tools["resources"]["requests"]["memory"] == "512Mi"

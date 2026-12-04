@@ -14,6 +14,7 @@ import typer
 from dotenv import load_dotenv
 
 from ymir.agents.triage.client import (
+    TriageBucket,
     TriageIntent,
     connect_triage_ingress,
     submit_triage_intent,
@@ -122,6 +123,7 @@ def triage(
     detach: Annotated[
         bool, typer.Option("--detach", help="Return after Temporal accepts the request")
     ] = False,
+    sustaining: Annotated[bool, typer.Option("--sustaining", help="Use the sustaining bucket")] = False,
 ) -> None:
     """Run triage on a single Jira issue."""
     if os.getenv("TEMPORAL_ADDRESS"):
@@ -134,6 +136,7 @@ def triage(
             dry_run=dry_run,
             triage_only=not full,
             force_cve_triage=force_cve_triage,
+            bucket=TriageBucket.SUSTAINING if sustaining else TriageBucket.STANDARD,
         )
         try:
             result = asyncio.run(_submit_triage(intent, wait=not detach))
@@ -155,6 +158,8 @@ def triage(
         if result["status"] in {"failed", "unstarted"}:
             raise typer.Exit(1)
         return
+    if sustaining:
+        raise typer.BadParameter("--sustaining requires TEMPORAL_ADDRESS")
     if request_id or detach or full:
         raise typer.BadParameter("--request-id, --detach and --full require TEMPORAL_ADDRESS")
 

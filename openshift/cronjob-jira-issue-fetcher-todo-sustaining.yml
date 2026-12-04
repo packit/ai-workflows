@@ -6,9 +6,7 @@ metadata:
     app: jira-issue-fetcher-todo-sustaining
     component: scheduler
 spec:
-  # Every 5 minutes — picks up sustaining todo requests promptly. Suspended
-  # until routing is enabled.
-  schedule: "*/5 * * * *"
+  schedule: "*/5 * * * *"  # Every 5 minutes — picks up ymir_todo / ymir_todo_triage requests promptly
   concurrencyPolicy: Forbid  # Prevent overlapping runs
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 1
@@ -18,7 +16,6 @@ spec:
       labels:
         app: jira-issue-fetcher-todo-sustaining
         component: job
-        billing-bucket: sustaining
     spec:
       backoffLimit: 2
       activeDeadlineSeconds: 240  # 4 minutes max runtime (cron is */5, must not overlap)
@@ -40,6 +37,8 @@ spec:
             envFrom:
             - configMapRef:
                 name: endpoints-env
+            - configMapRef:
+                name: temporal-triage-env
             - configMapRef:
                 name: jira-env
             - secretRef:
@@ -64,6 +63,9 @@ spec:
                 drop:
                 - ALL
             volumeMounts:
+            - name: temporal-tls
+              mountPath: /etc/temporal-tls
+              readOnly: true
             - mountPath: /etc/pki/service-ca
               name: service-ca
               readOnly: true
@@ -75,6 +77,13 @@ spec:
           schedulerName: default-scheduler
           terminationGracePeriodSeconds: 30
           volumes:
+          - name: temporal-tls
+            secret:
+              secretName: temporal-mtls  # pragma: allowlist secret
+              items:
+                - {key: ca.crt, path: ca.crt}
+                - {key: client.crt, path: client.crt}
+                - {key: client.key, path: client.key}
           - name: service-ca
             configMap:
               name: service-ca-bundle

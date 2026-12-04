@@ -6,9 +6,7 @@ metadata:
     app: jira-issue-fetcher-sustaining
     component: scheduler
 spec:
-  # Every 15 minutes — tops up triage_queue_sustaining toward
-  # QUEUE_DEPTH_THRESHOLD. Suspended until routing is enabled; flip to false
-  # together with scaling up the sustaining agent deployments.
+  # Every 15 minutes, submit up to MAX_ISSUES eligible requests.
   schedule: "*/15 * * * *"
   concurrencyPolicy: Forbid  # Prevent overlapping runs
   successfulJobsHistoryLimit: 1
@@ -19,9 +17,13 @@ spec:
       labels:
         app: jira-issue-fetcher-sustaining
         component: job
-        billing-bucket: sustaining
     spec:
       backoffLimit: 2
+      # 10 minutes max runtime — a runaway-job safety net, not overlap
+      # prevention (concurrencyPolicy: Forbid already handles that). Must
+      # comfortably exceed _make_request_with_retries' worst case (4 attempts
+      # x 90s timeout plus backoff, ~6 minutes) so a genuinely slow Jira call
+      # can finish or fail on its own instead of being killed mid-retry.
       activeDeadlineSeconds: 600
       template:
         metadata:
@@ -34,15 +36,15 @@ spec:
           containers:
           - name: jira-issue-fetcher-env
             image: 'jira-issue-fetcher:prod'
-            imagePullPolicy: IfNotPresent
+            imagePullPolicy: Always
             env:
-            # Deployment-scoped bucket: this fetcher feeds the sustaining
-            # queue family and reads sustaining queue depths only.
             - name: SUSTAINING
               value: "true"
             envFrom:
             - configMapRef:
                 name: endpoints-env
+            - configMapRef:
+                name: temporal-triage-env
             - configMapRef:
                 name: jira-env
             - secretRef:
@@ -67,6 +69,9 @@ spec:
                 drop:
                 - ALL
             volumeMounts:
+            - name: temporal-tls
+              mountPath: /etc/temporal-tls
+              readOnly: true
             - mountPath: /etc/pki/service-ca
               name: service-ca
               readOnly: true
@@ -78,6 +83,13 @@ spec:
           schedulerName: default-scheduler
           terminationGracePeriodSeconds: 30
           volumes:
+          - name: temporal-tls
+            secret:
+              secretName: temporal-mtls  # pragma: allowlist secret
+              items:
+                - {key: ca.crt, path: ca.crt}
+                - {key: client.crt, path: client.crt}
+                - {key: client.key, path: client.key}
           - name: service-ca
             configMap:
               name: service-ca-bundle

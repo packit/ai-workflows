@@ -18,6 +18,8 @@ spec:
                   - ymir-temporal-triage
                   - jira-issue-fetcher
                   - jira-issue-fetcher-todo
+                  - jira-issue-fetcher-sustaining
+                  - jira-issue-fetcher-todo-sustaining
                   - sweep-dependency
                   - sweep-no-patch
                   - sweep-pr-pending

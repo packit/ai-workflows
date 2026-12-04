@@ -26,6 +26,7 @@ async def test_submit_uses_requested_triage_policy(user_triggered, triggered_by,
     async def submit(connection, intent, *, wait, retain_result):
         assert connection is client and wait and retain_result
         assert intent.triggered_by == triggered_by
+        assert intent.bucket == "sustaining"
         assert intent.retry_label == (JiraLabels.TRIAGE_ERRORED.value if retry_errored else None)
         return "accepted"
 
@@ -43,6 +44,7 @@ async def test_submit_uses_requested_triage_policy(user_triggered, triggered_by,
             triage_only=False,
             wait=True,
             retry_errored=retry_errored,
+            bucket="sustaining",
         )
     )
 

@@ -31,9 +31,15 @@ import backoff
 import redis.asyncio as redis
 import requests
 
-from ymir.agents.triage.client import TriageIntent, connect_triage_ingress, submit_triage_intent
+from ymir.agents.triage.client import TriageBucket, TriageIntent, connect_triage_ingress, submit_triage_intent
 from ymir.common.base_utils import fix_await, get_jira_auth_headers, redis_client
-from ymir.common.constants import JIRA_SEARCH_PATH, JiraLabels, RedisQueues
+from ymir.common.constants import (
+    JIRA_SEARCH_PATH,
+    JiraLabels,
+    RedisQueues,
+    is_sustaining_deployment,
+    is_sustaining_issue,
+)
 from ymir.common.issue_lock import WORKFLOW_LOCK_PREFIXES
 from ymir.common.logging_setup import configure_logging
 from ymir.common.merge_queue import SubmitResult, submit_merge_job
@@ -509,43 +515,7 @@ class JiraIssueFetcher:
                             if queue_name in RedisQueues.input_queues():
                                 task = Task.model_validate_json(item)
                                 if task.metadata:
-                                    match queue_name:
-                                        case (
-                                            RedisQueues.REBASE_QUEUE_C9S.value
-                                            | RedisQueues.REBASE_QUEUE_C10S.value
-                                            | RedisQueues.BACKPORT_QUEUE_C9S.value
-                                            | RedisQueues.BACKPORT_QUEUE_C10S.value
-                                            | RedisQueues.REBUILD_QUEUE_C9S.value
-                                            | RedisQueues.REBUILD_QUEUE_C10S.value
-                                            | RedisQueues.REBASE_QUEUE_C9S_TODO.value
-                                            | RedisQueues.REBASE_QUEUE_C10S_TODO.value
-                                            | RedisQueues.BACKPORT_QUEUE_C9S_TODO.value
-                                            | RedisQueues.BACKPORT_QUEUE_C10S_TODO.value
-                                            | RedisQueues.REBUILD_QUEUE_C9S_TODO.value
-                                            | RedisQueues.REBUILD_QUEUE_C10S_TODO.value
-                                            | RedisQueues.REBASE_QUEUE_C9S_SUSTAINING.value
-                                            | RedisQueues.REBASE_QUEUE_C10S_SUSTAINING.value
-                                            | RedisQueues.BACKPORT_QUEUE_C9S_SUSTAINING.value
-                                            | RedisQueues.BACKPORT_QUEUE_C10S_SUSTAINING.value
-                                            | RedisQueues.REBUILD_QUEUE_C9S_SUSTAINING.value
-                                            | RedisQueues.REBUILD_QUEUE_C10S_SUSTAINING.value
-                                            | RedisQueues.REBASE_QUEUE_C9S_SUSTAINING_TODO.value
-                                            | RedisQueues.REBASE_QUEUE_C10S_SUSTAINING_TODO.value
-                                            | RedisQueues.BACKPORT_QUEUE_C9S_SUSTAINING_TODO.value
-                                            | RedisQueues.BACKPORT_QUEUE_C10S_SUSTAINING_TODO.value
-                                            | RedisQueues.REBUILD_QUEUE_C9S_SUSTAINING_TODO.value
-                                            | RedisQueues.REBUILD_QUEUE_C10S_SUSTAINING_TODO.value
-                                            | RedisQueues.CLARIFICATION_NEEDED_QUEUE.value
-                                            | RedisQueues.BACKPORT_QUEUE.value
-                                            | RedisQueues.REBASE_QUEUE.value
-                                            | RedisQueues.REPRODUCER_QUEUE.value
-                                            | RedisQueues.REPRODUCER_QUEUE_TODO.value
-                                        ):
-                                            issue_key = _issue_key_from_metadata(
-                                                task.metadata.get("jira_issue")
-                                            )
-                                        case _:
-                                            continue
+                                    issue_key = _issue_key_from_metadata(task.metadata.get("jira_issue"))
 
                             # For result/data queues, parse the data directly
                             else:
@@ -690,6 +660,11 @@ class JiraIssueFetcher:
     def _temporal_intent(self, issue: dict[str, Any]) -> TriageIntent | None:
         key = issue["key"]
         fields = issue.get("fields") or {}
+        sustaining = is_sustaining_issue(fields.get("labels"))
+        if sustaining != is_sustaining_deployment():
+            logger.info("Skipping %s due to sustaining bucket mismatch", key)
+            return None
+        bucket = TriageBucket.SUSTAINING if sustaining else TriageBucket.STANDARD
         labels = [label for label in fields.get("labels", []) if label.startswith("ymir_")]
         triggers = {}
         unauthorized = []
@@ -715,6 +690,7 @@ class JiraIssueFetcher:
                 dry_run=self.dry_run,
                 triage_only=JiraLabels.TODO.value not in triggers,
                 triggers=triggers,
+                bucket=bucket,
             )
 
         if {JiraLabels.TODO.value, JiraLabels.TODO_TRIAGE.value}.intersection(labels):
@@ -732,10 +708,15 @@ class JiraIssueFetcher:
                 dry_run=self.dry_run,
                 triage_only=JiraLabels.TRIAGE_ONLY.value in labels,
                 retry_label=stale or retry,
+                bucket=bucket,
             )
         if not labels:
             return TriageIntent(
-                key, f"discovery:{fields.get('updated', 'initial')}", "discovery", dry_run=self.dry_run
+                key,
+                f"discovery:{fields.get('updated', 'initial')}",
+                "discovery",
+                dry_run=self.dry_run,
+                bucket=bucket,
             )
         return None
 
@@ -774,6 +755,8 @@ class JiraIssueFetcher:
                 continue
             fields = issue.get("fields", {})
             labels = fields.get("labels", [])
+            if is_sustaining_issue(labels) != is_sustaining_deployment():
+                continue
 
             is_base = JiraLabels.CONSOLIDATE_BASE.value in labels
             is_next = JiraLabels.CONSOLIDATE_NEXT.value in labels

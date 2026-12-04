@@ -516,19 +516,17 @@ async def _run_request(
     if skipped:
         return TriagePublicationResult(None, [], inputs.dry_run, skipped)
 
+    triage_only_requested = analysis.triage_only_requested or (
+        not analysis.user_triggered and JiraLabels.TRIAGE_ONLY.value in inputs.labels
+    )
     result = await workflow.execute_child_workflow(
         TriageAnalysisWorkflow.run,
         replace(
             analysis,
             defer_rebuild_check=not inputs.dry_run
-            and not analysis.triage_only_requested
-            and (analysis.user_triggered or analysis.follow_up_requested)
-            and (analysis.user_triggered or JiraLabels.TRIAGE_ONLY.value not in inputs.labels),
-            follow_up_requested=not analysis.triage_only_requested
-            if analysis.user_triggered
-            else analysis.follow_up_requested,
-            triage_only_requested=analysis.triage_only_requested
-            or (not analysis.user_triggered and JiraLabels.TRIAGE_ONLY.value in inputs.labels),
+            and analysis.follow_up_requested
+            and not triage_only_requested,
+            triage_only_requested=triage_only_requested,
         ),
         id=f"{info.workflow_id}/analysis/{execution_id}",
         task_queue=task_queue,

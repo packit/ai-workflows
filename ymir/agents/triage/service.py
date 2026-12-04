@@ -20,7 +20,7 @@ from ymir.agents.triage.worker import create_triage_control_worker
 def _openshift_pod_limit() -> int:
     setting = "YMIR_TRIAGE_MAX_ACTIVE_PODS"
     try:
-        limit = int(os.getenv(setting, "2"))
+        limit = int(os.getenv(setting, "6"))
     except ValueError as error:
         raise ValueError(f"{setting} must be a positive integer") from error
     if limit <= 0:

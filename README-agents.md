@@ -563,7 +563,7 @@ container requests 512 MiB with a 1 GiB limit, and the privileged gateway
 requests 1 GiB with a 2 GiB limit. Model-directed local tools use the shared
 workspace through the loopback-only tools service. The worker alone mounts the
 Temporal mTLS client key.
-The OpenShift controller admits up to two active triage pods in its namespace
+The OpenShift controller admits up to six active triage pods in its namespace
 by default. Set `YMIR_TRIAGE_MAX_ACTIVE_PODS` to a positive integer in the
 `temporal-triage-env` ConfigMap and restart the controller to change the cap.
 Production and staging also share the cluster's quota for pods with an active

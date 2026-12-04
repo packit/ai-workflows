@@ -85,6 +85,7 @@ from ymir.common.base_utils import (
     is_cs_branch,
     redis_client,
     run_task_loop,
+    verify_no_sa_token,
 )
 from ymir.common.constants import JiraLabels, RedisQueues
 from ymir.common.cve import extract_cve_ids
@@ -2168,6 +2169,8 @@ def _parse_upstream_patches(upstream_patches_raw: str) -> list[str]:
 
 
 async def main() -> None:
+    verify_no_sa_token()
+
     init_sentry()
 
     configure_logging(level=logging.INFO, buffer_size=int(os.getenv("LOG_BUFFER_SIZE", 0)))

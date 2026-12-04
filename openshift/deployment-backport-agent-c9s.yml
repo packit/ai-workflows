@@ -20,6 +20,7 @@ spec:
         app: backport-agent-c9s
         deployment: backport-agent-c9s
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - python

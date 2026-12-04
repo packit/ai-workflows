@@ -8,6 +8,7 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +22,29 @@ logger = logging.getLogger(__name__)
 task_loop_logger = logging.getLogger("agent.task_loop")
 
 T = TypeVar("T")
+
+SA_TOKEN_PATH = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+"""Where Kubernetes projects the automounted ServiceAccount token into a pod."""
+
+
+def verify_no_sa_token(token_path: Path = SA_TOKEN_PATH) -> None:
+    """Fail fast when a ServiceAccount token is mounted despite the manifests.
+
+    The agent pods run model-driven code over untrusted content, so their
+    Deployments set ``automountServiceAccountToken: false``. This startup
+    check is a runtime backstop against manifest or RBAC drift handing
+    such a pod an in-cluster identity anyway.
+    """
+    if token_path.exists():
+        print(
+            f"ERROR: an automounted ServiceAccount token is present at {token_path}\n"
+            "This process runs model-driven code over untrusted content and must\n"
+            "not hold a Kubernetes cluster identity. Fix the Deployment's\n"
+            "automountServiceAccountToken (set it to false) or investigate how\n"
+            "this pod ended up with a token.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 async def fix_await(v: T | Awaitable[T]) -> T:

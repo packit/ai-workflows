@@ -25,6 +25,7 @@ from ymir.agents.utils import (
     render_template,
     run_tool,
 )
+from ymir.common.base_utils import verify_no_sa_token
 from ymir.common.logging_setup import configure_logging, get_trajectory_writeable
 from ymir.tools.unprivileged.greenwave import FetchGreenWaveTool, FetchTestingFarmResultsTool
 
@@ -376,6 +377,8 @@ async def _flag_attention(
 
 
 async def main() -> None:
+    verify_no_sa_token()
+
     configure_logging(level=logging.INFO)
 
     span_processor = setup_observability(os.environ["COLLECTOR_ENDPOINT"])

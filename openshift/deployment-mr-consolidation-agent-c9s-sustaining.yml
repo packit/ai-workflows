@@ -18,6 +18,7 @@ spec:
         deployment: mr-consolidation-agent-c9s-sustaining
         billing-bucket: sustaining
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - python

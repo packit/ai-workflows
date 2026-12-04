@@ -48,7 +48,13 @@ from ymir.agents.utils import (
     resolve_chat_model_override,
     run_tool,
 )
-from ymir.common.base_utils import fix_await, install_shutdown_handler, redis_client, run_task_loop
+from ymir.common.base_utils import (
+    fix_await,
+    install_shutdown_handler,
+    redis_client,
+    run_task_loop,
+    verify_no_sa_token,
+)
 from ymir.common.brew import (
     InvalidDependencyDataError,
     PermanentValidationError,
@@ -3011,6 +3017,8 @@ async def label_postponed_issues(jira_issue: str, output: OutputSchema, dry_run:
 
 
 async def main() -> None:
+    verify_no_sa_token()
+
     init_sentry()
 
     configure_logging(level=logging.INFO, buffer_size=int(os.getenv("LOG_BUFFER_SIZE", 0)))

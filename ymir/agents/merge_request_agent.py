@@ -32,6 +32,7 @@ from ymir.agents.utils import (
     mcp_tools,
     render_template,
 )
+from ymir.common.base_utils import verify_no_sa_token
 from ymir.common.logging_setup import configure_logging, get_trajectory_writeable
 from ymir.common.models import (
     BuildInputSchema,
@@ -440,6 +441,8 @@ async def run_workflow(
 
 
 async def main() -> None:
+    verify_no_sa_token()
+
     configure_logging(level=logging.INFO)
 
     span_processor = setup_observability(os.environ["COLLECTOR_ENDPOINT"])

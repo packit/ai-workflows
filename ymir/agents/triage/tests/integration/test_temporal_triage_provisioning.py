@@ -319,7 +319,7 @@ async def test_in_cluster_provisioner_deletes_only_the_observed_pod_uid():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("configured_limit", "limit"), [(None, 2), ("4", 4)])
+@pytest.mark.parametrize(("configured_limit", "limit"), [(None, 6), ("4", 4)])
 async def test_openshift_provisioner_waits_for_a_live_pod_slot(monkeypatch, configured_limit, limit):
     class API:
         def __init__(self):

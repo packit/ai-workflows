@@ -33,7 +33,6 @@ from ymir.agents.rebase_consolidation import (
     add_jira_tickets_to_latest_changelog_entry,
     changelog_entry_headers,
     has_new_latest_changelog_entry,
-    is_sibling_link_stale,
     uses_autochangelog,
 )
 from ymir.agents.title_agent import create_title_agent
@@ -266,16 +265,6 @@ async def post_failure_comments_to_consolidated_siblings(
             logger.warning(f"Failed to post failure comment to {consolidated.issue_key}: {e}")
 
     await asyncio.gather(*[post_with_error_handling(c) for c in unique_siblings])
-
-
-class SiblingCheckUnavailable(RuntimeError):
-    """The sibling marker names a primary that cannot be read right now.
-
-    Raised from the sibling check on automatic runs so the task reaches the
-    regular retry path instead of completing as a skip: triage dispatched
-    this rebase deliberately, and a transient Jira outage must not
-    permanently park it.
-    """
 
 
 async def run_workflow(
@@ -758,10 +747,7 @@ async def main() -> None:
                 dry_run=dry_run,
                 max_build_attempts=max_build_attempts,
             )
-            if state.rebase_result is None:
-                logger.info("Direct run exited early (sibling skip), nothing to report")
-            else:
-                logger.info(f"Direct run completed: {state.rebase_result.model_dump_json(indent=4)}")
+            logger.info(f"Direct run completed: {state.rebase_result.model_dump_json(indent=4)}")
             return
 
     logger.info("Starting rebase agent in queue mode")
@@ -930,14 +916,6 @@ async def main() -> None:
                         dry_run=dry_run,
                         max_build_attempts=max_build_attempts,
                     )
-                    if state.rebase_result is None:
-                        # Early workflow exit (e.g. sibling skip): nothing was
-                        # processed here, so complete the task without error.
-                        logger.info(
-                            f"Rebase workflow exited early for {rebase_data.jira_issue} "
-                            "(sibling skip); treating task as completed"
-                        )
-                        return None
                     logger.info(
                         f"Rebase processing completed for {rebase_data.jira_issue}, "
                         f"success: {state.rebase_result.success}"

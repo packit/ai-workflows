@@ -174,14 +174,12 @@ These labels are applied to GitLab merge requests (not Jira issues):
 | `completed_backport_list` | Output | Backport success | `ymir_backported` | Active |
 | `completed_reproducer_list` | Output | Reproducer success/failure (non-retry) | `ymir_reproducer_*` | Active |
 
-**Sustaining bucket.** Deployments running with `SUSTAINING=true` (the
-sustaining Jotnar pool) use a parallel family of the input queues —
-`triage_queue_sustaining`, `{rebase,backport,rebuild}_queue_{c9s,c10s}_sustaining`
-and their `_todo` priority twins, plus the `triage_queue_delayed_sustaining`
-ZSET for delayed retries — with the same triggers, labels and transitions. The bucket is a property of the deployment and of the queue the
-task came from, not of the issue: the fetcher routes sustaining issues into
-these lists, the sustaining agents consume them, and retries replay onto the
-source queue.
+**Sustaining bucket.** The `sustaining` Jira label determines the triage bucket
+at intake. The shared Temporal controller keeps the bucket throughout triage
+and package coordination. Sustaining fixes use
+`{rebase,backport,rebuild}_queue_{c9s,c10s}_sustaining` and their `_todo`
+priority twins. The workers consuming these queues run with
+`SUSTAINING=true`, and downstream retries return to the source queue.
 
 ## Deduplication Logic
 

@@ -319,12 +319,6 @@ apply cronjob-jira-issue-fetcher-todo.yml
 apply cronjob-jira-issue-fetcher-sustaining.yml
 apply cronjob-jira-issue-fetcher-todo-sustaining.yml
 
-# Sustaining fetchers (CronJobs stay suspended until routing is enabled).
-apply configmap-jira-issue-fetcher-filter-env-sustaining.yml
-apply configmap-jira-issue-fetcher-todo-env-sustaining.yml
-apply cronjob-jira-issue-fetcher-sustaining.yml
-apply cronjob-jira-issue-fetcher-todo-sustaining.yml
-
 # MR Cleanup
 apply imagestream-mr-cleanup.yml
 import_image mr-cleanup

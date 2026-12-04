@@ -743,23 +743,17 @@ function renderTraceMeta(meta, spans) {
   const first = spans[0];
   meta.appendChild(el('span', {}, 'started: ' + fmtTime(first.start_time)));
   meta.appendChild(el('span', {}, 'spans: ' + spans.length));
-  const workstream = spans
+  const workstreams = new Set(spans
     .map(s => getVal((s.attributes || {})['workstream.name']))
-    .find(v => typeof v === 'string' && v);
-  if (workstream) meta.appendChild(el('span', {}, 'workstream: ' + workstream));
+    .filter(v => typeof v === 'string' && v));
+  if (workstreams.size === 1) meta.appendChild(el('span', {}, 'workstream: ' + [...workstreams][0]));
   const errors = spans.filter(s => s.status_code === 2).length;
   if (errors > 0) meta.appendChild(el('span', {className: 'error-count'}, 'errors: ' + errors));
   const llmStats = aggregateLlmStats(spans);
   if (llmStats.calls > 0) {
     meta.appendChild(el('span', {}, 'LLM calls: ' + llmStats.calls));
-    let tokenSummary = 'tokens: ' + fmtTokens(llmStats.promptTokens) + ' in';
-    if (llmStats.cacheRead || llmStats.cacheWrite) {
-      const parts = [];
-      if (llmStats.cacheRead) parts.push(fmtTokens(llmStats.cacheRead) + ' cached');
-      if (llmStats.cacheWrite) parts.push(fmtTokens(llmStats.cacheWrite) + ' new');
-      tokenSummary += ' (' + parts.join(', ') + ')';
-    }
-    tokenSummary += ' / ' + fmtTokens(llmStats.completionTokens) + ' out';
+    const tokenSummary = 'tokens: ' + fmtPromptTokens(llmStats, ' in')
+      + ' / ' + fmtTokens(llmStats.completionTokens) + ' out';
     meta.appendChild(el('span', {}, tokenSummary));
     if (llmStats.models.size > 0) meta.appendChild(el('span', {}, 'model: ' + [...llmStats.models].join(', ')));
   }
@@ -795,21 +789,7 @@ async function renderTraceDetail(container, issue, traceId, prevHash, targetSpan
     const header = el('div', {className: 'trace-detail-header'});
     header.appendChild(el('h1', {}, issue + ' / ' + traceId));
     const meta = el('div', {className: 'trace-detail-meta'});
-    if (state.spans.length > 0) {
-      const first = state.spans[0];
-      meta.appendChild(el('span', {}, 'started: ' + fmtTime(first.start_time)));
-      meta.appendChild(el('span', {}, 'spans: ' + state.spans.length));
-      const errors = state.spans.filter(s => s.status_code === 2).length;
-      if (errors > 0) meta.appendChild(el('span', {className: 'error-count'}, 'errors: ' + errors));
-      const llmStats = aggregateLlmStats(state.spans);
-      if (llmStats.calls > 0) {
-        meta.appendChild(el('span', {}, 'LLM calls: ' + llmStats.calls));
-        const tokenSummary = 'tokens: ' + fmtPromptTokens(llmStats, ' in')
-          + ' / ' + fmtTokens(llmStats.completionTokens) + ' out';
-        meta.appendChild(el('span', {}, tokenSummary));
-        if (llmStats.models.size > 0) meta.appendChild(el('span', {}, 'model: ' + [...llmStats.models].join(', ')));
-      }
-    }
+    renderTraceMeta(meta, state.spans);
     header.appendChild(meta);
     main.appendChild(header);
     const spanList = el('div', {className: 'span-list', id: 'span-list'});
@@ -896,22 +876,7 @@ async function pollNewSpans(issue, traceId) {
     }
 
     const meta = document.querySelector('.trace-detail-meta');
-    if (meta) {
-      meta.innerHTML = '';
-      const first = state.spans[0];
-      if (first) meta.appendChild(el('span', {}, 'started: ' + fmtTime(first.start_time)));
-      meta.appendChild(el('span', {}, 'spans: ' + state.spans.length));
-      const errors = state.spans.filter(s => s.status_code === 2).length;
-      if (errors > 0) meta.appendChild(el('span', {className: 'error-count'}, 'errors: ' + errors));
-      const llmStats = aggregateLlmStats(state.spans);
-      if (llmStats.calls > 0) {
-        meta.appendChild(el('span', {}, 'LLM calls: ' + llmStats.calls));
-        const tokenSummary = 'tokens: ' + fmtPromptTokens(llmStats, ' in')
-          + ' / ' + fmtTokens(llmStats.completionTokens) + ' out';
-        meta.appendChild(el('span', {}, tokenSummary));
-        if (llmStats.models.size > 0) meta.appendChild(el('span', {}, 'model: ' + [...llmStats.models].join(', ')));
-      }
-    }
+    if (meta) renderTraceMeta(meta, state.spans);
 
     maybeAutoScroll();
     if (isTraceComplete(state.spans)) {

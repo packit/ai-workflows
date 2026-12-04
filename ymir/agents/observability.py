@@ -35,11 +35,11 @@ def _workstream() -> str:
 
 
 class AgentSpanProcessor(SpanProcessor):
-    def __init__(self, workstream: str | None = None) -> None:
+    def __init__(self, workstream: str | None = None, *, include_workstream: bool = True) -> None:
         # Fall back to the deployment's own value so a processor constructed
         # without an explicit workstream can never disagree with the resource
         # attribute set in setup_observability().
-        self._workstream = workstream or _workstream()
+        self._workstream = (workstream or _workstream()) if include_workstream else None
         self._agent_by_span: dict[int, str] = {}
         self._lock = threading.Lock()
 
@@ -77,6 +77,8 @@ class AgentSpanProcessor(SpanProcessor):
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
         if span.is_recording():
+            if self._workstream and WORKSTREAM_ATTRIBUTE not in (span.attributes or {}):
+                span.set_attribute(WORKSTREAM_ATTRIBUTE, self._workstream)
             jira_issue = current_jira_issue.get() or get_baggage("jira.issue", context=parent_context)
             if jira_issue:
                 span.set_attribute("jira.issue", jira_issue)
@@ -122,11 +124,11 @@ def _setup_tool_error_logging() -> None:
     Emitter.root().on(re.compile(r"^tool\..+\.error$"), on_tool_error)
 
 
-def setup_observability(endpoint: str) -> AgentSpanProcessor:
-    workstream = _workstream()
-    resource = Resource(attributes={WORKSTREAM_ATTRIBUTE: workstream})
+def setup_observability(endpoint: str, *, include_workstream: bool = True) -> AgentSpanProcessor:
+    workstream = _workstream() if include_workstream else None
+    resource = Resource(attributes={WORKSTREAM_ATTRIBUTE: workstream} if workstream else {})
     tracer_provider = trace_sdk.TracerProvider(resource=resource)
-    processor = AgentSpanProcessor(workstream)
+    processor = AgentSpanProcessor(workstream, include_workstream=include_workstream)
     tracer_provider.add_span_processor(processor)
     tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint)))
     trace_api.set_tracer_provider(tracer_provider)

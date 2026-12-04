@@ -492,10 +492,6 @@ class JiraIssueFetcher:
                 for queue_name in RedisQueues.all_queues()
                 if queue_name
                 not in (
-                    RedisQueues.TRIAGE_QUEUE.value,
-                    RedisQueues.TRIAGE_QUEUE_TODO.value,
-                    RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
-                    RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
                     RedisQueues.REPRODUCER_QUEUE.value,
                     RedisQueues.REPRODUCER_QUEUE_TODO.value,
                 )

@@ -2,7 +2,6 @@ import json
 import re
 
 import pytest
-from beeai_framework.tools import ToolError
 from flexmock import flexmock
 from pydantic import BaseModel
 from pydantic_ai.messages import ModelResponse, RetryPromptPart, TextPart, ToolCallPart
@@ -25,27 +24,11 @@ from ymir.agents.triage.agent import (
     render_prompt,
     validate_triage_output,
 )
-from ymir.common.brew import (
-    BrewBuild,
-    PermanentValidationError,
-    StreamBuildSet,
-    TransientInfrastructureError,
-)
-from ymir.common.build_verification import (
-    BuildReference,
-    VerificationDetails,
-    VerificationOutcome,
-    VerificationReason,
-    VerificationReport,
-    VerificationVerdict,
-)
-from ymir.common.constants import FIXED_IN_BUILD_CUSTOM_FIELD, YMIR_COMMENT_MARKER, JiraLabels
+from ymir.common.constants import YMIR_COMMENT_MARKER, JiraLabels
 from ymir.common.models import (
-    AlreadyFixedData,
     AssessedApplicabilityResult,
     AutoProcessingMode,
     BackportData,
-    ClarificationNeededData,
     ConfidenceAssessment,
     CVEEligibilityResult,
     NotAffectedData,
@@ -590,24 +573,6 @@ async def test_render_prompt_modular_rhel9_has_internal_fix():
 
 
 @pytest.mark.asyncio
-async def test_render_prompt_includes_inherited_dependency_fix_version():
-    """A Y-stream rebuild may accept a tracker for the previous minor's Z-stream."""
-
-    async def _mock_load_rhel_config(*_args, **_kwargs):
-        return {
-            "current_y_streams": {"9": "rhel-9.10"},
-            "current_z_streams": {"9": "rhel-9.9.z"},
-        }
-
-    flexmock(t_agent).should_receive("is_older_zstream").replace_with(_older_zstream_false)
-    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_mock_load_rhel_config)
-
-    prompt = await render_prompt(TriageInputSchema(issue="RHEL-999"), fix_version="rhel-9.10")
-
-    assert "a dependency issue with fixVersion rhel-9.9.z" in prompt
-
-
-@pytest.mark.asyncio
 async def test_determine_target_branch_non_modular_has_no_explicit_namespace():
     data = BackportData(
         package="nginx",
@@ -926,6 +891,10 @@ async def test_prepare_triage_analysis_includes_jira_context_when_available(pref
     async def is_older_zstream(_version):
         return False
 
+    async def load_config():
+        return {}
+
+    flexmock(t_agent).should_receive("load_rhel_config").replace_with(load_config)
     flexmock(t_agent).should_receive("run_tool").replace_with(read_issue).once()
     flexmock(t_agent).should_receive("is_older_zstream").replace_with(is_older_zstream)
 
@@ -1034,890 +1003,6 @@ def test_validate_triage_output_rejects_malformed_answers(text, expected):
         validate_triage_output(text, jira_issue="RHEL-1")
 
 
-def test_validate_triage_output_rejects_model_selected_already_fixed():
-    answer = {
-        "resolution": "already-fixed",
-        "data": {
-            "explanation": "Build foo-1.0-2.el9 already contains the fix.",
-            "package": "foo",
-            "package_nvr": "foo-1.0-2.el9",
-            "package_issue_key": "RHEL-2",
-            "target_version": "1.0",
-        },
-    }
-
-    with pytest.raises(ValueError, match="internal verified outcome"):
-        validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
-
-
-def test_rebase_existing_build_evidence_converts_to_internal_already_fixed():
-    answer = {
-        "resolution": "rebase",
-        "data": {
-            "package": "foo",
-            "version": "1.0",
-            "jira_issue": "RHEL-1",
-            "existing_build_nvr": "foo-1.0-2.el9",
-            "existing_build_issue_key": "RHEL-2",
-        },
-    }
-
-    normalized = validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
-    output = t_agent._convert_rebase_with_existing_build(TriageOutputSchema.model_validate_json(normalized))
-
-    assert output.resolution == Resolution.ALREADY_FIXED
-    assert isinstance(output.data, AlreadyFixedData)
-    assert output.data.package_nvr == "foo-1.0-2.el9"
-    assert output.data.package_issue_key == "RHEL-2"
-    assert output.data.target_version == "1.0"
-
-
-def test_validate_rebase_output_requires_complete_existing_build_evidence():
-    answer = {
-        "resolution": "rebase",
-        "data": {
-            "package": "foo",
-            "version": "1.0",
-            "existing_build_nvr": "foo-1.0-2.el9",
-        },
-    }
-
-    with pytest.raises(ValueError, match="existing_build_nvr and existing_build_issue_key"):
-        validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
-
-
-def _brew_build(nvr: str):
-    from specfile.utils import NEVR
-
-    nevr = NEVR.from_string(nvr)
-    return BrewBuild(
-        {
-            "name": nevr.name,
-            "epoch": int(nevr.epoch),
-            "version": nevr.version,
-            "release": nevr.release,
-            "build_id": 7,
-        }
-    )
-
-
-def _stream_build_set(*, accepted=False, in_progress=False):
-    return StreamBuildSet(
-        branch="rhel-9.8.0",
-        accepted_build_ids=frozenset({7} if accepted else set()),
-        in_progress_build_ids=frozenset({7} if in_progress else set()),
-        accepted_tags=("rhel-9.8.0-z-pending",) if accepted else (),
-        in_progress_tags=("rhel-9.8.0-candidate", "rhel-9.8.0-gate") if in_progress else (),
-    )
-
-
-async def _accepted_stream(*_args, **_kwargs):
-    return _stream_build_set(accepted=True)
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_missing_issue_reference():
-    """A valid build without the completed issue reference cannot be substantiated."""
-
-    async def _resolve(nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-    # The Jira lookup must never run: there is no issue to check.
-    flexmock(t_agent).should_receive("run_tool").never()
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-
-    assert result is not None
-    findings, _additional = result
-    assert "without the completed issue reference" in findings
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_prefers_accepted_over_candidate_membership():
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    async def _accepted_and_candidate(*_args, **_kwargs):
-        return _stream_build_set(accepted=True, in_progress=True)
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_and_candidate)
-    flexmock(t_agent).should_receive("run_tool").never()
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-
-    assert "without the completed issue reference" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_accepts_matching_build():
-    """A build that resolves in Brew, matches the package and stream passes verification."""
-
-    async def _resolve(nvr):
-        assert nvr == "foo-1.0-2.el9_8"
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    async def _run_tool(name, **kwargs):
-        assert name == "get_jira_details"
-        return {
-            "fields": {
-                "status": {"name": "Closed"},
-                "resolution": {"name": "Done-Errata"},
-                FIXED_IN_BUILD_CUSTOM_FIELD: "foo-1.0-2.el9_8",
-            }
-        }
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(_run_tool)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key="RHEL-2",
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_missing_build():
-    """A non-empty NVR that Brew cannot resolve must not publish already-fixed."""
-
-    async def _resolve(_nvr):
-        return None
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "could not be found in Brew" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_wrong_package():
-    """A build for a different package cannot prove this package already ships the fix."""
-
-    async def _resolve(_nvr):
-        return _brew_build("bar-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="bar-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "is for package" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_older_epoch_build():
-    """An Epoch >= 1 build older than the target must not bypass the version floor."""
-
-    async def _resolve(_nvr):
-        return BrewBuild({"name": "foo", "epoch": 1, "version": "1.0", "release": "2.el9_8", "build_id": 7})
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="1:foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="2.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "older than the rebase target" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_accepts_low_release_at_target_version():
-    """A build at the target version with a release sorting below 1 is still at the target."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-2.0-0.1.rc1.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-2.0-0.1.rc1.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="2.0",
-        available_tools=[],
-    )
-    # No "older than the rebase target" rejection: the version matches the target.
-    assert result is None or "older than the rebase target" not in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_older_build():
-    """A completed build older than the rebase target cannot contain the fix."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="2.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "older than the rebase target" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_accepts_newer_build():
-    """A build at or above the rebase target passes the version floor (1.10 > 1.9)."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.10-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    async def _run_tool(name, **kwargs):
-        return {
-            "fields": {
-                "status": {"name": "Closed"},
-                "resolution": {"name": "Done-Errata"},
-                FIXED_IN_BUILD_CUSTOM_FIELD: "foo-1.10-2.el9_8",
-            }
-        }
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(_run_tool)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.10-2.el9_8",
-        package_issue_key="RHEL-2",
-        fix_version="rhel-9.8.z",
-        target_version="1.9",
-        available_tools=[],
-    )
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_missing_fix_version():
-    """Without a fix version the release stream cannot be verified at all."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "without a fix version" in result[0]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error",
-    [
-        # Gateway-propagated error: the original exception string rides in the
-        # error context.
-        t_agent.ToolError(
-            "Error executing tool get_jira_details: Failed to get details about issue RHEL-2",
-            context={"additional_context": {"exception": "ClientResponseError: 404, message='Not Found'"}},
-        ),
-        # In-process tool: the original aiohttp exception is chained.
-        t_agent.ToolError(
-            "Failed to get details about issue RHEL-2",
-            cause=type("ClientResponseError", (Exception,), {"status": 410})("gone"),
-        ),
-    ],
-    ids=["gateway-context", "chained-cause"],
-)
-async def test_verify_already_fixed_build_rejects_inaccessible_issue(error):
-    """A nonexistent or forbidden issue key clarifies instead of retrying."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    async def _run_tool(name, **kwargs):
-        raise error
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(_run_tool)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key="RHEL-2",
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "could not be found or accessed" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_translates_jira_outage():
-    """A Jira outage during the issue lookup retries with backoff, not fast-fail."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    async def _run_tool(name, **kwargs):
-        raise ConnectionError("jira gateway down")
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(_run_tool)
-
-    with pytest.raises(t_agent.TransientInfrastructureError, match="jira gateway down"):
-        await t_agent.verify_already_fixed_build(
-            package="foo",
-            package_nvr="foo-1.0-2.el9_8",
-            package_issue_key="RHEL-2",
-            fix_version="rhel-9.8.z",
-            target_version="1.0",
-            available_tools=[],
-        )
-
-
-def test_validate_triage_output_rejects_direct_already_fixed_without_target_version():
-    answer = {
-        "resolution": "already-fixed",
-        "data": {
-            "explanation": "Build foo-1.0-2.el9 already contains the fix.",
-            "package": "foo",
-            "package_nvr": "foo-1.0-2.el9",
-            "package_issue_key": "RHEL-2",
-        },
-    }
-
-    with pytest.raises(ValueError, match="internal verified outcome"):
-        validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_retries_ticket_prefetch_outage(monkeypatch, tmp_path):
-    """A Jira outage during the ticket re-fetch retries with backoff."""
-
-    async def run_verification(workflow, state):
-        state.ticket_fix_version = None
-        state.downstream_component = None
-        state.triage_result = t_agent.OutputSchema(
-            resolution=t_agent.Resolution.ALREADY_FIXED,
-            data=AlreadyFixedData(
-                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
-                jira_issue=state.jira_issue,
-                package="foo",
-                package_nvr="foo-1.0-2.el9_8",
-                package_issue_key="RHEL-2",
-                target_version="1.0",
-                fix_version="rhel-9.8.z",
-            ),
-        )
-        with pytest.raises(t_agent.TransientInfrastructureError, match="jira gateway down"):
-            await workflow.steps["verify_already_fixed"].handler(state)
-        return flexmock(state=state)
-
-    @asynccontextmanager
-    async def tools(*args, **kwargs):
-        yield []
-
-    async def details(name, **kwargs):
-        raise ConnectionError("jira gateway down")
-
-    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
-    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
-    flexmock(t_agent).should_receive("run_tool").replace_with(details)
-    flexmock(t_agent).should_receive("verify_already_fixed_build").never()
-    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
-    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
-
-    await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("model_fix_version", ["RHEL-9.8.Z", "rhel-9.8.0.z"])
-async def test_verify_already_fixed_accepts_equivalent_fix_version(monkeypatch, tmp_path, model_fix_version):
-
-    async def run_verification(workflow, state):
-        state.ticket_fix_version = "rhel-9.8.z"
-        state.downstream_component = "foo"
-        state.triage_result = t_agent.OutputSchema(
-            resolution=t_agent.Resolution.ALREADY_FIXED,
-            data=AlreadyFixedData(
-                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
-                jira_issue=state.jira_issue,
-                package="foo",
-                package_nvr="foo-1.0-2.el9_8",
-                package_issue_key="RHEL-2",
-                target_version="1.0",
-                fix_version=model_fix_version,
-            ),
-        )
-        next_step = await workflow.steps["verify_already_fixed"].handler(state)
-        assert next_step == "comment_in_jira"
-        return flexmock(state=state)
-
-    @asynccontextmanager
-    async def tools(*args, **kwargs):
-        yield []
-
-    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
-    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
-
-    async def _config():
-        return {}
-
-    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_config)
-    flexmock(t_agent).should_receive("normalize_fix_version").replace_with(lambda version, _config: version)
-
-    # The case-only difference must not block the verification.
-    async def _verify(**kwargs):
-        return None
-
-    flexmock(t_agent).should_receive("verify_already_fixed_build").replace_with(_verify).once()
-    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
-    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
-
-    state = await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
-
-    assert state.triage_result.resolution == t_agent.Resolution.ALREADY_FIXED
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_rejects_model_ticket_fix_version_mismatch(monkeypatch, tmp_path):
-    """A model fix version that disagrees with the ticket is clarified, not trusted."""
-
-    async def run_verification(workflow, state):
-        state.ticket_fix_version = "rhel-9.9.z"
-        state.downstream_component = None
-        state.triage_result = t_agent.OutputSchema(
-            resolution=t_agent.Resolution.ALREADY_FIXED,
-            data=AlreadyFixedData(
-                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
-                jira_issue=state.jira_issue,
-                package="foo",
-                package_nvr="foo-1.0-2.el9_8",
-                package_issue_key="RHEL-2",
-                target_version="1.0",
-                fix_version="rhel-9.8.z",
-            ),
-        )
-        next_step = await workflow.steps["verify_already_fixed"].handler(state)
-        assert next_step == "comment_in_jira"
-        return flexmock(state=state)
-
-    @asynccontextmanager
-    async def tools(*args, **kwargs):
-        yield []
-
-    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
-    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
-
-    async def details(name, **kwargs):
-        # The re-fetch (downstream_component is unset on the state) returns the
-        # ticket's own fields, consistent with the state's fix version.
-        assert name == "get_jira_details"
-        return {
-            "fields": {
-                "fixVersions": [{"name": "rhel-9.9.z"}],
-                t_agent.DOWNSTREAM_COMPONENT_CUSTOM_FIELD: "foo",
-            }
-        }
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(details)
-
-    async def _config():
-        return {}
-
-    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_config)
-    flexmock(t_agent).should_receive("normalize_fix_version").replace_with(lambda version, _config: version)
-    # The build verification must never run on inconsistent input.
-    flexmock(t_agent).should_receive("verify_already_fixed_build").never()
-    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
-    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
-
-    state = await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
-
-    assert state.triage_result.resolution == t_agent.Resolution.CLARIFICATION_NEEDED
-    assert "but this ticket's fix version is rhel-9.9.z" in state.triage_result.data.findings
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_rejects_model_package_mismatch(monkeypatch, tmp_path):
-    """A model package that disagrees with the ticket's component is clarified."""
-
-    async def run_verification(workflow, state):
-        state.ticket_fix_version = None
-        state.downstream_component = "bar"
-        state.triage_result = t_agent.OutputSchema(
-            resolution=t_agent.Resolution.ALREADY_FIXED,
-            data=AlreadyFixedData(
-                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
-                jira_issue=state.jira_issue,
-                package="foo",
-                package_nvr="foo-1.0-2.el9_8",
-                package_issue_key="RHEL-2",
-                target_version="1.0",
-                fix_version="rhel-9.8.z",
-            ),
-        )
-        next_step = await workflow.steps["verify_already_fixed"].handler(state)
-        assert next_step == "comment_in_jira"
-        return flexmock(state=state)
-
-    @asynccontextmanager
-    async def tools(*args, **kwargs):
-        yield []
-
-    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
-    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
-
-    async def details(name, **kwargs):
-        # The re-fetch (ticket_fix_version is unset on the state) returns a fix
-        # version matching the model's claim, so only the package mismatches.
-        assert name == "get_jira_details"
-        return {
-            "fields": {
-                "fixVersions": [{"name": "rhel-9.8.z"}],
-                t_agent.DOWNSTREAM_COMPONENT_CUSTOM_FIELD: "bar",
-            }
-        }
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(details)
-
-    async def _config():
-        return {}
-
-    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_config)
-    flexmock(t_agent).should_receive("normalize_fix_version").replace_with(lambda version, _config: version)
-    flexmock(t_agent).should_receive("verify_already_fixed_build").never()
-    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
-    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
-
-    state = await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
-
-    assert state.triage_result.resolution == t_agent.Resolution.CLARIFICATION_NEEDED
-    assert "Downstream Component" in state.triage_result.data.findings
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_build_not_tagged_in_stream():
-    """Tag membership is authoritative: an untagged build is not in the stream."""
-
-    async def _resolve(_nvr):
-        return BrewBuild({"name": "foo", "epoch": 0, "version": "1.0", "release": "2.el9_8", "build_id": 7})
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    async def _empty_stream(*_args, **_kwargs):
-        return _stream_build_set()
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_empty_stream)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "not visible through the accepted tags of the rhel-9.8.z stream" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_fix_in_progress():
-    """A build only in candidate/gate tags is a fix in progress, not shipped."""
-
-    async def _resolve(_nvr):
-        return BrewBuild({"name": "foo", "epoch": 0, "version": "1.0", "release": "2.el9_8", "build_id": 7})
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    async def _in_progress_stream(*_args, **_kwargs):
-        return _stream_build_set(in_progress=True)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_in_progress_stream)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "fix is still in progress" in result[0]
-    assert "rhel-9.8.0-candidate" in result[0]
-    assert "wait for the build" in result[1]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_unverifiable_stream():
-    """A permanent stream metadata problem must reject the build."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    async def _unavailable_stream(*_args, **_kwargs):
-        raise PermanentValidationError("stream tags are unavailable")
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_unavailable_stream)
-    flexmock(t_agent).should_receive("run_tool").never()
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key="RHEL-2",
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "stream tags are unavailable" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_cross_stream_build():
-    """A build carrying no tag of the ticket's stream does not prove it fixed.
-
-    Stream membership is decided by Brew tags: a CentOS Stream / Y-stream
-    build (``.el9``) is not tagged into the z-stream's branch, so it cannot
-    prove a ``rhel-9.8.z`` ticket already fixed.
-    """
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    async def _empty_stream(*_args, **_kwargs):
-        return _stream_build_set()
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_empty_stream)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "not visible through the accepted tags of the rhel-9.8.z stream" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_incomplete_issue():
-    """A referenced issue that is not completed cannot anchor an already-fixed result."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    async def _run_tool(name, **kwargs):
-        return {
-            "fields": {
-                "status": {"name": "In Progress"},
-                "resolution": None,
-                FIXED_IN_BUILD_CUSTOM_FIELD: "foo-1.0-2.el9_8",
-            }
-        }
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(_run_tool)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key="RHEL-2",
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "not completed" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_issue_build_mismatch():
-    """The referenced issue's Fixed in Build must match the already-fixed build."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    async def _run_tool(name, **kwargs):
-        return {
-            "fields": {
-                "status": {"name": "Closed"},
-                "resolution": {"name": "Done"},
-                FIXED_IN_BUILD_CUSTOM_FIELD: "foo-0.9-1.el9_8",
-            }
-        }
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(_run_tool)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key="RHEL-2",
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "does not match" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_non_string_fixed_in_build():
-    """A non-string Fixed in Build value must clarify, not raise."""
-
-    async def _resolve(_nvr):
-        return _brew_build("foo-1.0-2.el9_8")
-
-    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(_resolve)
-
-    flexmock(t_agent).should_receive("get_stream_builds").replace_with(_accepted_stream)
-
-    async def _run_tool(name, **kwargs):
-        return {
-            "fields": {
-                "status": {"name": "Closed"},
-                "resolution": {"name": "Done"},
-                FIXED_IN_BUILD_CUSTOM_FIELD: 12345,
-            }
-        }
-
-    flexmock(t_agent).should_receive("run_tool").replace_with(_run_tool)
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="foo-1.0-2.el9_8",
-        package_issue_key="RHEL-2",
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "does not match" in result[0]
-    assert "12345" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_rejects_malformed_nvr():
-    """A malformed NVR is a permanent data problem that requests clarification."""
-    flexmock(t_agent).should_receive("resolve_brew_build").and_raise(PermanentValidationError("bad nvr"))
-
-    result = await t_agent.verify_already_fixed_build(
-        package="foo",
-        package_nvr="not an nvr",
-        package_issue_key=None,
-        fix_version="rhel-9.8.z",
-        target_version="1.0",
-        available_tools=[],
-    )
-    assert result is not None
-    assert "not a valid Brew NVR" in result[0]
-
-
-@pytest.mark.asyncio
-async def test_verify_already_fixed_build_reraises_transient():
-    """A Brew outage must bubble up so the task retries instead of clarifying."""
-    flexmock(t_agent).should_receive("resolve_brew_build").and_raise(
-        TransientInfrastructureError("Brew down")
-    )
-
-    with pytest.raises(TransientInfrastructureError):
-        await t_agent.verify_already_fixed_build(
-            package="foo",
-            package_nvr="foo-1.0-2.el9_8",
-            package_issue_key=None,
-            fix_version="rhel-9.8.z",
-            target_version="1.0",
-            available_tools=[],
-        )
-
-
-def test_triage_resolution_models_match_shared_schema():
-    from ymir.common.models import _RESOLUTION_DATA_MAP
-
-    assert {
-        resolution: model
-        for resolution, model in _RESOLUTION_DATA_MAP.items()
-        if resolution != Resolution.POSTPONED_Y_STREAM
-    } == t_agent._RESOLUTION_DATA_MODELS
-
-
 def test_validate_triage_output_keeps_resolution_model_despite_extra_keys():
     """A stray `version` must not turn a rebuild answer into RebaseData."""
     answer = {
@@ -1970,3 +1055,211 @@ def test_validate_triage_output_pr_pending_requires_blocker_references():
         TriageOutputSchema.model_validate_json(normalized).data.blocker_references
         == data["blocker_references"]
     )
+
+
+def test_dependency_cve_clarification_routes_to_applicability():
+    from ymir.common.models import ClarificationNeededData
+
+    state = TriageState(jira_issue="RHEL-1")
+    state.cve_eligibility_result = _cve_eligibility(needs_internal_fix=False)
+    state.triage_result = TriageOutputSchema(
+        resolution=Resolution.CLARIFICATION_NEEDED,
+        data=ClarificationNeededData(
+            jira_issue="RHEL-1",
+            findings="Unknown",
+            additional_info_needed="Dependency ticket",
+            package="example",
+            cve_id="CVE-2026-1",
+            dependency_component="golang",
+        ),
+    )
+    assert t_agent.next_after_triage_output(state) == "determine_target_branch"
+    assert t_agent.next_after_triage_target(state) == "check_cve_applicability"
+    state.triage_result.data.dependency_component = None
+    assert t_agent.next_after_triage_output(state) == "comment_in_jira"
+
+
+@pytest.mark.asyncio
+async def test_applicability_skips_when_any_patch_fetch_fails(tmp_path):
+    state = TriageState(jira_issue="RHEL-1", target_branch="c9s")
+    state.triage_result = TriageOutputSchema(
+        resolution=Resolution.BACKPORT,
+        data=BackportData(
+            package="example",
+            jira_issue="RHEL-1",
+            cve_id="CVE-2026-1",
+            patch_urls=["https://example.com/fix.patch"],
+            justification="test",
+        ),
+    )
+
+    async def clone(**kwargs):
+        return tmp_path, tmp_path, True, None
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("unavailable")
+
+    flexmock(agent_tasks).should_receive("clone_and_prep_sources").replace_with(clone)
+    flexmock(t_agent).should_receive("run_tool").replace_with(fail)
+    prepared, step = await t_agent.prepare_cve_applicability(state, [])
+    assert prepared is None
+    assert step == "comment_in_jira"
+    assert state.applicability_check_skipped
+    assert state.applicability_skip_reason == "upstream fix patch could not be fetched"
+
+
+@pytest.mark.asyncio
+async def test_render_prompt_includes_inherited_dependency_version():
+    async def load_config():
+        return {"current_y_streams": {"9": "rhel-9.10"}, "current_z_streams": {"9": "rhel-9.9.z"}}
+
+    flexmock(t_agent).should_receive("is_older_zstream").replace_with(_older_zstream_false)
+    flexmock(t_agent).should_receive("load_rhel_config").replace_with(load_config)
+    prompt = await render_prompt(TriageInputSchema(issue="RHEL-1"), fix_version="rhel-9.10")
+    assert "a dependency issue with fixVersion rhel-9.9.z" in prompt
+
+
+def test_existing_rebase_build_requires_verification_after_applicability():
+    state = TriageState(
+        jira_issue="RHEL-1",
+        triage_result=TriageOutputSchema(
+            resolution=Resolution.REBASE,
+            data=RebaseData(
+                package="bash",
+                version="5.3",
+                jira_issue="RHEL-1",
+                fix_version="rhel-10.3",
+                existing_build_nvr="bash-5.3-1.el10",
+                existing_build_issue_key="RHEL-2",
+            ),
+        ),
+    )
+    assert t_agent.next_after_cve_applicability(state) == "verify_already_fixed"
+    assert state.triage_result.resolution == Resolution.ALREADY_FIXED
+    assert state.triage_result.data.package_nvr == "bash-5.3-1.el10"
+
+
+def test_existing_rebase_build_requires_applicability_evidence():
+    state = TriageState(
+        jira_issue="RHEL-1",
+        applicability_check_skipped=True,
+        triage_result=TriageOutputSchema(
+            resolution=Resolution.REBASE,
+            data=RebaseData(
+                package="bash",
+                version="5.3",
+                jira_issue="RHEL-1",
+                existing_build_nvr="bash-5.3-1.el10",
+                existing_build_issue_key="RHEL-2",
+            ),
+        ),
+    )
+    assert t_agent.next_after_cve_applicability(state) == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+
+
+def test_already_fixed_is_not_accepted_from_model():
+    with pytest.raises(ValueError, match="internal verified outcome"):
+        validate_triage_output(json.dumps({"resolution": "already-fixed", "data": {}}), jira_issue="RHEL-1")
+
+
+@pytest.mark.asyncio
+async def test_rebuild_bad_fixed_build_requires_clarification():
+    state = TriageState(
+        jira_issue="RHEL-1",
+        target_branch="rhel-10.3",
+        triage_result=TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                package="bash",
+                jira_issue="RHEL-1",
+                fix_version="rhel-10.3",
+                dependency_component="openssl",
+                dependency_issue="RHEL-2",
+            ),
+        ),
+    )
+
+    async def details(*args, **kwargs):
+        return {"fields": {t_agent.FIXED_IN_BUILD_CUSTOM_FIELD: "invalid"}}
+
+    async def resolve(value):
+        raise t_agent.PermanentValidationError("invalid NVR")
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(resolve)
+    assert await t_agent.verify_rebuild_buildroot(state, []) == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+
+
+@pytest.mark.asyncio
+async def test_coordinator_buildroot_resolves_jira_build_to_nevr():
+    from types import SimpleNamespace
+
+    from specfile.utils import NEVR
+
+    fixed_nevr = NEVR.from_string("openssl-3.0-1.el10")
+    state = TriageState(
+        jira_issue="RHEL-1",
+        target_branch="rhel-10.3",
+        triage_result=TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                package="bash",
+                jira_issue="RHEL-1",
+                fix_version="rhel-10.3",
+                dependency_component="openssl",
+                dependency_issue="RHEL-2",
+            ),
+        ),
+    )
+
+    async def details(*args, **kwargs):
+        return {"fields": {t_agent.FIXED_IN_BUILD_CUSTOM_FIELD: "openssl-3.0-1.el10"}}
+
+    async def resolve(value):
+        return SimpleNamespace(nevr=fixed_nevr)
+
+    async def buildroot(branch, component, build, *, fix_version):
+        assert build == fixed_nevr
+        return True
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    flexmock(t_agent).should_receive("resolve_brew_build").replace_with(resolve)
+    flexmock(t_agent).should_receive("check_build_in_buildroot").replace_with(buildroot)
+    assert await t_agent.read_rebuild_buildroot(state, []) == (True, "openssl-3.0-1.el10")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "defer, expected", [(True, Resolution.REBUILD), (False, Resolution.POSTPONED_DEPENDENCY)]
+)
+async def test_verified_rebuild_preserves_coordinator_barrier(defer, expected):
+    from contextlib import asynccontextmanager
+
+    from ymir.agents.triage import analysis
+
+    state = TriageState(
+        jira_issue="RHEL-1",
+        triage_result=TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(package="bash", jira_issue="RHEL-1"),
+        ),
+    )
+
+    @asynccontextmanager
+    async def gateway(*args):
+        yield []
+
+    async def verify(state, tools):
+        state.triage_result = TriageOutputSchema(
+            resolution=Resolution.POSTPONED_DEPENDENCY,
+            data=PostponedData(
+                summary="Waiting for buildroot", jira_issue="RHEL-1", pending_issues=["RHEL-2"]
+            ),
+        )
+
+    flexmock(analysis).should_receive("_gateway").replace_with(gateway)
+    flexmock(t_agent).should_receive("verify_rebuild_buildroot").replace_with(verify)
+    result = await analysis.verify_rebuild(state, None, defer)
+    assert result.triage_result.resolution == expected

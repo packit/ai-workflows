@@ -97,6 +97,7 @@ _TRIAGED = frozenset(
     {
         WAITING,
         JiraLabels.TRIAGED_NOT_AFFECTED.value,
+        JiraLabels.TRIAGED_ALREADY_FIXED.value,
         JiraLabels.TRIAGED.value,
         JiraLabels.TRIAGED_BACKPORT.value,
         JiraLabels.TRIAGED_REBASE.value,

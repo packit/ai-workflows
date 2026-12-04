@@ -227,7 +227,7 @@ def test_temporal_triage_is_searchable_by_jira_issue(trace_db, already_stored):
             row.jira_issues = []
             row.workflow_name = None
         trace_db.executemany(
-            "INSERT INTO spans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO spans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [row.as_tuple() for row in rows],
         )
         trace_db.execute("INSERT INTO span_issues VALUES (?, ?, ?)", ("d" * 32, "e" * 16, "RHEL-1"))
@@ -425,6 +425,63 @@ def test_grouped_view_separates_retries_and_late_batches(trace_db):
     first_spans = trace_server.query_spans("RHEL-306459", {"view": "grouped", "trace_id": canonical})
     assert {"a" * 16, "b" * 16} <= {span["span_id"] for span in first_spans}
     assert "c" * 16 not in {span["span_id"] for span in first_spans}
+
+
+def test_workstream_on_grouped_triage_and_late_spans(trace_db):
+    workflow_id = "triage/RHEL-306459/analysis/execution-1"
+    trace_server.ingest_spans(
+        _projection_payload("1" * 32, workflow_id, "run-1", [_agent_span("a" * 16, "", "TriageAgent", 100)])
+    )
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert recent[0]["workstream"] is None
+    trace_server.ingest_spans(
+        _projection_payload(
+            "2" * 32,
+            workflow_id,
+            "run-1",
+            [("b" * 16, "", "ApplicabilityAgent", 110, {"workstream.name": "SE"})],
+        )
+    )
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert recent[0]["workstream"] == "SE"
+    spans = trace_server.query_spans("RHEL-306459", {"view": "grouped", "trace_id": recent[0]["trace_id"]})
+    assert any(span["attributes"].get("workstream.name") == {"stringValue": "SE"} for span in spans)
+
+
+def test_workstream_span_overrides_resource_on_ingest():
+    payload = _projection_payload(
+        "1" * 32,
+        "triage/RHEL-306459/analysis/execution-1",  # pragma: allowlist secret
+        "run-1",
+        [("a" * 16, "", "TriageAgent", 100, {"workstream.name": "SE"})],
+    )
+    payload["resourceSpans"][0]["resource"] = {
+        "attributes": [{"key": "workstream.name", "value": {"stringValue": "PE"}}]
+    }
+    [span] = _extract_spans(payload)
+    assert span.workstream_name == "SE"
+
+
+def test_workstream_for_raw_root_and_mixed_group(trace_db):
+    payload = _temporal_payload("triage/RHEL-306459/analysis/012345")
+    payload["resourceSpans"][0]["resource"] = {
+        "attributes": [{"key": "workstream.name", "value": {"stringValue": "SE"}}]
+    }
+    trace_server.ingest_spans(payload)
+    assert trace_server.query_recent_traces(0, "triage", 10)[0]["workstream"] == "SE"
+
+    workflow_id = "triage/RHEL-123/analysis/other"
+    for trace_id, name in (("1" * 32, "PE"), ("2" * 32, "SE")):
+        trace_server.ingest_spans(
+            _projection_payload(
+                trace_id,
+                workflow_id,
+                "same-run",
+                [(trace_id[:16], "", "TriageAgent", 100, {"workstream.name": name})],
+            )
+        )
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert next(item for item in recent if "RHEL-123" in item["issues"])["workstream"] is None
 
 
 def test_grouped_view_retains_legacy_traces_and_activity_only_runs(trace_db):

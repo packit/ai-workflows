@@ -75,9 +75,6 @@ show-rebuild-queue-c10s:
 show-clarification-queue:
 	$(call show_single_queue,clarification_needed_queue)
 
-show-triage-queue-sustaining:
-	$(call show_queue,triage_queue_sustaining)
-
 show-backport-queue-c9s-sustaining:
 	$(call show_queue,backport_queue_c9s_sustaining)
 
@@ -117,9 +114,6 @@ requeue-error:
 
 logs-triage:
 	oc logs -f deployment/triage-controller
-
-logs-triage-sustaining:
-	oc logs -f deployment/triage-agent-sustaining
 
 logs-backport-c9s:
 	oc logs -f deployment/backport-agent-c9s
@@ -174,10 +168,6 @@ logs-redis-commander:
 
 logs-otel-collector:
 	oc logs -f deployment/otel-collector
-
-# `SUSTAINING=true` routes the task to the sustaining triage queue (only the
-# sustaining triage deployments consume it).
-TRIAGE_QUEUE_NAME := $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),triage_queue_sustaining,triage_queue)
 
 process:
 	@if [ -z "$(ISSUE)" ]; then \
@@ -273,14 +263,12 @@ unsuspend-sweeps:
 	show-rebase-queue-c9s show-rebase-queue-c10s \
 	show-backport-queue-c9s show-backport-queue-c10s \
 	show-rebuild-queue-c9s show-rebuild-queue-c10s \
-	show-triage-queue-sustaining \
 	show-rebase-queue-c9s-sustaining show-rebase-queue-c10s-sustaining \
 	show-backport-queue-c9s-sustaining show-backport-queue-c10s-sustaining \
 	show-rebuild-queue-c9s-sustaining show-rebuild-queue-c10s-sustaining \
 	show-clarification-queue show-reproducer-queue show-error-list requeue-error \
 	logs-triage logs-backport-c9s logs-backport-c10s \
 	logs-rebase-c9s logs-rebase-c10s logs-rebuild-c9s logs-rebuild-c10s \
-	logs-triage-sustaining \
 	logs-backport-c9s-sustaining logs-backport-c10s-sustaining \
 	logs-rebase-c9s-sustaining logs-rebase-c10s-sustaining \
 	logs-rebuild-c9s-sustaining logs-rebuild-c10s-sustaining \

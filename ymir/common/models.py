@@ -348,6 +348,14 @@ class RebaseData(BaseModel):
         default=None,
     )
     fix_version: str | None = Field(description="Fix version in Jira (e.g., 'rhel-9.8')", default=None)
+    existing_build_nvr: str | None = Field(
+        default=None,
+        description="Completed build already at the rebase target version, when found",
+    )
+    existing_build_issue_key: str | None = Field(
+        default=None,
+        description="Completed Jira issue whose Fixed in Build names existing_build_nvr",
+    )
     consolidated_issues: list[ConsolidatedIssue] = Field(
         default_factory=list,
         description="Sibling issues consolidated into this rebase task",

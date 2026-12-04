@@ -27,7 +27,7 @@ from ymir.agents.triage.provisioning import TriagePodActivities
 from ymir.agents.triage.publication import PUBLICATION_ACTIVITIES, TriageRequestReceiptWorkflow
 from ymir.agents.triage.pydantic_agent import configured_model
 from ymir.agents.utils import resolve_chat_model_override
-from ymir.common.mock_repos import cleanup_mock_gitconfig, setup_mock_repos_from_env
+from ymir.common.mock_repos import cleanup_mock_gitconfig, load_all_fixture_configs, setup_mock_repos
 
 CONTROL_WORKFLOWS = [TriageRequestReceiptWorkflow, TriageIngressWorkflow, PackageStreamWorkflow]
 
@@ -77,6 +77,8 @@ async def create_analysis_worker(
         analysis.prepare_applicability,
         analysis.cleanup_applicability,
         analysis.read_buildroot,
+        analysis.verify_existing_build,
+        analysis.verify_rebuild,
         *PUBLICATION_ACTIVITIES,
     ]
     return Worker(
@@ -94,7 +96,8 @@ async def create_analysis_worker(
 @asynccontextmanager
 async def start_triage_worker(workspace: Path, client: Client, task_queue: str):
     issue = os.environ["YMIR_TRIAGE_ISSUE"]
-    if os.environ.get("MOCK_REPOS_DIR") and (
+    mock_repos_dir = os.getenv("MOCK_REPOS_DIR")
+    if mock_repos_dir and (
         os.getenv("MOCK_JIRA", "").lower() == "true" and os.getenv("DRY_RUN", "").lower() == "true"
     ):
         clones = workspace / "mock-repos"
@@ -105,7 +108,9 @@ async def start_triage_worker(workspace: Path, client: Client, task_queue: str):
             shutil.rmtree(clones, ignore_errors=True)
             clones.mkdir()
             cleanup_mock_gitconfig()
-            await asyncio.to_thread(setup_mock_repos_from_env, issue, clones)
+            configs = load_all_fixture_configs(mock_repos_dir)
+            if repos := configs.get(issue, {}).get("repos"):
+                await asyncio.to_thread(setup_mock_repos, repos, issue, clones)
             prepared.write_text(os.getenv("MOCK_BLOCKED_URLS", ""))
     resolve_chat_model_override("triage")
     async with (

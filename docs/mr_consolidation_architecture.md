@@ -351,6 +351,72 @@ Both the backport agent and the rebuild agent submit consolidation jobs after
 creating their MRs (when `ymir.yaml` enables consolidation). The consolidation
 agent discovers eligible pairs regardless of which agent triggered the job.
 
+## Rebuild MR Reuse (duplicate prevention)
+
+The consolidation agent is an after-the-fact mechanism: it merges MRs that
+already exist. To avoid creating duplicate rebuild MRs in the first place, the
+rebuild agent reuses an already-open rebuild MR when one exists for the same
+package and target branch:
+
+1. **Discovery**: after forking and cloning, the `reuse_existing_mr` workflow
+   step lists open `ymir_rebuild` MRs for the package/branch (oldest first,
+   skipping MRs already labeled `ymir_consolidated`; all result pages are
+   walked). Only MRs whose source project is the shared fork are eligible —
+   the fork's numeric project ID is resolved once
+   (`get_gitlab_project_id`) and compared against each MR's
+   `source_project_id` (already present in the listing, so no per-MR
+   requests are needed); a listing that cannot verify an MR's source
+   project fails retriable instead of selecting or silently skipping an
+   unverifiable MR.
+2. **Branch reuse**: the existing MR's source branch is fetched from the
+   shared fork and checked out, and its head is verified against the MR's
+   recorded head SHA (a mismatch means the MR originates in a different
+   fork, or the branch changed since the listing — retriable). The MR is
+   then rewritten into a **single consolidated rebuild commit** — the branch
+   is reset to the current dist-git branch tip, so the normal flow produces
+   one release bump, one changelog entry, and one build covering the old and
+   new issues together (the same end state triage-level consolidation
+   produces), on top of the latest target state. The issues the old MR
+   already resolves are parsed from its description (only keys explicitly
+   marked as resolved — the browse-link section — are folded; dependency
+   issues and free-text mentions are excluded) and carried as consolidated
+   siblings, so the regenerated commit message, changelog entry, and MR
+   description list all of them.
+3. **Rewrite safety**: before rewriting, the step verifies that every commit
+   on the MR branch was created by Ymir (the commit message carries the
+   Ymir marker; maintainers are invited to push to the branch and a rewrite
+   would discard their work). A branch with maintainer commits is left
+   untouched and fails with a non-retriable `RebuildMrRewriteBlockedError`;
+   a clarification-needed warning (MR URL, branch, and the reason) is posted
+   to the Jira issue so a human decides how to include the new issue. The
+   rewritten branch is pushed with `--force-with-lease` against the recorded
+   remote head, so a remote update made after the verification is not
+   silently lost.
+4. **Description regeneration**: the MR description is regenerated from the
+   single consolidated rebuild; the MR title is preserved.
+5. **Serialization**: queue-mode processing takes a per-package/branch Redis
+   lock (`lock:rebuild-package:<package>:<branch>`) around the workflow so two
+   rebuild agents for the same package cannot race past the MR lookup and
+   both open new MRs. The second run waits, then finds and extends the first
+   run's MR. When the lock cannot be acquired (busy past the wait deadline
+   or Redis unreachable), the task is requeued instead of proceeding
+   unlocked.
+
+If the existing MR is found but its branch cannot be fetched/checked out, or
+its commits cannot be inspected, the rebuild fails with a
+retriable `ExistingRebuildMrNotReusableError` — it never silently falls back
+to opening a duplicate MR. Once retries are exhausted, a clarification-needed
+warning (MR URL, branch, and the failure reason) is posted to the Jira issue
+for manual resolution. Multiple open rebuild MRs (ambiguous choice) and
+rewrite-blocked MRs (maintainer commits on the branch) fail
+immediately with a non-retriable clarification warning.
+
+Reruns of the *same* Jira issue go through the same verification and
+rewrite (the branch is fetched, verified against the MR's head SHA, and
+reset to the dist-git tip); the issues previously folded into the MR are
+folded again, so they survive the rerun, and the rewritten branch is
+pushed with the same lease protection.
+
 ## Safety Invariants
 
 | Invariant | Mechanism |
@@ -377,7 +443,7 @@ agent discovers eligible pairs regardless of which agent triggered the job.
 | `ymir/common/constants.py` | `MERGE_CONSOLIDATION_QUEUE` Redis key name |
 | `ymir/tools/privileged/gitlab.py` | `ListProjectMergeRequestsTool`, `AddMergeRequestLabelsTool` |
 | `ymir/agents/backport_agent.py` | `submit_consolidation_job` step (triggers consolidation) |
-| `ymir/agents/rebuild_agent.py` | `submit_consolidation_job` step (triggers consolidation for rebuild+backport) |
+| `ymir/agents/rebuild_agent.py` | `submit_consolidation_job` step (triggers consolidation for rebuild+backport), `reuse_existing_mr` step (duplicate prevention) |
 | `ymir/jira_issue_fetcher/jira_issue_fetcher.py` | Label-triggered consolidation scanning (`_process_consolidation_labels`) |
 | `ymir/agents/tests/unit/test_mr_consolidation.py` | Unit tests for Redis queue logic |
 | `ymir/agents/tests/e2e/mr_consolidation/` | E2E test suite with LLM judge evaluation |

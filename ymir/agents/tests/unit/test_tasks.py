@@ -1722,6 +1722,7 @@ async def test_commit_and_push_phases_are_independent(tmp_path):
         clone_path=str(tmp_path),
         branch="update",
         force=True,
+        lease_sha=None,
         available_tools=[],
     ).replace_with(_async_noop)
 

@@ -31,6 +31,9 @@ spec:
             image: 'sweep:prod'
             imagePullPolicy: IfNotPresent
             args: ["python3", "-m", "ymir.sweep", "--strategy", "dependency"]
+            env:
+            - name: REQUESTS_CA_BUNDLE
+              value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
             envFrom:
             - configMapRef:
                 name: endpoints-env

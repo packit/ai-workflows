@@ -5,6 +5,7 @@ arrive and only the fields the callers use are kept."""
 
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from pathlib import Path
 
 _RESULT_STATUS = {
     "passed": "passed",
@@ -67,6 +68,15 @@ class JunitStreamParser:
                     JunitTestcase(element.get("name") or "unknown", status, message, log_urls)
                 )
                 element.clear()
+
+
+def parse_junit_file(path: Path) -> list[JunitSuite]:
+    """Parse a results file on disk, reading it in chunks. Raises ParseError on invalid XML."""
+    parser = JunitStreamParser()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(64 * 1024), b""):
+            parser.feed(chunk)
+    return parser.close()
 
 
 def parse_junit_text(content: str) -> list[JunitSuite]:

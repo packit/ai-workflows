@@ -2240,7 +2240,9 @@ class SearchGitlabProjectMrsTool(
         search = tool_input.search
         state = tool_input.state
 
-        logger.info("Searching MRs for %s in %s (state=%s)", search, project, state)
+        logger.info(
+            "Searching MRs for %s in %s (state=%s, label=%s)", search, project, state, tool_input.label
+        )
 
         with tool_error_context(
             f"Failed to search MRs in {project}",
@@ -2253,6 +2255,8 @@ class SearchGitlabProjectMrsTool(
                     project,
                     search,
                     state=state,
+                    label=tool_input.label,
+                    exclude_drafts=tool_input.exclude_drafts,
                     session=session,
                 )
 

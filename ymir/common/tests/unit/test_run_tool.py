@@ -23,6 +23,9 @@ class ExampleResult(BaseModel):
         (StringToolOutput('{"value": 42}'), '{"value": 42}'),
         (StringToolOutput("42"), "42"),
         (JSONToolOutput({"value": 42}), {"value": 42}),
+        # A tool running in-process returns its model; callers get the same plain data as over MCP
+        (JSONToolOutput(ExampleResult(value=42)), {"value": 42}),
+        (JSONToolOutput({"result": ExampleResult(value=42)}), {"value": 42}),
         (JSONToolOutput({"result": {"value": 42}}), {"value": 42}),
         (JSONToolOutput(TextContent(type="text", text="ordinary text")), "ordinary text"),
         (

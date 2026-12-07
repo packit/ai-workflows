@@ -257,9 +257,11 @@ still always requires human sign-off.
 For each linked issue:
 
 - Build `issue_coverage` via `format_mr_testing_comment` with
-  `action: jira_issue_coverage` (`test_found: true` plus `cve_id`/`architectures`/
-  `results_by_arch`/`unfixed_results_by_arch` if a CVE test was found in step 4,
-  otherwise `test_found: false` with `reason` from step 2's `untested_issues` entry).
+  `action: jira_issue_coverage` (`test_found: true` plus `jira_key`, `cve_id` when the issue has a
+  CVE, `architectures`, `results_by_arch`, `unfixed_results_by_arch`) if a test was found in step 4
+  for the issue (CVE or not), otherwise `test_found: false` with `reason` from step 2's
+  `untested_issues` entry). Same status keys as step 4: `cve_<CVE-ID>_status`, or
+  `cve_<JIRA-KEY>_status` when the issue has no CVE.
 - Build the full comment via `action: jira_summary_comment` with `jira_key`,
   `mr_url` (required), `test_section` (from step 3), `issue_coverage`, and
   `report_portal_url` (from PARSED_RESULTS, omit if null). Pass the plain string

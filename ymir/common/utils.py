@@ -153,11 +153,14 @@ async def run_tool(
 
 
 def _unpack_tool_result(result: Any) -> Any:
-    """Extract text blocks and unwrap dictionaries containing only ``result``."""
+    """Extract text blocks and unwrap dictionaries containing only ``result``. Models returned by tools
+    running in-process become plain data, as tools behind MCP already return."""
     if isinstance(result, TextContent):
         result = result.text
     if isinstance(result, dict) and len(result) == 1 and "result" in result:
         result = result["result"]
+    if isinstance(result, BaseModel):
+        result = result.model_dump(mode="json")
     return result
 
 

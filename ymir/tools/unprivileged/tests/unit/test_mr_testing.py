@@ -1,6 +1,6 @@
 import pytest
 
-from ymir.tools.privileged.mr_testing import (
+from ymir.tools.unprivileged.mr_testing import (
     ExtractTfRequestFromJobTraceTool,
     FoldMrCommentBodyTool,
     FormatMrTestingCommentTool,
@@ -9,6 +9,7 @@ from ymir.tools.privileged.mr_testing import (
     ParseOsciResultsCommentTool,
     count_testsuite_results,
     enrich_anewa_table_body,
+    parse_anewa_mr_comments,
 )
 
 # ---------------------------------------------------------------------------
@@ -935,10 +936,68 @@ async def test_verification_does_not_treat_an_unrecorded_unfixed_result_as_a_fai
 
 
 def test_cve_verdict_only_reads_recorded_results():
-    from ymir.tools.privileged.mr_testing import _cve_verdict
+    from ymir.tools.unprivileged.mr_testing import _cve_verdict
 
     assert _cve_verdict("❌ fail", "✅ pass") == "verified"
     assert _cve_verdict("✅ pass", "✅ pass") == "inconclusive"
     assert _cve_verdict("❓ unknown", "✅ pass") == "fixed only"
     assert _cve_verdict("", "✅ pass") == "fixed only"
     assert _cve_verdict("❌ fail", "❌ fail") == "not fixed"
+
+
+@pytest.mark.asyncio
+async def test_jira_issue_coverage_reads_the_jira_key_status_when_there_is_no_cve():
+    out = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "jira_issue_coverage",
+            "test_found": True,
+            "jira_key": "RHEL-315830",
+            "architectures": ["x86_64"],
+            "results_by_arch": {"x86_64": {"cve_RHEL-315830_status": "✅ pass"}},
+            "unfixed_results_by_arch": {"x86_64": {"cve_RHEL-315830_status": "❌ fail"}},
+        }
+    )
+
+    assert "✅ pass" in out.result
+    assert "❌ fail" in out.result
+
+
+@pytest.mark.asyncio
+async def test_untested_issues_table_shows_the_test_coverage_the_analyst_sent():
+    out = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "testing_farm_markdown",
+            "all_passed": True,
+            "architectures": ["x86_64"],
+            "results_by_arch": {"x86_64": {"overall_status": "✅ pass"}},
+            "plans": ["/plans/mod_security"],
+            "untested_issues": [
+                {"jira_key": "RHEL-315830", "test_coverage": "Regression", "reason": "no test named"}
+            ],
+        }
+    )
+
+    assert "Regression" in out.result
+    assert "NO TEST FOUND" in out.result
+
+
+def test_parse_anewa_ignores_an_older_completed_run_when_a_newer_one_started():
+    """A respin's newer 'started' comment means the older completed results are stale."""
+    comments = [
+        {
+            "body": "**ANEWA:** Testing for `foo` on `RHEL-9` completed.\n**Build:** `foo-1.0-1`",
+            "created_at": "2026-11-01T10:00:00Z",
+            "note_id": 1,
+        },
+        {
+            "body": "**ANEWA:** Testing for `foo` on `RHEL-9` started.\n**Build:** `foo-1.0-2`",
+            "created_at": "2026-11-02T10:00:00Z",
+            "note_id": 2,
+        },
+    ]
+
+    nvr, results_by_arch, _, _, note_body, _ = parse_anewa_mr_comments(comments)
+
+    assert note_body is None
+    assert results_by_arch == {}
+    assert nvr == "foo-1.0-2"

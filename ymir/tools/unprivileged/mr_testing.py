@@ -30,7 +30,7 @@ from beeai_framework.emitter import Emitter
 from beeai_framework.tools import JSONToolOutput, StringToolOutput, ToolError, ToolRunOptions
 from pydantic import BaseModel, Field
 
-from ymir.common.junit import parse_junit_text
+from ymir.common.junit import JunitSuite, parse_junit_text
 from ymir.tools.base import CloneableTool as Tool
 
 logger = logging.getLogger(__name__)
@@ -252,12 +252,9 @@ def parse_anewa_mr_comments(
     # Sort by creation time (newest last)
     anewa_comments.sort(key=lambda c: c.get("created_at") or "")
 
-    # Get the most recent completed comment
-    completed_index = None
-    for i in range(len(anewa_comments) - 1, -1, -1):
-        if "completed" in _comment_text(anewa_comments[i]):
-            completed_index = i
-            break
+    # Only the newest anewa comment counts. An older "completed" run is stale once a newer run
+    # (a respin, for example) has started, so its results must not be analyzed in its place.
+    completed_index = len(anewa_comments) - 1 if "completed" in _comment_text(anewa_comments[-1]) else None
 
     if completed_index is None:
         # No completed comment -- fall back to the NVR and Report Portal link
@@ -449,6 +446,11 @@ def count_testsuite_results(results_xml: str) -> dict[str, dict[str, int]]:
     except ParseError:
         logger.warning("Could not parse results.xml to count per-plan results")
         return {}
+    return count_suites(suites)
+
+
+def count_suites(suites: list[JunitSuite]) -> dict[str, dict[str, int]]:
+    """Per-suite counts of testcase outcomes (see count_testsuite_results)."""
     counts: dict[str, dict[str, int]] = {}
     for suite in suites:
         per_suite = dict.fromkeys(_COUNT_LABEL_ORDER, 0)
@@ -1167,7 +1169,8 @@ def _format_testing_farm_results_markdown(
             jira_key = issue.get("jira_key", "")
             cve_id = issue.get("cve_id") or "—"
             test_status = issue.get("test_status", "⚠️ NO TEST FOUND")
-            coverage = issue.get("coverage", "")
+            # The keys the analyst's untested_issues entries use (see the prompt, Step 2)
+            coverage = issue.get("test_coverage") or "(not set)"
             coverage_rows.append(
                 [
                     f"[{jira_key}](https://issues.redhat.com/browse/{jira_key})",
@@ -1556,13 +1559,15 @@ def _format_jira_issue_coverage(
     cve_id: str | None = None,
     unfixed_results_by_arch: dict[str, dict[str, Any]] | None = None,
     reason: str = "",
+    jira_key: str | None = None,
 ) -> str:
     """Build the per-issue test coverage block used inside the single Jira
-    summary comment."""
+    summary comment. Statuses are keyed like the verification comment: by the CVE id,
+    or by the Jira key when the issue has no CVE."""
     if not test_found:
         return _TEMPLATES["jira_issue_coverage_not_found"].format(reason=reason)
 
-    status_key = f"cve_{cve_id}_status" if cve_id else "overall_status"
+    status_key = f"cve_{cve_id or jira_key}_status" if (cve_id or jira_key) else "overall_status"
     architectures = architectures or []
     results_by_arch = results_by_arch or {}
 
@@ -1789,6 +1794,7 @@ class FormatMrTestingCommentTool(Tool[FormatMrTestingCommentInput, ToolRunOption
                 cve_id=input.cve_id,
                 unfixed_results_by_arch=input.unfixed_results_by_arch,
                 reason=input.reason,
+                jira_key=input.jira_key,
             )
 
         elif input.action == "jira_summary_comment":

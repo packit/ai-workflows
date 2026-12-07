@@ -11,13 +11,14 @@ from flexmock import flexmock
 
 from ymir.agents import mr_testing_analyst_agent as m
 from ymir.agents.mr_testing_analyst_agent import (
+    JiraCommentToPost,
     MrCommentToPost,
     MrTestingAnalystResult,
     _extract_linked_issues,
     run_mr_testing_analyst,
 )
 from ymir.common.models import ErrorListEntry, Task
-from ymir.tools.privileged.mr_testing import fold_comment_body
+from ymir.tools.unprivileged.mr_testing import fold_comment_body
 
 _EMPTY_PARSE_MR_TEST_RESULTS = {
     "nvr": None,
@@ -1140,7 +1141,7 @@ async def test_fetch_plan_counts_reads_each_architectures_results_xml(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_update_kind_folds_per_plan_counts_into_anewas_table(monkeypatch):
+async def test_update_kind_folds_per_plan_counts_into_anewas_table(monkeypatch, tmp_path):
     """Python adds each plan's counts to anewa's own table before folding the summary into it."""
     note_body = (
         "**ANEWA:** Testing for `foo` on `RHEL-9.8.0` completed.\n"
@@ -1175,10 +1176,15 @@ async def test_update_kind_folds_per_plan_counts_into_anewas_table(monkeypatch):
         }
     }
 
-    async def _fake_results(session, url):
-        return results_xml
+    from ymir.tools.unprivileged.testing_farm_results import ResultsFileCache
 
-    monkeypatch.setattr(m, "_download_results_xml", _fake_results)
+    results_file = tmp_path / "results-junit.xml"
+    results_file.write_text(results_xml)
+
+    async def _fake_file_for(self, session, artifact_url):
+        return results_file
+
+    monkeypatch.setattr(ResultsFileCache, "file_for", _fake_file_for)
     _, calls = await _run_with_result(monkeypatch, result, parse_overrides=overrides)
     update_call = next(kwargs for name, kwargs in calls if name == "update_merge_request_comment")
 
@@ -1234,4 +1240,93 @@ async def test_act_on_result_posts_separately_when_the_bots_note_cannot_be_updat
     )
 
     added = [kwargs for name, kwargs in calls if name == "add_merge_request_comment"]
-    assert added and added[-1]["comment"] == "## Testing Farm Results\nnew"
+    assert added and added[-1]["comment"].startswith("## Testing Farm Results\nnew")
+
+
+@pytest.mark.asyncio
+async def test_act_on_result_updates_only_the_parsed_anewa_note(monkeypatch):
+    """A note_id supplied by the model is ignored: the update goes to the anewa note Python parsed."""
+    result = MrTestingAnalystResult(
+        analyzed=True,
+        summary="done",
+        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew", note_id=999)],
+    )
+    overrides = {
+        "parse_mr_test_results": {
+            "nvr": "foo-1.0",
+            "results_by_arch": {"x86_64": {"overall_status": "✅ pass"}},
+            "unfixed_results_by_arch": {},
+            "note_id": 42,
+            "note_body": "**ANEWA:** done",
+            "report_portal_url": None,
+        }
+    }
+
+    _, calls = await _run_with_result(monkeypatch, result, parse_overrides=overrides)
+    update_call = next(kwargs for name, kwargs in calls if name == "update_merge_request_comment")
+
+    assert update_call["note_id"] == 42
+
+
+@pytest.mark.asyncio
+async def test_act_on_result_skips_jira_comments_for_issues_the_mr_does_not_link(monkeypatch):
+    """The model may only comment on Jira issues this MR resolves (Resolves: RHEL-111 in the harness)."""
+    result = MrTestingAnalystResult(
+        analyzed=True,
+        summary="done",
+        jira_comments=[
+            JiraCommentToPost(jira_key="RHEL-111", body="linked"),
+            JiraCommentToPost(jira_key="RHEL-999", body="not linked"),
+        ],
+    )
+
+    _, calls = await _run_with_result(monkeypatch, result)
+    posted = [kwargs["issue_key"] for name, kwargs in calls if name == "add_jira_comment"]
+
+    assert posted == ["RHEL-111"]
+
+
+@pytest.mark.asyncio
+async def test_new_comments_carry_a_hidden_marker(monkeypatch):
+    result = MrTestingAnalystResult(
+        analyzed=True,
+        summary="done",
+        mr_comments=[MrCommentToPost(kind="new", body="## Some new comment")],
+    )
+
+    _, calls = await _run_with_result(monkeypatch, result)
+    posted = [kwargs["comment"] for name, kwargs in calls if name == "add_merge_request_comment"]
+
+    assert len(posted) == 1
+    assert posted[0].startswith("## Some new comment")
+    assert "<!-- mr_testing_analyst:" in posted[0]
+
+
+@pytest.mark.asyncio
+async def test_a_comment_already_on_the_mr_is_not_posted_again(monkeypatch):
+    """A retried run finds the marker from its first attempt and skips the post."""
+    from ymir.agents.mr_testing_analyst_agent import _with_marker
+
+    body = "## Some new comment"
+    result = MrTestingAnalystResult(
+        analyzed=True,
+        summary="done",
+        mr_comments=[MrCommentToPost(kind="new", body=body)],
+    )
+    discussions = [{"body": _with_marker(body), "resolvable": False, "resolved": False}]
+
+    _, calls = await _run_with_result(monkeypatch, result, discussions=discussions)
+
+    assert all(name != "add_merge_request_comment" for name, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_in_process_parsing_tool_result_is_plain_data_like_over_mcp():
+    """The agent reads parse results as a dict; in-process tools must give plain data, not a model."""
+    from ymir.agents.mr_testing_analyst_agent import _local_mr_tools
+    from ymir.common.utils import run_tool
+
+    parsed = await run_tool("parse_mr_test_results", available_tools=_local_mr_tools(), comments=[])
+
+    assert isinstance(parsed, dict)
+    assert "results_by_arch" in parsed

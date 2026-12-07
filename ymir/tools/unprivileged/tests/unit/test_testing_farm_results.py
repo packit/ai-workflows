@@ -191,3 +191,20 @@ async def test_concurrent_requests_for_one_file_download_it_once(tmp_path):
     assert first == second
     assert first.read_text() == _RESULTS
     assert calls == [f"{ARTIFACT_URL}/results-junit.xml"]
+
+
+@pytest.mark.asyncio
+async def test_search_tool_works_without_a_cache_by_keeping_its_own_scratch_directory(tmp_path):
+    """Registered on the gateway, the tool has no run cache: it keeps a scratch directory of its own."""
+    tool = SearchTestingFarmResultsTool()
+    cache = tool._results_cache
+    path = _write(tmp_path)
+
+    async def file_for(session, artifact_url):
+        return path
+
+    flexmock(cache).should_receive("file_for").replace_with(file_for)
+
+    result = await tool.run(input={"artifact_url": ARTIFACT_URL, "needle": "CVE-2025-1234"})
+
+    assert result.result["matching_testcases"] == 1

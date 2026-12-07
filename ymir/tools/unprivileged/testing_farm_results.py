@@ -9,6 +9,7 @@ can ask again without another download and without the whole file entering its c
 import asyncio
 import hashlib
 import logging
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,11 @@ class SearchTestingFarmResultsTool(Tool[SearchTestingFarmResultsInput, ToolRunOp
         self, options: dict[str, Any] | None = None, results_cache: ResultsFileCache | None = None
     ) -> None:
         super().__init__(options=options)
+        # Without a cache the tool keeps its own scratch directory, removed when the tool is garbage collected
+        self._scratch: tempfile.TemporaryDirectory | None = None
+        if results_cache is None:
+            self._scratch = tempfile.TemporaryDirectory(prefix="testing-farm-results-")
+            results_cache = ResultsFileCache(Path(self._scratch.name))
         self._results_cache = results_cache
 
     def _create_emitter(self) -> Emitter:
@@ -170,8 +176,6 @@ class SearchTestingFarmResultsTool(Tool[SearchTestingFarmResultsInput, ToolRunOp
         options: ToolRunOptions | None,
         context: RunContext,
     ) -> JSONToolOutput[dict]:
-        if self._results_cache is None:
-            raise ToolError("search_testing_farm_results needs a results cache")
         if results_urls(input.artifact_url) is None:
             raise ToolError(f"Invalid artifact URL: {input.artifact_url}")
         try:

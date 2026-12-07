@@ -12,6 +12,14 @@ from ymir.tools.unprivileged.commands import RunShellCommandTool
 from ymir.tools.unprivileged.distgit_detector import DistgitDetectorTool
 from ymir.tools.unprivileged.filesystem import GetCWDTool, RemoveTool
 from ymir.tools.unprivileged.greenwave import FetchGreenWaveTool, FetchTestingFarmResultsTool
+from ymir.tools.unprivileged.mr_testing import (
+    ExtractTfRequestFromJobTraceTool,
+    FoldMrCommentBodyTool,
+    FormatMrTestingCommentTool,
+    ParseMrTestResultsTool,
+    ParseNewaMrCommentTool,
+    ParseOsciResultsCommentTool,
+)
 from ymir.tools.unprivileged.read_logfile import ReadLogfileTool
 from ymir.tools.unprivileged.read_readme import ReadReadmeTool
 from ymir.tools.unprivileged.search_resultsdb import SearchResultsdbTool
@@ -20,6 +28,7 @@ from ymir.tools.unprivileged.specfile import (
     GetPackageInfoTool,
     UpdateReleaseTool,
 )
+from ymir.tools.unprivileged.testing_farm_results import SearchTestingFarmResultsTool
 from ymir.tools.unprivileged.text import (
     CreateTool,
     InsertAfterSubstringTool,
@@ -98,6 +107,13 @@ def main():
             AnalyzeEwaTestRunTool(options=tool_options),
             FetchGreenWaveTool(options=tool_options),
             FetchTestingFarmResultsTool(options=tool_options),
+            SearchTestingFarmResultsTool(options=tool_options),
+            ParseMrTestResultsTool(options=tool_options),
+            ParseNewaMrCommentTool(options=tool_options),
+            ParseOsciResultsCommentTool(options=tool_options),
+            ExtractTfRequestFromJobTraceTool(options=tool_options),
+            FormatMrTestingCommentTool(options=tool_options),
+            FoldMrCommentBodyTool(options=tool_options),
             ReadLogfileTool(options=tool_options),
             ReadReadmeTool(options=tool_options),
             SearchResultsdbTool(options=tool_options),

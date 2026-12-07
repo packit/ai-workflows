@@ -13,6 +13,7 @@ import re
 
 import aiohttp
 import requests
+import sentry_sdk
 
 from ymir.common.base_utils import fix_await
 from ymir.common.brew import check_build_in_buildroot, resolve_brew_build
@@ -95,6 +96,7 @@ class DependencySweep(SweepStrategy):
         try:
             blocker = await fix_await(get_issue(blocker_key))
         except (requests.HTTPError, aiohttp.ClientError, TimeoutError) as exc:
+            sentry_sdk.capture_exception(exc)
             return SweepResult(
                 issue_key=issue.key,
                 action="error",
@@ -162,6 +164,9 @@ class DependencySweep(SweepStrategy):
                 fix_version=fix_version,
             )
         except Exception as exc:
+            # Alert on infrastructure failures (Brew/Koji unreachable, TLS,
+            # timeouts) instead of only logging a per-issue warning.
+            sentry_sdk.capture_exception(exc)
             return SweepResult(
                 issue_key=issue.key,
                 action="error",

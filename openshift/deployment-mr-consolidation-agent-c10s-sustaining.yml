@@ -4,8 +4,7 @@ metadata:
   name: mr-consolidation-agent-c10s-sustaining
 spec:
   progressDeadlineSeconds: 600
-  # Target replicas when enabling the SE merge: 1.
-  replicas: 0
+  replicas: 1
   revisionHistoryLimit: 10
   selector:
     matchLabels:

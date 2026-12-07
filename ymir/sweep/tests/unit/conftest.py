@@ -45,6 +45,7 @@ def make_ymir_comment(
     pending_issues: list[str] | None = None,
     blocker_reference: str | None = None,
     comment_id: str = "100001",
+    author_email: str = "ymir@redhat.com",
 ) -> JiraComment:
     """Build a Ymir triage comment using the real production formatting path.
 
@@ -66,7 +67,7 @@ def make_ymir_comment(
     return JiraComment(
         id=comment_id,
         authorName="ymir-bot",
-        authorEmail="ymir@redhat.com",
+        authorEmail=author_email,
         created=datetime(2025, 6, 15),
         body=body,
     )

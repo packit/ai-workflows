@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+import pytest
+
 from ymir.common.models import JiraComment
 from ymir.sweep.comment_parser import _YMIR_TRIAGE_AGENT_COMMENT_MARKER, parse_ymir_comment
 from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
@@ -182,3 +184,57 @@ def test_ignores_non_ymir_comments_between_ymir_comments():
     assert result is not None
     assert result.comment_id == "1"
     assert result.summary == "Rebuild waiting"
+
+
+_OTHER_BOT_EMAIL = "other-bot@redhat.com"
+
+
+def test_parses_comment_from_trusted_commenter(monkeypatch):
+    monkeypatch.setenv("JIRA_TRUSTED_COMMENTER_EMAILS", f"unrelated@redhat.com,{_OTHER_BOT_EMAIL}")
+    issue = make_issue(comments=[make_ymir_comment(author_email=_OTHER_BOT_EMAIL)])
+
+    result = parse_ymir_comment(issue)
+
+    assert result is not None
+    assert result.comment_id == "100001"
+
+
+def test_ignores_comment_from_untrusted_author_with_allowlist_set(monkeypatch):
+    monkeypatch.setenv("JIRA_TRUSTED_COMMENTER_EMAILS", _OTHER_BOT_EMAIL)
+    issue = make_issue(comments=[make_ymir_comment(author_email="human@redhat.com")])
+
+    assert parse_ymir_comment(issue) is None
+
+
+@pytest.mark.parametrize("trusted_env", ["", f"{_OTHER_BOT_EMAIL},"])
+def test_hidden_author_email_is_never_trusted(monkeypatch, trusted_env):
+    """Jira returns an empty email for accounts that hide it; empty entries must not match."""
+    monkeypatch.setenv("JIRA_TRUSTED_COMMENTER_EMAILS", trusted_env)
+    issue = make_issue(comments=[make_ymir_comment(author_email="")])
+
+    assert parse_ymir_comment(issue) is None
+
+
+def test_only_jira_email_is_trusted_when_allowlist_unset(monkeypatch):
+    monkeypatch.delenv("JIRA_TRUSTED_COMMENTER_EMAILS", raising=False)
+    own = make_ymir_comment(comment_id="1")
+    other = make_ymir_comment(comment_id="2", author_email=_OTHER_BOT_EMAIL)
+    issue = make_issue(comments=[own, other])
+
+    result = parse_ymir_comment(issue)
+
+    assert result is not None
+    assert result.comment_id == "1"
+
+
+def test_latest_trusted_comment_wins_across_bot_accounts(monkeypatch):
+    monkeypatch.setenv("JIRA_TRUSTED_COMMENTER_EMAILS", _OTHER_BOT_EMAIL)
+    older = make_ymir_comment(comment_id="1", summary="Old reason")
+    newer = make_ymir_comment(comment_id="2", summary="Newer reason", author_email=_OTHER_BOT_EMAIL)
+    issue = make_issue(comments=[older, newer])
+
+    result = parse_ymir_comment(issue)
+
+    assert result is not None
+    assert result.comment_id == "2"
+    assert result.summary == "Newer reason"

@@ -16,6 +16,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+from ymir.common.constants import is_sustaining_deployment
 from ymir.common.logging_setup import current_jira_issue, current_workflow
 
 logger = logging.getLogger(__name__)
@@ -24,9 +25,24 @@ logger = logging.getLogger(__name__)
 # (openinference's workflow processor), which overflowed 1024 attributes on a real MR.
 SPAN_ATTRIBUTE_LIMIT = 8192
 
+# Span/resource attribute identifying which workstream produced the trace:
+# Sustaining Engineering (SE) runs its own deployments (SUSTAINING=true);
+# everything else belongs to Product Engineering (PE). Reports use this to
+# split runs per workstream.
+WORKSTREAM_ATTRIBUTE = "workstream.name"
+
+
+def _workstream() -> str:
+    """Return the workstream recorded on traces: ``SE`` or ``PE``."""
+    return "SE" if is_sustaining_deployment() else "PE"
+
 
 class AgentSpanProcessor(SpanProcessor):
-    def __init__(self) -> None:
+    def __init__(self, workstream: str | None = None) -> None:
+        # Fall back to the deployment's own value so a processor constructed
+        # without an explicit workstream can never disagree with the resource
+        # attribute set in setup_observability().
+        self._workstream = workstream or _workstream()
         self._agent_by_span: dict[int, str] = {}
         self._lock = threading.Lock()
 
@@ -63,6 +79,7 @@ class AgentSpanProcessor(SpanProcessor):
 
     def on_start(self, span: Span, parent_context: Context | None = None) -> None:
         if span.is_recording():
+            span.set_attribute(WORKSTREAM_ATTRIBUTE, self._workstream)
             jira_issue = current_jira_issue.get()
             if jira_issue:
                 span.set_attribute("jira.issue", jira_issue)
@@ -109,12 +126,13 @@ def _setup_tool_error_logging() -> None:
 
 
 def setup_observability(endpoint: str) -> AgentSpanProcessor:
-    resource = Resource(attributes={})
+    workstream = _workstream()
+    resource = Resource(attributes={WORKSTREAM_ATTRIBUTE: workstream})
     # LLM spans flatten every message and tool schema into attributes, and workflow root spans hold the full
     # state per step; the SDK default of 128 drops the oldest ones (including jira.issue).
     span_limits = trace_sdk.SpanLimits(max_span_attributes=SPAN_ATTRIBUTE_LIMIT)
     tracer_provider = trace_sdk.TracerProvider(resource=resource, span_limits=span_limits)
-    processor = AgentSpanProcessor()
+    processor = AgentSpanProcessor(workstream)
     tracer_provider.add_span_processor(processor)
     tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint)))
     trace_api.set_tracer_provider(tracer_provider)

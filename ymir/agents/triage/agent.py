@@ -1356,7 +1356,7 @@ async def resolve_triage_target(
             )
 
 
-def next_after_triage_target(state: TriageState, verified_builds: bool = True) -> str:
+def next_after_triage_target(state: TriageState) -> str:
     if (
         state.cve_eligibility_result
         and state.cve_eligibility_result.is_cve
@@ -1372,8 +1372,8 @@ def next_after_triage_target(state: TriageState, verified_builds: bool = True) -
         return "check_cve_applicability"
 
     if state.triage_result.resolution == Resolution.REBUILD:
-        return "verify_rebuild_buildroot" if verified_builds else "consolidate_rebuild_siblings"
-    if verified_builds and state.triage_result.resolution == Resolution.REBASE:
+        return "verify_rebuild_buildroot"
+    if state.triage_result.resolution == Resolution.REBASE:
         state.triage_result = _convert_rebase_with_existing_build(state.triage_result)
         if state.triage_result.resolution == Resolution.ALREADY_FIXED:
             return "verify_already_fixed"
@@ -1568,9 +1568,7 @@ async def prepare_cve_applicability(
     return PreparedApplicability(prompt, local_clone, builddir), None
 
 
-def apply_cve_applicability(
-    state: TriageState, applicability: AssessedApplicabilityResult, verified_builds: bool = True
-) -> str:
+def apply_cve_applicability(state: TriageState, applicability: AssessedApplicabilityResult) -> str:
     state.triage_result.confidence = applicability.confidence
 
     if not applicability.is_affected:
@@ -1608,13 +1606,13 @@ def apply_cve_applicability(
     if state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED:
         state.applicability_findings = applicability.explanation
 
-    return next_after_cve_applicability(state, verified_builds)
+    return next_after_cve_applicability(state)
 
 
-def next_after_cve_applicability(state: TriageState, verified_builds: bool = True) -> str:
+def next_after_cve_applicability(state: TriageState) -> str:
     if state.triage_result.resolution == Resolution.REBUILD:
         return "verify_rebuild_buildroot"
-    if verified_builds and state.triage_result.resolution == Resolution.REBASE:
+    if state.triage_result.resolution == Resolution.REBASE:
         if state.applicability_check_skipped and _clarify_existing_rebase_if_applicability_unavailable(state):
             return "comment_in_jira"
         state.triage_result = _convert_rebase_with_existing_build(state.triage_result)

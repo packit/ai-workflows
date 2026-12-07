@@ -515,7 +515,7 @@ async def execute_triage_request(
     request: TriagePublicationRequest, execution_id: str, *, priority: bool = False
 ) -> TriagePublicationResult:
     """Retry before publication, with a fresh pod and analysis child each time."""
-    max_attempts = request.max_attempts if workflow.patched("triage-attempt-retries-v1") else 1
+    max_attempts = request.max_attempts
     delay = TRIAGE_RETRY_INITIAL_DELAY
     attempt = 1
     while True:
@@ -545,9 +545,7 @@ async def execute_triage_request(
                 run_timeout=timedelta(minutes=43),
                 cleanup_retry_policy=WRITE_RETRY,
                 cleanup_error_type=POD_CLEANUP_FAILED,
-                provision_timeout=TRIAGE_PROVISION_TIMEOUT
-                if workflow.patched("triage-provision-timeout-v1")
-                else None,
+                provision_timeout=TRIAGE_PROVISION_TIMEOUT,
             )
         except FailureError as error:
             if publication_started or attempt >= max_attempts or not _retryable_triage_attempt(error):

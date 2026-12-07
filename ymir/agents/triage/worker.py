@@ -82,7 +82,6 @@ async def create_analysis_worker(
         analysis.resolve_target,
         analysis.prepare_applicability,
         analysis.cleanup_applicability,
-        analysis.read_buildroot,
         analysis.verify_existing_build,
         analysis.verify_rebuild,
         *PUBLICATION_ACTIVITIES,

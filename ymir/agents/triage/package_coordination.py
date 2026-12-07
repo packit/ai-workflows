@@ -553,26 +553,16 @@ class PackageStreamWorkflow:
             raise ApplicationError("Expected the canonical package-stream workflow ID", non_retryable=True)
         if self.sibling_deadline is None:
             self.sibling_deadline = workflow.time() + SIBLING_WINDOW.total_seconds()
-        use_sibling_window = False
-        cycle = 0
         while self.pending:
-            cycle += 1
-            # A new cycle can activate the patch after replaying the old loop.
-            if not use_sibling_window:
-                use_sibling_window = workflow.patched(f"package-stream-sibling-window-v1/{cycle}")
             window_open = workflow.time() < self.sibling_deadline
-            planner = plan_package_stream
-            if use_sibling_window and not window_open:
-                planner = plan_package_stream_after_sibling_window
+            planner = plan_package_stream if window_open else plan_package_stream_after_sibling_window
             revision = self.revision
             planning = list(self.pending.values())
             try:
                 plan = await _run_activity(planner, state.key, planning, self.snapshot)
                 self.snapshot = plan.members
                 self.blockers = plan.blockers
-                if plan.missing_triage and (
-                    not use_sibling_window or workflow.time() < self.sibling_deadline
-                ):
+                if plan.missing_triage and workflow.time() < self.sibling_deadline:
                     await _run_activity(PackageStreamActivities.submit_sibling_triage, plan.missing_triage)
                 for item in planning:
                     if self.pending.get(item.issue) != item:
@@ -605,7 +595,7 @@ class PackageStreamWorkflow:
                     )
                 )
             wait = WAIT_INTERVAL
-            if use_sibling_window and window_open:
+            if window_open:
                 remaining = self.sibling_deadline - workflow.time()
                 if remaining <= 0:
                     continue

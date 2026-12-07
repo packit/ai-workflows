@@ -141,12 +141,6 @@ async def cleanup_applicability(builddir: str | None) -> None:
 
 
 @activity.defn
-async def read_buildroot(state: TriageState, override: dict | None) -> tuple[bool, str] | None:
-    async with _gateway(state.jira_issue, override) as tools:
-        return await triage.read_rebuild_buildroot(state, tools)
-
-
-@activity.defn
 async def verify_existing_build(state: TriageState, override: dict | None) -> TriageState:
     async with _gateway(state.jira_issue, override) as tools:
         await triage.verify_already_fixed(state, tools)
@@ -185,7 +179,6 @@ class TriageAnalysisWorkflow:
         if parent is None or parent.workflow_id != triage_issue_workflow_id(request.jira_issue):
             raise ApplicationError("Start analysis under the Jira issue Workflow ID", non_retryable=True)
 
-        verified_builds = workflow.patched("triage-verified-builds-v1")
         state = TriageState(jira_issue=request.jira_issue)
         triage_usage = None
         jira_fields = ()
@@ -220,7 +213,7 @@ class TriageAnalysisWorkflow:
 
             if step == "determine_target_branch":
                 state = await _execute(resolve_target, state, request)
-                step = triage.next_after_triage_target(state, verified_builds)
+                step = triage.next_after_triage_target(state)
 
             if step == "check_cve_applicability":
                 prepared = None
@@ -232,31 +225,24 @@ class TriageAnalysisWorkflow:
                             applicability = await applicability_agent.run(
                                 prepared.prompt, deps=app_context, **options
                             )
-                            step = triage.apply_cve_applicability(
-                                state, applicability.output, verified_builds
-                            )
+                            step = triage.apply_cve_applicability(state, applicability.output)
                         except (AgentRunError, ApplicationError, ActivityError, ValueError) as error:
                             workflow.logger.warning(
                                 "Applicability check failed for %s: %s", state.jira_issue, error
                             )
                             state.applicability_check_skipped = True
-                            step = triage.next_after_cve_applicability(state, verified_builds)
+                            step = triage.next_after_cve_applicability(state)
                 finally:
                     await _execute(cleanup_applicability, prepared.builddir if prepared else None)
                     state.applicability_local_clone = None
                     state.applicability_unpacked_sources = None
 
-            if verified_builds:
-                if step == "verify_already_fixed":
-                    state = await _execute(verify_existing_build, state, override)
-                if step == "verify_rebuild_buildroot":
-                    state = await _execute(
-                        verify_rebuild, state, override, request.defer_rebuild_check and not state.triage_only
-                    )
-            elif step == "verify_rebuild_buildroot" and (
-                not request.defer_rebuild_check or state.triage_only
-            ):
-                triage.apply_rebuild_buildroot(state, await _execute(read_buildroot, state, override))
+            if step == "verify_already_fixed":
+                state = await _execute(verify_existing_build, state, override)
+            elif step == "verify_rebuild_buildroot":
+                state = await _execute(
+                    verify_rebuild, state, override, request.defer_rebuild_check and not state.triage_only
+                )
 
         follow_up = request.follow_up_requested and not (request.triage_only_requested or state.triage_only)
         if request.triage_only_requested:

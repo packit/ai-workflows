@@ -643,23 +643,19 @@ async def run_in_worker_pod(
     activities: type[WorkerPodActivities] = WorkerPodActivities,
     run_timeout: timedelta,
     cleanup_retry_policy: RetryPolicy,
+    provision_timeout: timedelta,
     cleanup_error_type: str = "WorkerPodCleanupFailed",
-    provision_timeout: timedelta | None = None,
 ) -> Result:
     """Run workflow steps on a pod's queue and confirm cleanup on every exit."""
     try:
         await workflow.execute_activity_method(
             activities.provision_pod,
             pod,
-            schedule_to_close_timeout=provision_timeout or timedelta(minutes=6),
-            start_to_close_timeout=provision_timeout or timedelta(minutes=5),
+            schedule_to_close_timeout=provision_timeout,
+            start_to_close_timeout=provision_timeout,
             heartbeat_timeout=timedelta(seconds=75),
             cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
-            retry_policy=(
-                RetryPolicy(maximum_interval=timedelta(seconds=30))
-                if provision_timeout
-                else RetryPolicy(maximum_attempts=2)
-            ),
+            retry_policy=RetryPolicy(maximum_interval=timedelta(seconds=30)),
         )
         watch = workflow.start_activity_method(
             activities.watch_pod,

@@ -270,11 +270,7 @@ class TriageIngressWorkflow:
                         request, pod_id, priority=JiraLabels.TODO.value in intent.triggers
                     )
                     skipped = result.skipped_reason
-                    if (
-                        skipped is not None
-                        and not request.dry_run
-                        and workflow.patched("triage-clear-in-progress-on-late-skip-v1")
-                    ):
+                    if skipped is not None and not request.dry_run:
                         await _run_activity(
                             apply_triage_labels, request, [], [JiraLabels.TRIAGE_IN_PROGRESS.value]
                         )

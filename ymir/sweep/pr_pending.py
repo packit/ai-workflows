@@ -25,6 +25,8 @@ State transitions:
 import re
 from urllib.parse import quote as urlquote
 
+import sentry_sdk
+
 from ymir.common.base_utils import fix_await
 from ymir.common.constants import ALLOWED_GITLAB_HOSTS, JiraLabels
 from ymir.common.github_api import github_api_get
@@ -50,6 +52,7 @@ async def _fetch_gitlab_mr_state(mr_url: str, m: re.Match) -> tuple[str, str | N
     try:
         data = await fix_await(gitlab_api_get(path, gitlab_url=f"https://{host}"))
     except Exception as exc:
+        sentry_sdk.capture_exception(exc)
         return "", f"GitLab API call failed for {mr_url}: {exc}"
     return data.get("state", ""), None
 
@@ -66,6 +69,7 @@ async def _fetch_github_pr_state(pr_url: str, m: re.Match) -> tuple[str, str | N
     try:
         data = await fix_await(github_api_get(f"repos/{owner_repo}/pulls/{pr_number}"))
     except Exception as exc:
+        sentry_sdk.capture_exception(exc)
         return "", f"GitHub API call failed for {pr_url}: {exc}"
 
     gh_state = data.get("state", "")

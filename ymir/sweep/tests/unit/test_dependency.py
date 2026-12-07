@@ -2,6 +2,7 @@
 
 import pytest
 import requests
+import sentry_sdk
 from flexmock import flexmock
 
 from ymir.common.brew import BrewBuild
@@ -216,9 +217,13 @@ async def test_error_when_get_issue_raises_http_error(monkeypatch):
     monkeypatch.setattr("ymir.sweep.dependency.get_issue", raise_http)
 
     issue = _make_issue_with_comment()
+    captured = []
+    flexmock(sentry_sdk).should_receive("capture_exception").replace_with(captured.append).once()
+
     result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
 
     assert result.action == "error"
+    assert isinstance(captured[0], requests.HTTPError)
 
 
 @pytest.mark.asyncio
@@ -243,10 +248,14 @@ async def test_error_when_check_build_raises(monkeypatch):
     )
 
     issue = _make_issue_with_comment()
+    captured = []
+    flexmock(sentry_sdk).should_receive("capture_exception").replace_with(captured.append).once()
+
     result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
 
     assert result.action == "error"
     assert "Koji unreachable" in result.detail
+    assert isinstance(captured[0], RuntimeError)
 
 
 @pytest.mark.asyncio

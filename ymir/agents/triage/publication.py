@@ -482,13 +482,14 @@ async def claim_triage_request(request: TriagePublicationRequest) -> None:
 
 
 async def execute_triage_request(
-    request: TriagePublicationRequest, execution_id: str
+    request: TriagePublicationRequest, execution_id: str, *, priority: bool = False
 ) -> TriagePublicationResult:
     pod = WorkerPod(
         f"ymir-triage-{execution_id}",
         request.analysis.jira_issue,
         request.dry_run,
         sustaining=request.analysis.bucket == TriageBucket.SUSTAINING,
+        priority=priority,
     )
     return await run_in_worker_pod(
         pod,

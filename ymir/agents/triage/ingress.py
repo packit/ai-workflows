@@ -248,7 +248,9 @@ class TriageIngressWorkflow:
                 if skipped is None:
                     pod_identity = f"{info.first_execution_run_id}:{intent.update_id}"
                     pod_id = sha256(pod_identity.encode()).hexdigest()[:36]
-                    result = await execute_triage_request(request, pod_id)
+                    result = await execute_triage_request(
+                        request, pod_id, priority=JiraLabels.TODO.value in intent.triggers
+                    )
                     skipped = result.skipped_reason
                     if result.coordinated_handoffs:
                         state = result.analysis.state

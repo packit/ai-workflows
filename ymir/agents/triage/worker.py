@@ -15,6 +15,7 @@ from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxR
 from ymir.agents.temporal_worker import serve_worker_pod
 from ymir.agents.temporal_worker_pods import PodProvisioner
 from ymir.agents.triage import analysis
+from ymir.agents.triage.admission import TriagePodAdmissionClient, TriagePodAdmissionWorkflow
 from ymir.agents.triage.ingress import INGRESS_ACTIVITIES, TriageIngressWorkflow
 from ymir.agents.triage.package_coordination import (
     PackageStreamActivities,
@@ -29,7 +30,12 @@ from ymir.agents.triage.pydantic_agent import configured_model
 from ymir.agents.utils import resolve_chat_model_override
 from ymir.common.mock_repos import cleanup_mock_gitconfig, load_all_fixture_configs, setup_mock_repos
 
-CONTROL_WORKFLOWS = [TriageRequestReceiptWorkflow, TriageIngressWorkflow, PackageStreamWorkflow]
+CONTROL_WORKFLOWS = [
+    TriageRequestReceiptWorkflow,
+    TriageIngressWorkflow,
+    PackageStreamWorkflow,
+    TriagePodAdmissionWorkflow,
+]
 
 
 def _control_activities(client: Client, queue: str):
@@ -45,7 +51,7 @@ def _control_activities(client: Client, queue: str):
 
 
 def create_triage_control_worker(client: Client, queue: str, provisioner: PodProvisioner) -> Worker:
-    pods = TriagePodActivities(provisioner)
+    pods = TriagePodActivities(provisioner, TriagePodAdmissionClient(client, queue))
     return Worker(
         client,
         task_queue=queue,

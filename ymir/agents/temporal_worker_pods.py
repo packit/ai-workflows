@@ -51,6 +51,7 @@ class WorkerPod:
     jira_issue: str | None
     dry_run: bool
     sustaining: bool = False
+    priority: bool = False
 
     @property
     def task_queue(self) -> str:
@@ -319,7 +320,7 @@ class PodmanPodProvisioner:
                 *command,
             )
 
-    async def create(self, pod: WorkerPod) -> None:
+    async def create(self, pod: WorkerPod, *, wait_for_capacity: bool = True) -> None:
         if pod.sustaining:
             raise ApplicationError("The sustaining execution profile requires OpenShift", non_retryable=True)
         if self.dry_run_only and not pod.dry_run:
@@ -336,6 +337,8 @@ class PodmanPodProvisioner:
                         pod.name,
                     )
                     break
+            if not wait_for_capacity:
+                raise _pod_capacity_unavailable("All Podman execution pod slots are in use")
             activity.heartbeat()
             await asyncio.sleep(POLL_SECONDS)
         common = {"GIT_REPO_BASEPATH": WORKSPACE}
@@ -599,6 +602,9 @@ class WorkerPodActivities:
     async def provision_pod(self, pod: WorkerPod) -> None:
         activity.heartbeat()
         await self.provisioner.create(pod)
+        await self._wait_until_ready(pod)
+
+    async def _wait_until_ready(self, pod: WorkerPod) -> None:
         while not await self.provisioner.ready(pod):
             activity.heartbeat()
             await asyncio.sleep(POLL_SECONDS)

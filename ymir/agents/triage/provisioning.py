@@ -1,17 +1,29 @@
 """Pod configuration and Temporal activity names for triage."""
 
+import logging
 from datetime import timedelta
 
 from temporalio import activity
+from temporalio.exceptions import TemporalError
 
 from ymir.agents.temporal_worker_pods import (
     OpenShiftPodProvisioner,
+    PodmanPodProvisioner,
+    PodProvisioner,
     WorkerPod,
     WorkerPodActivities,
     WorkerPodConfig,
+    _pod_capacity_unavailable,
+)
+from ymir.agents.triage.admission import (
+    AdmissionAttempt,
+    AdmissionDecision,
+    AdmissionResult,
+    TriagePodAdmissionClient,
 )
 
 TRIAGE_PROVISION_TIMEOUT = timedelta(hours=3)
+logger = logging.getLogger(__name__)
 
 TRIAGE_WORKER_POD = WorkerPodConfig(
     workflow="triage",
@@ -44,10 +56,38 @@ class OpenShiftTriagePodProvisioner(OpenShiftPodProvisioner):
 
 
 class TriagePodActivities(WorkerPodActivities):
+    def __init__(self, provisioner: PodProvisioner, admission: TriagePodAdmissionClient):
+        super().__init__(provisioner)
+        self.admission = admission
+
     # Keep the names recorded in existing Temporal histories.
     @activity.defn(name="provision_triage_pod")
     async def provision_pod(self, pod: WorkerPod) -> None:
-        await super().provision_pod(pod)
+        activity.heartbeat()
+        info = activity.info()
+        attempt_id = f"{info.workflow_run_id}/{info.activity_id}/{info.attempt}"
+        decision = await self.admission.acquire(AdmissionAttempt(pod.name, attempt_id, pod.priority))
+        if decision == AdmissionDecision.WAIT:
+            raise _pod_capacity_unavailable("Waiting for a turn to provision a triage pod")
+        activity.heartbeat()
+        if decision == AdmissionDecision.CREATE:
+            await self._create_admitted_pod(pod, attempt_id)
+        activity.heartbeat()
+        await self._wait_until_ready(pod)
+
+    async def _create_admitted_pod(self, pod: WorkerPod, attempt_id: str) -> None:
+        created = False
+        try:
+            if isinstance(self.provisioner, PodmanPodProvisioner):
+                await self.provisioner.create(pod, wait_for_capacity=False)
+            else:
+                await self.provisioner.create(pod)
+            created = True
+        finally:
+            try:
+                await self.admission.finish(AdmissionResult(pod.name, attempt_id, created))
+            except TemporalError:
+                logger.warning("Could not release the triage creation claim for %s", pod.name, exc_info=True)
 
     @activity.defn(name="watch_triage_pod")
     async def watch_pod(self, pod: WorkerPod) -> None:
@@ -55,4 +95,8 @@ class TriagePodActivities(WorkerPodActivities):
 
     @activity.defn(name="delete_triage_pod")
     async def delete_pod(self, pod: WorkerPod) -> None:
+        try:
+            await self.admission.cancel(pod.name)
+        except TemporalError:
+            logger.warning("Could not cancel triage admission for %s", pod.name, exc_info=True)
         await super().delete_pod(pod)

@@ -530,11 +530,10 @@ TEMPORAL_TEST_ADDRESS=127.0.0.1:7233 TEMPORAL_TEST_REDIS_URL=redis://127.0.0.1:6
 ### Run triage through Temporal
 
 Jira discovery, sweeps, the CLI, and retries submit directly to the issue
-workflow `triage/<JIRA-KEY>`. Triage uses `triggered_by` to select user priority.
-`user` covers CLI and authorized Jira requests and preserves that priority
-when recovering a user request. Admin submissions use `retry` without a Jira
-retry label and follow the standard package policy unless `--user-triggered`
-is passed.
+workflow `triage/<JIRA-KEY>`. The `triggered_by` value records whether work is
+maintainer-triggered for Jira notifications and downstream routing. Admin
+submissions use `retry` and follow the standard package policy unless
+`--user-triggered` is passed.
 The shared worker runs Temporal task queues.
 OpenShift and local Compose provision a dedicated worker and gateway pod for
 each request. The local Compose pipeline, standalone Make target, and
@@ -567,9 +566,11 @@ The OpenShift controller admits up to six active triage pods in its namespace
 by default. Set `YMIR_TRIAGE_MAX_ACTIVE_PODS` to a positive integer in the
 `temporal-triage-env` ConfigMap and restart the controller to change the cap.
 Production and staging also share the cluster's quota for pods with an active
-deadline. Requests waiting for capacity retry through Temporal for up to three
-hours. The same three-hour provisioning deadline covers pod scheduling and
-initial readiness.
+deadline. The shared Temporal admission workflow gives waiting requests from
+an authorized `ymir_todo` label first access to a free pod slot. Requests in
+the same priority tier keep their order while retrying for capacity, and active
+pods finish normally. The three-hour provisioning deadline covers the wait
+for capacity, pod scheduling, and initial readiness.
 [Worker-pod template](openshift/templates/temporal-worker-pod.yml)
 
 An acknowledgement records the manual request ID and mode in Jira. The

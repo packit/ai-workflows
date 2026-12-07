@@ -116,6 +116,24 @@ async def test_podman_pod_passes_request_mode_to_both_containers(dry_run_only, d
         assert (env.get("MOCK_JIRA") == "true") == dry_run_only
 
 
+@pytest.mark.asyncio
+async def test_podman_capacity_wait_returns_control_to_triage_admission():
+    provisioner = PodmanPodProvisioner(
+        ("podman-remote",), "network", {}, {}, "temporal:7233", "testing", "controller", TRIAGE_WORKER_POD
+    )
+
+    async def no_slot(pod):
+        return None
+
+    flexmock(provisioner).should_receive("_slot").replace_with(no_slot).once()
+    flexmock(provisioner).should_receive("_container").never()
+    with pytest.raises(ApplicationError) as error:
+        await provisioner.create(
+            WorkerPod("ymir-triage-fixture", "RHEL-987654", True), wait_for_capacity=False
+        )
+    assert error.value.type == "WorkerPodCapacityUnavailable"
+
+
 @pytest.mark.parametrize("sustaining", [False, True])
 def test_openshift_triage_pod_manifest(sustaining):
     backend = OpenShiftTriagePodProvisioner(

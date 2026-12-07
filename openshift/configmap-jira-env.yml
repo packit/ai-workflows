@@ -2,6 +2,8 @@ apiVersion: v1
 data:
   JIRA_URL: https://redhat.atlassian.net/
   JIRA_EMAIL: redhat-ymir-agent@redhat.com
+  # Other bot accounts whose Ymir triage comments the sweeps act on (comma-separated)
+  JIRA_TRUSTED_COMMENTER_EMAILS: rhel-se-jotnar-admin@redhat.com
 immutable: false
 kind: ConfigMap
 metadata:

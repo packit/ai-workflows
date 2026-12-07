@@ -39,7 +39,9 @@ def parse_ymir_comment(issue: FullIssue) -> CommentData | None:
 
     Searches the issue's comments (``JiraComment`` objects with ``.body``,
     ``.id``, ``.authorName``, ``.created`` fields) in reverse chronological
-    order for the latest one containing the Ymir triage marker.  Extracts
+    order for the latest one containing the Ymir triage marker and authored
+    by ``JIRA_EMAIL`` or one of the comma-separated
+    ``JIRA_TRUSTED_COMMENTER_EMAILS`` (other Ymir bot accounts).  Extracts
     structured fields via regex from the ``*Blocker*:``, ``*Waiting for*:``
     / ``*Waiting for at least one of*:``, and ``*Summary*:`` lines.
 
@@ -56,10 +58,14 @@ def parse_ymir_comment(issue: FullIssue) -> CommentData | None:
     jira_email = os.environ.get("JIRA_EMAIL")
     if not jira_email:
         raise OSError("JIRA_EMAIL environment variable is not set")
+    trusted_emails = {
+        jira_email,
+        *filter(None, os.environ.get("JIRA_TRUSTED_COMMENTER_EMAILS", "").split(",")),
+    }
 
     ymir_comment = None
     for comment in reversed(issue.comments):
-        if _YMIR_TRIAGE_AGENT_COMMENT_MARKER in comment.body and comment.authorEmail == jira_email:
+        if _YMIR_TRIAGE_AGENT_COMMENT_MARKER in comment.body and comment.authorEmail in trusted_emails:
             ymir_comment = comment
             break
 

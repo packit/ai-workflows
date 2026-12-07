@@ -23,6 +23,7 @@ from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import (
     TriageBucket,
     TriageIntent,
+    submit_triage_admission,
     submit_triage_intent,
     triage_issue_workflow_id,
 )
@@ -206,6 +207,90 @@ async def test_ingress_serializes_requests_and_reports_failure(monkeypatch):
             (follow_up.request_id, "skipped")
         ]
         assert len([step for step in steps if step[:2] == ("ack", manual.request_id)]) == 1
+
+
+@pytest.mark.asyncio
+async def test_admission_outcome_survives_closed_run_and_corrected_bucket(monkeypatch):
+    client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
+    queue = f"triage-admission-result-{uuid4().hex}"
+    issue = f"RHEL-{uuid4().int}"
+    monkeypatch.setenv("TEMPORAL_TRIAGE_CONTROL_QUEUE", queue)
+    created = asyncio.Event()
+    release = asyncio.Event()
+    begun = []
+
+    @activity.defn(name="prepare_triage_intent")
+    async def prepare(intent: TriageIntent) -> TriagePublicationRequest:
+        return TriagePublicationRequest(
+            TriageAnalysisRequest(issue, {}, 1, bucket=intent.bucket), intent.request_id, dry_run=False
+        )
+
+    @activity.defn(name="check_triage_intent")
+    async def check(request: TriagePublicationRequest, intent: TriageIntent) -> str | None:
+        return ingress.BUCKET_MISMATCH if intent.bucket == TriageBucket.STANDARD else None
+
+    @activity.defn(name="begin_triage_intent")
+    async def begin(request: TriagePublicationRequest, intent: TriageIntent, skipped: bool) -> None:
+        begun.append((intent.request_id, skipped))
+
+    @activity.defn(name="provision_triage_pod")
+    async def provision(pod: WorkerPod) -> None:
+        created.set()
+        await release.wait()
+        raise ApplicationError("Fixture stop", non_retryable=True)
+
+    @activity.defn(name="delete_triage_pod")
+    async def delete(pod: WorkerPod) -> None:
+        pass
+
+    @activity.defn(name="record_triage_failure")
+    async def fail(request: TriagePublicationRequest, run_id: str) -> None:
+        pass
+
+    def receipt(intent):
+        request = TriagePublicationRequest(
+            TriageAnalysisRequest(issue, {}, 1), intent.request_id, dry_run=False
+        )
+        return request.receipt_workflow_id()
+
+    standard = TriageIntent(issue, "fixture:standard", "retry", dry_run=False)
+    sustaining = TriageIntent(
+        issue, "fixture:sustaining", "retry", dry_run=False, bucket=TriageBucket.SUSTAINING
+    )
+    async with Worker(
+        client,
+        task_queue=queue,
+        workflows=[TriageIngressWorkflow, TriageRequestReceiptWorkflow],
+        activities=[prepare, check, begin, provision, delete, fail],
+        workflow_runner=SandboxedWorkflowRunner(
+            restrictions=SandboxRestrictions.default.with_passthrough_modules(
+                TriageIngressWorkflow.__module__, TriageRequestReceiptWorkflow.__module__
+            )
+        ),
+    ):
+        skipped = await submit_triage_admission(client, standard, receipt_workflow_id=receipt(standard))
+        assert skipped == {"status": "skipped", "detail": ingress.BUCKET_MISMATCH}
+        first = client.get_workflow_handle(triage_issue_workflow_id(issue))
+        await asyncio.wait_for(first.result(), timeout=15)
+        # A lost script response must recover the same decision even after the
+        # ingress closes, rather than starting a new duplicate workflow.
+        assert (
+            await submit_triage_admission(client, standard, receipt_workflow_id=receipt(standard)) == skipped
+        )
+        assert begun == []
+
+        admitted = await submit_triage_admission(client, sustaining, receipt_workflow_id=receipt(sustaining))
+        assert admitted == {"status": "admitted", "detail": None}
+        await asyncio.wait_for(created.wait(), timeout=15)
+        assert begun == [(sustaining.request_id, False)]
+        result = await submit_triage_admission(client, sustaining, receipt_workflow_id=receipt(sustaining))
+        assert result == admitted
+        release.set()
+        with pytest.raises(WorkflowFailureError):
+            await asyncio.wait_for(client.get_workflow_handle(first.id).result(), timeout=15)
+        result = await submit_triage_admission(client, sustaining, receipt_workflow_id=receipt(sustaining))
+        assert result == admitted
+        assert begun == [(sustaining.request_id, False)]
 
 
 @pytest.mark.asyncio

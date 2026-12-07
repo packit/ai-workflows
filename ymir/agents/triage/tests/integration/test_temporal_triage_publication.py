@@ -278,7 +278,8 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
                 allow_coordination.set()
                 await asyncio.wait_for(coordination_runs[first.request_id].result(), timeout=20)
                 assert labels == {"fixture-label", JiraLabels.TRIAGED_BACKPORT.value}
-                assert attempts[first_request.operation_id(f"handoff:{FIX_QUEUE}")] == 2
+                # The coordinator reconciles the accepted handoff from its receipt.
+                assert attempts[first_request.operation_id(f"handoff:{FIX_QUEUE}")] == 1
                 assert len(popped) == 1
                 assert popped[0].user_triggered is True
                 assert popped[0].metadata["jira_issue"] == ISSUE

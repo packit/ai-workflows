@@ -187,7 +187,8 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
     db.executescript("""
         CREATE TEMP VIEW IF NOT EXISTS browser_trace_spans AS
             SELECT * FROM spans
-            WHERE name != 'TriageIngressWorkflow' AND name NOT GLOB '*:TriageIngressWorkflow';
+            WHERE name != 'TriageIngressWorkflow' AND name NOT GLOB '*:TriageIngressWorkflow'
+              AND COALESCE(json_extract(attributes, '$."ymir.triage.ingress_terminal".boolValue'), 0) != 1;
         CREATE TEMP VIEW IF NOT EXISTS grouped_triage_sources AS
             WITH temporal_spans AS (
                 SELECT trace_id AS raw_trace_id, span_id, parent_span_id, name,
@@ -259,7 +260,23 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
             UNION ALL
             SELECT t.trace_id, substr(t.trace_id, 17), '', 'TriageWorkflow', MIN(s.start_time),
                    MAX(s.end_time), 0, t.jira_issue, NULL,
-                   '{"temporal.grouped":{"boolValue":true}}', 'TriageWorkflow',
+                   CASE WHEN EXISTS (
+                       SELECT 1 FROM spans terminal
+                       WHERE terminal.name = 'Terminal:TriageIngressWorkflow'
+                         AND terminal.jira_issue = t.jira_issue
+                         AND terminal.end_time IS NOT NULL
+                         AND json_extract(
+                             terminal.attributes, '$."ymir.triage.ingress_terminal".boolValue'
+                         ) = 1
+                         AND json_extract(
+                             terminal.attributes, '$.temporalWorkflowID.stringValue'
+                         ) = 'triage/' || t.jira_issue
+                         AND triage_trace_id(
+                             json_extract(terminal.attributes, '$.temporalWorkflowID.stringValue'),
+                             json_extract(terminal.attributes, '$.temporalRunID.stringValue')
+                         ) = t.trace_id
+                   ) THEN '{"temporal.grouped":{"boolValue":true},"temporal.terminal":{"boolValue":true}}'
+                     ELSE '{"temporal.grouped":{"boolValue":true}}' END, 'TriageWorkflow',
                    CASE WHEN COUNT(DISTINCT s.workstream_name) = 1 THEN MAX(s.workstream_name) END
             FROM grouped_triage_sources t JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id
             GROUP BY t.trace_id, t.jira_issue;

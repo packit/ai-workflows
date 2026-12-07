@@ -8,7 +8,7 @@ or entries recorded for a payload that never parsed into a `Task` in the first
 place, have no `queue`/`task` to requeue and are reported as non-requeueable.
 
 Historical triage tasks are submitted to Temporal with a stable request ID.
-The error entry remains until submission is accepted. Jira labels are left to
+The error entry remains until the request passes admission. Jira labels are left to
 the Temporal workflow. Other tasks retain their original Redis retry behavior.
 
 The task's `attempts` counter is reset to 0 before requeuing. By default,
@@ -285,10 +285,12 @@ def atomic_requeue(
     return int(out.strip())
 
 
-def triage_request_id(source_queue: str, raw_entry: str, error_id: int) -> str:
+def triage_request_id(
+    source_queue: str, raw_entry: str, error_id: int, bucket: str = "standard", generation: int = 0
+) -> str:
     """Use the same update ID when retrying an ambiguous submission."""
     digest = hashlib.sha256(f"{source_queue}\0{raw_entry}".encode()).hexdigest()
-    return f"error-list:{error_id}:{digest}"
+    return f"error-list:{error_id}:admission:{bucket}:{generation}:{digest}"
 
 
 def submit_triage(
@@ -312,6 +314,8 @@ def submit_triage(
         issue,
         "--request-id",
         request_id,
+        "--wait-for-admission",
+        "--json",
     ]
     if user_triggered:
         cmd.append("--user-triggered")
@@ -333,6 +337,18 @@ def submit_triage(
         sys.exit(
             f"error: Temporal submission failed: {detail}; error entry retained. "
             "Retry with the same error ID."
+        )
+    try:
+        result = json.loads(proc.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        sys.exit(
+            "error: invalid Temporal admission response; error entry retained. Retry with the same error ID."
+        )
+    if not isinstance(result, dict) or result.get("status") != "admitted":
+        detail = result.get("detail") or result.get("status") if isinstance(result, dict) else None
+        sys.exit(
+            f"error: Temporal did not admit the request ({detail or 'unknown response'}); "
+            "error entry retained. Retry with the same error ID and correct --bucket if needed."
         )
 
 
@@ -399,7 +415,15 @@ def main() -> None:
         help="Set user_triggered=true for maintainer comments and labels (priority queue either way)",
     )
     ap.add_argument("--bucket", choices=("standard", "sustaining"), help="Override the triage bucket")
+    ap.add_argument(
+        "--retry-generation",
+        type=int,
+        default=0,
+        help="Use a new generation after a confirmed rejection (default: 0)",
+    )
     args = ap.parse_args()
+    if args.retry_generation < 0:
+        ap.error("--retry-generation must be non-negative")
 
     blob = fetch_via_oc(args.queue, args.deployment)
     found = find_entry(blob, args.error_id)
@@ -427,16 +451,16 @@ def main() -> None:
         sys.exit(f"error: entry {args.error_id} has no valid Jira issue key; nothing requeued.")
 
     if _workflow_from_queue(target_queue) == "triage":
-        request_id = triage_request_id(args.queue, raw, args.error_id)
+        bucket = args.bucket or (
+            "sustaining" if target_queue.removesuffix("_todo").endswith("_sustaining") else "standard"
+        )
+        request_id = triage_request_id(args.queue, raw, args.error_id, bucket, args.retry_generation)
         triage_only = task.get("triage_only") is True
         force_cve_triage = metadata.get("force_cve_triage") is True
         print(f"Submitting error_id={args.error_id} ({jira_issue}) to Temporal (request {request_id})")
         if args.dry_run:
             print(f"[dry-run] Would submit via {args.triage_deployment}, then remove from {args.queue}.")
             return
-        bucket = args.bucket or (
-            "sustaining" if target_queue.removesuffix("_todo").endswith("_sustaining") else "standard"
-        )
         arguments = (
             args.triage_deployment,
             jira_issue,
@@ -453,15 +477,15 @@ def main() -> None:
             removed = remove_entry(args.deployment, args.queue, raw, args.error_id)
         except (SystemExit, ValueError) as exc:
             sys.exit(
-                f"error: Temporal accepted the request but removing the entry failed: {exc}. "
+                f"error: Temporal admitted the request but removing the entry failed: {exc}. "
                 f"Request ID: {request_id}"
             )
         if not removed:
             sys.exit(
-                f"error: Temporal accepted the request, but entry {args.error_id} was no longer "
+                f"error: Temporal admitted the request, but entry {args.error_id} was no longer "
                 f"in {args.queue}. Request ID: {request_id}"
             )
-        print(f"✓ Accepted by Temporal and removed from {args.queue}.")
+        print(f"✓ Admitted by Temporal and removed from {args.queue}.")
         return
 
     old_attempts = task.get("attempts", 0)

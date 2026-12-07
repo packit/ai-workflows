@@ -10,9 +10,9 @@ from pathlib import Path
 
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio.client import Client
-from temporalio.contrib.opentelemetry import TracingInterceptor
 
 from ymir.agents.observability import setup_observability
+from ymir.agents.temporal_tracing import YmirTracingInterceptor
 from ymir.agents.temporal_worker_pods import READY_FILE
 from ymir.common.temporal_tls import temporal_tls_config
 
@@ -28,7 +28,7 @@ async def connect_worker_client(address: str, namespace: str, *, shared_workstre
         namespace=namespace,
         tls=temporal_tls_config(),
         plugins=[PydanticAIPlugin()],
-        interceptors=[TracingInterceptor()],
+        interceptors=[YmirTracingInterceptor()],
     )
 
 

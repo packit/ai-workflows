@@ -72,6 +72,42 @@ async def test_recover_coordination_uses_configured_control_queue(monkeypatch, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["admitted", "skipped", "failed"])
+async def test_admin_outputs_structured_admission_outcome(status, capsys):
+    client = object()
+
+    async def connect():
+        return client
+
+    async def admit(connection, intent, *, receipt_workflow_id):
+        assert connection is client
+        assert intent.issue == "RHEL-1" and intent.request_id == "retry-id"
+        request = TriagePublicationRequest(TriageAnalysisRequest("RHEL-1", {}, 1), "retry-id", dry_run=False)
+        assert receipt_workflow_id == request.receipt_workflow_id()
+        return {"status": status, "detail": "fixture"}
+
+    flexmock(admin).should_receive("connect_triage_ingress").replace_with(connect).once()
+    flexmock(admin).should_receive("submit_triage_admission").replace_with(admit).once()
+    await admin.main(
+        Namespace(
+            command="submit",
+            issue="RHEL-1",
+            request_id="retry-id",
+            dry_run=False,
+            user_triggered=False,
+            force_cve_triage=False,
+            triage_only=False,
+            wait=False,
+            wait_for_admission=True,
+            json=True,
+            retry_errored=False,
+            bucket="standard",
+        )
+    )
+    assert json.loads(capsys.readouterr().out) == {"status": status, "detail": "fixture"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("has_error_label", [True, False])
 async def test_retry_errored_requires_jira_marker_and_clears_it_when_admitted(has_error_label):
     issue = "RHEL-1"

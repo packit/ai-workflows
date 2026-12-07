@@ -640,18 +640,17 @@ async def _run_request(
     if not inputs.dry_run:
         if on_publication:
             on_publication()
-        if state.triage_result.resolution in FIX_RESOLUTIONS:
-            seen = set()
-            for proposal in result.jira_fields:
-                key = json.dumps(proposal.model_dump(mode="json", exclude_none=True), sort_keys=True)
-                if key not in seen:
-                    await execute(
-                        apply_triage_jira_fields,
-                        request,
-                        proposal,
-                        operation_id=request.operation_id(f"fields:{key}"),
-                    )
-                    seen.add(key)
+        seen = set()
+        for proposal in result.jira_fields:
+            key = json.dumps(proposal.model_dump(mode="json", exclude_none=True), sort_keys=True)
+            if key not in seen:
+                await execute(
+                    apply_triage_jira_fields,
+                    request,
+                    proposal,
+                    operation_id=request.operation_id(f"fields:{key}"),
+                )
+                seen.add(key)
         if held:
             if (key := package_stream(state)) is None:
                 raise ApplicationError("Cannot identify the Jira package-stream", non_retryable=True)

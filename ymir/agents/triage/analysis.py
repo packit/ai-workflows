@@ -30,7 +30,12 @@ from ymir.agents.triage.local_tools import call_local_tool
 from ymir.agents.triage.pydantic_agent import invoke_pydantic_tool
 from ymir.common.config import rhel_config_override
 from ymir.common.mock_repos import get_mock_local_tool_env
-from ymir.common.models import AssessedApplicabilityResult, CVEEligibilityResult, TriageOutputSchema
+from ymir.common.models import (
+    AssessedApplicabilityResult,
+    CVEEligibilityResult,
+    Resolution,
+    TriageOutputSchema,
+)
 from ymir.common.temporal_tls import TEMPORAL_TLS_PATHS
 from ymir.common.utils import mcp_tools
 from ymir.tools.privileged.jira import SetJiraFieldsToolInput
@@ -171,6 +176,18 @@ async def _execute(fn, *args):
     )
 
 
+def _eligible_jira_fields(answer) -> tuple[SetJiraFieldsToolInput, ...]:
+    """Keep proposals when the model's initial finding is eligible for updates."""
+    if answer.output.resolution not in (Resolution.BACKPORT, Resolution.REBASE, Resolution.REBUILD):
+        return ()
+    return tuple(
+        SetJiraFieldsToolInput.model_validate(part.content)
+        for message in answer.new_messages()
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == "set_jira_fields"
+    )
+
+
 @workflow.defn(failure_exception_types=[ValueError])
 class TriageAnalysisWorkflow:
     @workflow.run
@@ -196,12 +213,7 @@ class TriageAnalysisWorkflow:
             }
             answer = await triage_model_agent.run(prompt, deps=context, **options)
             triage_usage = answer.usage
-            jira_fields = tuple(
-                SetJiraFieldsToolInput.model_validate(part.content)
-                for message in answer.new_messages()
-                for part in message.parts
-                if isinstance(part, ToolReturnPart) and part.tool_name == "set_jira_fields"
-            )
+            jira_fields = _eligible_jira_fields(answer)
             triage.apply_triage_output(state, answer.output)
             if getattr(answer.output.data, "fix_version", None):
                 state = await _execute(normalize_version, state, override)

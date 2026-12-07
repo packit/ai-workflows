@@ -7,15 +7,18 @@ import os
 import sys
 from uuid import uuid4
 
+from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import (
     CONTROL_QUEUE,
     TriageBucket,
     TriageIntent,
     connect_triage_ingress,
+    submit_triage_admission,
     submit_triage_intent,
     triage_issue_workflow_id,
 )
 from ymir.agents.triage.package_coordination import recover_package_coordination
+from ymir.agents.triage.publication import TriagePublicationRequest
 from ymir.common.constants import JiraLabels
 
 
@@ -36,7 +39,25 @@ async def main(args: argparse.Namespace) -> None:
         retry_label=JiraLabels.TRIAGE_ERRORED.value if args.retry_errored else None,
         bucket=TriageBucket(args.bucket),
     )
-    result = await submit_triage_intent(client, intent, wait=args.wait, retain_result=True)
+    if getattr(args, "wait_for_admission", False):
+        request = TriagePublicationRequest(
+            TriageAnalysisRequest(intent.issue.strip().upper(), {}, 1),
+            intent.request_id,
+            dry_run=intent.dry_run,
+        )
+        result = await submit_triage_admission(
+            client, intent, receipt_workflow_id=request.receipt_workflow_id()
+        )
+    else:
+        result = await submit_triage_intent(client, intent, wait=args.wait, retain_result=True)
+    if getattr(args, "json", False):
+        print(json.dumps(result))
+        return
+    if getattr(args, "wait_for_admission", False):
+        print(result.get("detail") or result["status"])
+        if result["status"] != "admitted":
+            raise SystemExit(1)
+        return
     if isinstance(result, str):
         print(f"{result} {intent.request_id} in {triage_issue_workflow_id(intent.issue)}")
     else:
@@ -56,7 +77,10 @@ if __name__ == "__main__":
     submit = actions.add_parser("submit")
     submit.add_argument("issue")
     submit.add_argument("--request-id")
-    submit.add_argument("--wait", action="store_true")
+    waits = submit.add_mutually_exclusive_group()
+    waits.add_argument("--wait", action="store_true")
+    waits.add_argument("--wait-for-admission", action="store_true")
+    submit.add_argument("--json", action="store_true", help="Print the result as JSON")
     submit.add_argument("--dry-run", action="store_true")
     submit.add_argument("--force-cve-triage", action="store_true")
     submit.add_argument("--user-triggered", action="store_true")

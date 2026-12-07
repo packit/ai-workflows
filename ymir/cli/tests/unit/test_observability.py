@@ -562,6 +562,58 @@ def test_grouped_browser_hides_ingress_lifecycle_but_keeps_triage_actions(trace_
     assert len(trace_server.query_spans("RHEL-30", {"trace_id": triage_trace})) == 3
 
 
+@pytest.mark.parametrize("status", ["success", "failure", "cancelled"])
+def test_grouped_terminal_marker_arrives_late_and_is_scoped_to_ingress_run(trace_db, status):
+    issue = "RHEL-30"
+    workflow = f"triage/{issue}"
+    trace_server.ingest_spans(
+        _projection_payload(
+            "1" * 32,
+            workflow,
+            "run-1",
+            [("a" * 16, "", "RunActivity:prepare_triage_intent", 100, {})],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            "2" * 32,
+            workflow,
+            "run-2",
+            [("b" * 16, "", "RunActivity:prepare_triage_intent", 110, {})],
+        )
+    )
+
+    def root(trace):
+        spans = trace_server.query_spans(issue, {"view": "grouped", "trace_id": trace})
+        assert all(not span["name"].endswith(":TriageIngressWorkflow") for span in spans)
+        return next(span for span in spans if span["name"] == "TriageWorkflow")
+
+    assert root("1" * 32)["attributes"].get("temporal.terminal") is None
+    # An SDK completion span without an explicit marker may come from a failed
+    # update handler while the workflow itself is still running.
+    trace_server.ingest_spans(
+        _projection_payload(
+            "3" * 32,
+            workflow,
+            "run-1",
+            [("c" * 16, "", "CompleteWorkflow:TriageIngressWorkflow", 120, {})],
+        )
+    )
+    assert root("1" * 32)["attributes"].get("temporal.terminal") is None
+    payload = _projection_payload(
+        "4" * 32,
+        workflow,
+        "run-1",
+        [("d" * 16, "", "Terminal:TriageIngressWorkflow", 130, {"result": status})],
+    )
+    payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"].append(
+        {"key": "ymir.triage.ingress_terminal", "value": {"boolValue": True}}
+    )
+    trace_server.ingest_spans(payload)
+    assert root("1" * 32)["attributes"]["temporal.terminal"] == {"boolValue": True}
+    assert root("2" * 32)["attributes"].get("temporal.terminal") is None
+
+
 def test_grouped_view_keeps_unlinked_ingress_and_analysis_runs_distinct(trace_db):
     issue = "RHEL-42"
     ingress = f"triage/{issue}"

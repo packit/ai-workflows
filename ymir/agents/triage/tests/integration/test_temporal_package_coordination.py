@@ -4,6 +4,7 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio import activity
 from temporalio.client import Client, WorkflowExecutionStatus
+from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -317,6 +319,109 @@ async def test_sibling_deadline_releases_available_finding_without_searching_jir
         assert released == [(item.issue, PlannedRelease(item.handoffs))]
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(not ADDRESS, reason="Set TEMPORAL_TEST_ADDRESS to a local Temporal server")
+@pytest.mark.parametrize("waiting_already_cleared", [False, True])
+async def test_partially_dispatched_release_resumes_before_planning_late_sibling(
+    monkeypatch, waiting_already_cleared
+):
+    token = uuid4().hex
+    package = f"sample-{token}"
+    first, late = (make_work(issue, package=package) for issue in ("RHEL-1", "RHEL-2"))
+    for item in (first, late):
+        item.state.triage_result = TriageOutputSchema(
+            resolution=Resolution.REBASE,
+            data=RebaseData(package=package, version="2.0", jira_issue=item.issue, fix_version="rhel-9.8.z"),
+        )
+        fix = publication._downstream_handoff(item.request, TriageAnalysisResult(item.state, True))
+        assert fix is not None
+        item.handoffs = [fix]
+    first.handoffs.append(_task_handoff(first.request, "reproducer_queue", {}, "reproducer"))
+    cases = {item.issue: item for item in (first, late)}
+    labels = {issue: [WAITING] for issue in cases}
+    receipts = {}
+    dispatched = []
+    planned = []
+    primary_accepted = asyncio.Event()
+    late_registered = asyncio.Event()
+    failed = False
+    monkeypatch.setenv("REDIS_URL", "redis://fixture")
+
+    async def discover(_key, pending, snapshot):
+        pending_keys = [item.issue for item in pending]
+        planned.append(pending_keys)
+        return [
+            JiraMember(issue, labels[issue], "New", ["rhel-9.8"])
+            for issue in dict.fromkeys([*snapshot, *pending_keys])
+        ]
+
+    async def jira(path, **_kwargs):
+        if path == "myself":
+            return {"accountId": "bot"}
+        return {"fields": {"labels": labels[path.split("/")[-1]], "status": {"name": "New"}}}
+
+    async def findings(issue, _account):
+        return [{"request_id": cases[issue].request.request_id}]
+
+    async def edit(request, add, remove):
+        issue = request.analysis.jira_issue
+        labels[issue] = [*sorted(set(labels[issue]).union(add).difference(remove))]
+
+    async def enqueue(handoff):
+        nonlocal failed
+        if handoff == first.handoffs[1] and not failed:
+            primary_accepted.set()
+            await late_registered.wait()
+            failed = True
+            raise ApplicationError("Injected failure after primary enqueue", non_retryable=True)
+        assert handoff.receipt_key not in receipts
+        receipts[handoff.receipt_key] = sha256(handoff.payload.encode()).hexdigest().encode()
+        dispatched.append(handoff)
+
+    async def mget(keys):
+        return [receipts.get(key) for key in keys]
+
+    @asynccontextmanager
+    async def redis(_url):
+        yield flexmock(mget=mget)
+
+    for name, stub in (
+        ("_discover", discover),
+        ("jira_api_get", jira),
+        ("_triage_findings", findings),
+        ("apply_triage_labels", edit),
+        ("enqueue_triage_handoff", enqueue),
+        ("redis_client", redis),
+    ):
+        flexmock(coordination).should_receive(name).replace_with(stub)
+
+    client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
+    queue = f"package-test-{token}"
+    submit = PackageStreamActivities(client, queue)
+    async with Worker(
+        client,
+        task_queue=queue,
+        workflows=[PackageStreamWorkflow],
+        activities=[plan_package_stream, coordination.release_coordinated_triage],
+        workflow_runner=SandboxedWorkflowRunner(
+            restrictions=SandboxRestrictions.default.with_passthrough_modules(
+                PackageStreamWorkflow.__module__
+            )
+        ),
+    ):
+        await submit.submit_package_coordination(first)
+        await asyncio.wait_for(primary_accepted.wait(), 15)
+        if waiting_already_cleared:
+            labels[first.issue].remove(WAITING)
+        await submit.submit_package_coordination(late)
+        late_registered.set()
+        handle = client.get_workflow_handle(first.key.workflow_id)
+        await asyncio.wait_for(handle.result(), 15)
+    assert dispatched == [*first.handoffs, *late.handoffs]
+    assert planned == [[first.issue], [late.issue]]
+    assert all(value == [JiraLabels.TRIAGED_REBASE.value] for value in labels.values())
+
+
 @pytest.mark.parametrize("resolution", [Resolution.REBASE, Resolution.REBUILD])
 @pytest.mark.parametrize(
     ("trigger_modes", "primary_index"),
@@ -561,13 +666,28 @@ async def test_package_discovery_uses_current_labels_for_the_submitting_issue():
     async def search(jql):
         assert 'component = "sample"' in jql
         assert "AND fixVersion in (" in jql
-        assert 'AND status not in ("Closed", "Done")' in jql
-        return [JiraMember(work.issue, [], "New", ["rhel-9.8"])]
+        assert 'key in ("RHEL-1", "RHEL-5")' in jql
+        assert 'AND labels = "SecurityTracking" AND status in ("New", "Planning")' in jql
+        return [
+            JiraMember(work.issue, [], "New", ["rhel-9.8"]),
+            JiraMember("RHEL-2", [], "New", ["rhel-9.8"]),
+            JiraMember("RHEL-3", ["SecurityTracking"], "Planning", ["rhel-9.8"]),
+            JiraMember("RHEL-4", ["SecurityTracking"], "In Progress", ["rhel-9.8"]),
+            JiraMember("RHEL-5", [], "Done", ["rhel-9.8"]),
+        ]
 
     flexmock(coordination).should_receive("jira_api_get").replace_with(latest)
     flexmock(coordination).should_receive("_search_members").replace_with(search)
-    [member] = await coordination._discover(work.key, [work], [])
-    assert member.labels == [WAITING]
+    members = await coordination._discover(work.key, [work], ["RHEL-5"])
+    by_issue = {member.issue: member for member in members}
+    assert by_issue.keys() == {"RHEL-1", "RHEL-3", "RHEL-5"}
+    assert by_issue[work.issue].labels == [WAITING]
+    plan = await coordination._plan_package_stream(work.key, [work], ["RHEL-5"], by_issue)
+    assert plan.members == ["RHEL-5"]
+    plan = await coordination._plan_package_stream(
+        work.key, [work], [], {key: by_issue[key] for key in ("RHEL-1", "RHEL-3")}
+    )
+    assert plan.missing_triage == {"RHEL-3": "initial"}
 
 
 @pytest.mark.asyncio

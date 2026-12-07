@@ -188,7 +188,8 @@ function aggregateLlmStats(spans) {
 }
 
 function isTraceComplete(spans) {
-  return spans.some(s => !s.parent_span_id && s.end_time && !getVal(s.attributes?.['temporal.grouped']));
+  return spans.some(s => !s.parent_span_id && s.end_time &&
+    (!getVal(s.attributes?.['temporal.grouped']) || getVal(s.attributes?.['temporal.terminal'])));
 }
 
 function fmtAgo(nanos) {
@@ -849,7 +850,8 @@ async function pollNewSpans(issue, traceId) {
         state.spanIds.add(s.span_id);
         changed = true;
       } else if (existing.end_time !== s.end_time || existing.status_code !== s.status_code ||
-                 existing.parent_span_id !== s.parent_span_id) {
+                 existing.parent_span_id !== s.parent_span_id ||
+                 getVal(existing.attributes?.['temporal.terminal']) !== getVal(s.attributes?.['temporal.terminal'])) {
         Object.assign(existing, s);
         changed = true;
       }

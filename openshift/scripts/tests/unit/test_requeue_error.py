@@ -266,12 +266,14 @@ def test_triage_submission_uses_stable_request_id_and_flags():
         "RHEL-1",
         "--request-id",
         "error-list:123",
+        "--wait-for-admission",
+        "--json",
         "--user-triggered",
         "--triage-only",
         "--force-cve-triage",
     ]
     flexmock(subprocess).should_receive("run").with_args(cmd, capture_output=True, timeout=90).and_return(
-        subprocess.CompletedProcess(cmd, 0, b"accepted", b"")
+        subprocess.CompletedProcess(cmd, 0, b'{"status":"admitted"}', b"")
     ).once()
     requeue_error.submit_triage("triage-controller", "RHEL-1", "error-list:123", True, True, True)
 
@@ -281,7 +283,7 @@ def test_triage_submission_passes_sustaining_bucket():
 
     def run(cmd, **_kwargs):
         captured.extend(cmd)
-        return subprocess.CompletedProcess(cmd, 0, b"accepted", b"")
+        return subprocess.CompletedProcess(cmd, 0, b'{"status":"admitted"}', b"")
 
     flexmock(subprocess).should_receive("run").replace_with(run).once()
     requeue_error.submit_triage("triage-controller", "RHEL-1", "id", False, False, False, "sustaining")
@@ -308,3 +310,31 @@ def test_triage_request_id_is_stable_and_scoped():
     assert requeue_error.triage_request_id("error_list", "raw", 42) != requeue_error.triage_request_id(
         "error_list", "other", 42
     )
+    assert requeue_error.triage_request_id("error_list", "raw", 42, "standard") != (
+        requeue_error.triage_request_id("error_list", "raw", 42, "sustaining")
+    )
+    assert requeue_error.triage_request_id("error_list", "raw", 42, generation=0) != (
+        requeue_error.triage_request_id("error_list", "raw", 42, generation=1)
+    )
+
+
+@pytest.mark.parametrize("response", [b'{"status":"skipped","detail":"bucket mismatch"}', b"{}", b"bad"])
+def test_triage_submission_retains_record_for_skipped_or_invalid_admission(response):
+    flexmock(subprocess).should_receive("run").and_return(
+        subprocess.CompletedProcess([], 0, response, b"")
+    ).once()
+    with pytest.raises(SystemExit, match="error entry retained"):
+        requeue_error.submit_triage("triage-controller", "RHEL-1", "id", False, False, False)
+
+
+def test_skipped_historical_triage_does_not_remove_entry(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["requeue_error.py", "42"])
+    entry = {"queue": "triage_queue", "task": {"metadata": {"issue": "RHEL-1"}}}
+    flexmock(requeue_error).should_receive("fetch_via_oc").and_return("blob")
+    flexmock(requeue_error).should_receive("find_entry").and_return(("raw", entry))
+    flexmock(requeue_error).should_receive("remove_entry").never()
+    flexmock(subprocess).should_receive("run").and_return(
+        subprocess.CompletedProcess([], 0, b'{"status":"skipped","detail":"bucket mismatch"}', b"")
+    ).once()
+    with pytest.raises(SystemExit, match=r"bucket mismatch.*error entry retained"):
+        requeue_error.main()

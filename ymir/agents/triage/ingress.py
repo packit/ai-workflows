@@ -187,6 +187,8 @@ class TriageIngressWorkflow:
         self.pending: deque[TriageIntent] = deque()
         self.waiting_for_result: set[str] = set()
         self.request_results: dict[str, dict] = {}
+        self.waiting_for_admission: set[str] = set()
+        self.admission_results: dict[str, dict] = {}
         self.pod_cleanup_failed = False
         self.bucket: TriageBucket | None = None
 
@@ -209,6 +211,24 @@ class TriageIngressWorkflow:
     @enqueue_and_wait.validator
     def validate_waiting_intent(self, intent: TriageIntent) -> None:
         self.validate_intent(intent)
+
+    @workflow.update
+    async def enqueue_and_wait_admission(self, intent: TriageIntent) -> dict:
+        """Wait until Jira validation and initial label changes have completed."""
+        self.bucket = intent.bucket
+        self.waiting_for_admission.add(intent.update_id)
+        self.pending.append(intent)
+        await workflow.wait_condition(lambda: intent.update_id in self.admission_results)
+        return self.admission_results.pop(intent.update_id)
+
+    @enqueue_and_wait_admission.validator
+    def validate_admission_intent(self, intent: TriageIntent) -> None:
+        self.validate_intent(intent)
+
+    def _complete_admission(self, intent: TriageIntent, status: str, detail: str | None = None) -> None:
+        if intent.update_id in self.waiting_for_admission:
+            self.waiting_for_admission.remove(intent.update_id)
+            self.admission_results[intent.update_id] = {"status": status, "detail": detail}
 
     def _complete_request(self, intent: TriageIntent, status: str, detail=None, result=None) -> None:
         if intent.update_id in self.waiting_for_result:
@@ -263,6 +283,7 @@ class TriageIngressWorkflow:
                             operation_id=request.operation_id("acknowledgement"),
                         )
                     await _run_activity(begin_triage_intent, request, intent, skipped is not None)
+                self._complete_admission(intent, "skipped" if skipped else "admitted", skipped)
                 if skipped is None:
                     pod_identity = f"{info.first_execution_run_id}:{intent.update_id}"
                     pod_id = sha256(pod_identity.encode()).hexdigest()[:36]
@@ -296,9 +317,11 @@ class TriageIngressWorkflow:
                 )
             except FailureError as error:
                 if isinstance(error, ApplicationError) and error.type == REQUEST_ALREADY_STARTED:
+                    self._complete_admission(intent, "duplicate", "The request was already submitted.")
                     outcomes.append(TriageIntentOutcome(intent.request_id, "duplicate"))
                     self._complete_request(intent, "duplicate")
                 else:
+                    self._complete_admission(intent, "failed", str(error))
                     last_failure = error
                     failed.append(intent.request_id)
                     self._complete_request(intent, "failed", str(error))
@@ -324,6 +347,7 @@ class TriageIngressWorkflow:
                         TriageIntentOutcome(item.request_id, "unstarted") for item in self.pending
                     )
                     for item in self.pending:
+                        self._complete_admission(item, "unstarted", "An earlier pod could not be cleaned up.")
                         self._complete_request(item, "unstarted", "An earlier pod could not be cleaned up.")
                     break
             self.pending.popleft()

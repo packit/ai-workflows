@@ -8,10 +8,16 @@ to wait for the result. The retry uses the regular triage eligibility checks.
 
 Run `make show-error-list`, then `make requeue-error ERROR_ID=42` from this
 directory. Historical triage failures are submitted to Temporal with a stable
-request ID, retaining their triage-only and CVE override settings. Their error
-entry is removed only after Temporal accepts the submission. The workflow
-manages Jira labels. If submission cannot be confirmed, retry with the same
-error ID.
+request ID, retaining their triage-only and CVE override settings. The entry is
+removed only after the workflow validates and admits the request. A skipped or
+failed admission leaves the entry in place and reports the reason. If the issue
+has changed buckets, use `SUSTAINING=true` or `--bucket standard` as appropriate.
+If admission cannot be confirmed within the timeout, retry with the same error
+ID and bucket; the previous decision is recovered without starting another run.
+After a confirmed rejection, correct the issue and submit a fresh request with
+`python3 scripts/requeue_error.py 42 --retry-generation 1`.
+Keep that generation when retrying an uncertain response. The workflow manages
+Jira labels after admission.
 
 Other failures clear workflow-specific `ymir_*` labels through the MCP gateway
 and return the saved task to its priority queue with attempts reset to zero.

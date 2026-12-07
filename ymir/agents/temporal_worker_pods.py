@@ -27,6 +27,7 @@ READY_FILE = f"{WORKSPACE}/.temporal-worker-ready"
 GATEWAY_URL = "http://127.0.0.1:8000/sse"
 POLL_SECONDS = 3
 CAPACITY_RETRY_DELAY = timedelta(seconds=15)
+WORKER_POD_UNAVAILABLE = "WorkerPodUnavailable"
 Result = TypeVar("Result")
 
 WORKER_MOUNTS = {
@@ -379,7 +380,9 @@ class PodmanPodProvisioner:
             state = container["State"]
             if state["Status"] == "exited" and (container["RestartCount"] >= 2 or state["ExitCode"] == 0):
                 raise ApplicationError(
-                    f"Podman {role} for {pod.name} exited with code {state['ExitCode']}", non_retryable=True
+                    f"Podman {role} for {pod.name} exited with code {state['ExitCode']}",
+                    type=WORKER_POD_UNAVAILABLE,
+                    non_retryable=True,
                 )
             if not state["Running"]:
                 return False
@@ -579,7 +582,9 @@ class OpenShiftPodProvisioner:
             return False
         status = state.get("status", {})
         if status.get("phase") in {"Failed", "Succeeded"}:
-            raise ApplicationError(f"Execution pod {pod.name} exited", non_retryable=True)
+            raise ApplicationError(
+                f"Execution pod {pod.name} exited", type=WORKER_POD_UNAVAILABLE, non_retryable=True
+            )
         return any(c["type"] == "Ready" and c["status"] == "True" for c in status.get("conditions", []))
 
     async def delete(self, pod: WorkerPod) -> None:
@@ -620,7 +625,9 @@ class WorkerPodActivities:
                 unavailable += 1
                 if unavailable * POLL_SECONDS >= 30:
                     raise ApplicationError(
-                        f"Execution pod {pod.name} lost its worker or gateway", non_retryable=True
+                        f"Execution pod {pod.name} lost its worker or gateway",
+                        type=WORKER_POD_UNAVAILABLE,
+                        non_retryable=True,
                     )
             await asyncio.sleep(POLL_SECONDS)
 

@@ -58,6 +58,25 @@ def test_already_fixed_member_is_triaged():
     assert member.triaged
 
 
+@pytest.mark.parametrize(
+    "previous", [WAITING, JiraLabels.TRIAGED_BACKPORT.value, JiraLabels.TRIAGED_ALREADY_FIXED.value]
+)
+def test_open_member_with_triage_in_progress_is_not_triaged(previous):
+    member = JiraMember("RHEL-1", [previous, JiraLabels.TRIAGE_IN_PROGRESS.value], "New", ["rhel-9.8"])
+    assert not member.triaged
+
+
+def test_open_member_with_downstream_work_in_progress_remains_triaged():
+    member = JiraMember("RHEL-1", ["ymir_backport_in_progress", JiraLabels.TRIAGED_BACKPORT.value], "New", [])
+    assert member.triaged
+
+
+@pytest.mark.parametrize("status", ["Done", "Closed"])
+def test_closed_member_remains_triaged_with_in_progress_label(status):
+    member = JiraMember("RHEL-1", [WAITING, JiraLabels.TRIAGE_IN_PROGRESS.value], status, ["rhel-9.8"])
+    assert member.triaged
+
+
 def make_work(issue: str, *, package="sample") -> CoordinatedTriage:
     state = TriageState(
         jira_issue=issue,
@@ -437,9 +456,13 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(
     async def apply_labels(publication_request, add, remove):
         assert publication_request is request
         assert add == [JiraLabels.TRIAGE_IN_PROGRESS.value]
-        assert remove == [WAITING, JiraLabels.RETRY_NEEDED.value]
+        assert set(remove) == {WAITING, JiraLabels.RETRY_NEEDED.value}
+
+    async def read_inputs(_request):
+        return PublicationInputs([WAITING, JiraLabels.RETRY_NEEDED.value], "New", False)
 
     flexmock(ingress).should_receive("apply_triage_labels").replace_with(apply_labels).once()
+    flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
     await ingress.begin_triage_intent(request, intent, skipped=False)
 
 

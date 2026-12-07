@@ -3,19 +3,22 @@
 import asyncio
 import os
 from dataclasses import replace
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 from flexmock import flexmock
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
-from temporalio import activity
+from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError, WorkflowUpdateFailedError
+from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from ymir.agents.temporal_worker_pods import WorkerPod
 from ymir.agents.triage import ingress as ingress
+from ymir.agents.triage import publication as publication
 from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import (
     TriageBucket,
@@ -203,3 +206,162 @@ async def test_ingress_serializes_requests_and_reports_failure(monkeypatch):
             (follow_up.request_id, "skipped")
         ]
         assert len([step for step in steps if step[:2] == ("ack", manual.request_id)]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "failures", "publication_started", "expected_status"),
+    [
+        ("activity", 1, False, "completed"),
+        ("finding", 1, False, "completed"),
+        ("activity", 3, False, "failed"),
+        ("finding", 3, False, "failed"),
+        ("activity", 3, True, "failed"),
+        ("activity", 0, False, "skipped"),
+    ],
+)
+async def test_ingress_retries_failed_triage_attempts_before_publication(
+    monkeypatch, failure, failures, publication_started, expected_status
+):
+    client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
+    queue = f"triage-retry-test-{uuid4().hex}"
+    issue = f"RHEL-{uuid4().int}"
+    monkeypatch.setenv("TEMPORAL_TRIAGE_CONTROL_QUEUE", queue)
+    monkeypatch.setattr(publication, "TRIAGE_RETRY_INITIAL_DELAY", timedelta(milliseconds=1), raising=False)
+    events = []
+    attempts = 0
+
+    @activity.defn(name="prepare_triage_intent")
+    async def prepare(intent: TriageIntent) -> TriagePublicationRequest:
+        events.append(("prepare", intent.request_id))
+        return TriagePublicationRequest(
+            TriageAnalysisRequest(issue, {}, 1, user_triggered=True), intent.request_id, dry_run=False
+        )
+
+    @activity.defn(name="check_triage_intent")
+    async def check(request: TriagePublicationRequest, intent: TriageIntent) -> str | None:
+        events.append(("check", intent.request_id))
+        return None
+
+    @activity.defn(name="acknowledge_triage_request")
+    async def acknowledge(request: TriagePublicationRequest, skipped: str | None) -> None:
+        events.append(("ack", request.request_id))
+
+    @activity.defn(name="begin_triage_intent")
+    async def begin(request: TriagePublicationRequest, intent: TriageIntent, skipped: bool) -> None:
+        events.append(("begin", intent.request_id))
+
+    @activity.defn(name="provision_triage_pod")
+    async def provision(pod: WorkerPod) -> None:
+        assert pod.priority
+        events.append(("create", pod.name))
+
+    @activity.defn(name="watch_triage_pod")
+    async def watch(pod: WorkerPod) -> None:
+        await asyncio.Event().wait()
+
+    @activity.defn(name="delete_triage_pod")
+    async def delete(pod: WorkerPod) -> None:
+        events.append(("delete", pod.name))
+
+    @activity.defn(name="triage_retry_test_failure")
+    async def fail_activity() -> None:
+        raise ApplicationError("Transient fixture failure")
+
+    @activity.defn(name="record_triage_failure")
+    async def record_failure(request: TriagePublicationRequest, run_id: str) -> None:
+        events.append(("terminal", request.request_id))
+
+    @activity.defn(name="apply_triage_labels")
+    async def apply_labels(request: TriagePublicationRequest, add: list[str], remove: list[str]) -> None:
+        assert not add and remove == [JiraLabels.TRIAGE_IN_PROGRESS.value]
+        events.append(("clear-in-progress", request.request_id))
+
+    async def run_request(request, execution_id, *, task_queue, on_publication=None):
+        nonlocal attempts
+        attempts += 1
+        events.append(("attempt", execution_id))
+        if publication_started:
+            assert on_publication is not None
+            on_publication()
+        if attempts <= failures:
+            if failure == "finding":
+                raise ApplicationError("Fixture error finding", type="TriageErrorFinding", non_retryable=True)
+            await workflow.execute_activity(
+                fail_activity,
+                task_queue=queue,
+                start_to_close_timeout=timedelta(seconds=5),
+                retry_policy=RetryPolicy(maximum_attempts=1),
+            )
+        return publication.TriagePublicationResult(
+            None,
+            [],
+            False,
+            skipped_reason="Issue closed while waiting." if expected_status == "skipped" else None,
+        )
+
+    monkeypatch.setattr(publication, "_run_request", run_request)
+    intent = TriageIntent(
+        issue, "retry-fixture", "user", dry_run=False, triggers={JiraLabels.TODO.value: "event"}
+    )
+    async with Worker(
+        client,
+        task_queue=queue,
+        workflows=[TriageIngressWorkflow, TriageRequestReceiptWorkflow],
+        activities=[
+            prepare,
+            check,
+            acknowledge,
+            begin,
+            provision,
+            watch,
+            delete,
+            fail_activity,
+            record_failure,
+            apply_labels,
+        ],
+        workflow_runner=SandboxedWorkflowRunner(
+            restrictions=SandboxRestrictions.default.with_passthrough_modules(
+                TriageIngressWorkflow.__module__, TriageRequestReceiptWorkflow.__module__
+            )
+        ),
+    ):
+        result = await asyncio.wait_for(submit_triage_intent(client, intent, wait=True), timeout=30)
+        assert result["status"] == expected_status, (result, events)
+        handle = client.get_workflow_handle(triage_issue_workflow_id(issue))
+        if expected_status == "failed":
+            with pytest.raises(WorkflowFailureError):
+                await asyncio.wait_for(handle.result(), timeout=10)
+        else:
+            await asyncio.wait_for(handle.result(), timeout=10)
+        expected_attempts = 1 if publication_started else min(failures + 1, 3)
+        assert attempts == expected_attempts, (result, events)
+        assert [name for name, _ in events if name in {"prepare", "check", "ack", "begin"}] == [
+            "prepare",
+            "check",
+            "ack",
+            "begin",
+        ]
+        assert sum(name == "terminal" for name, _ in events) == (expected_status == "failed")
+        assert sum(name == "clear-in-progress" for name, _ in events) == (expected_status == "skipped")
+        created = [value for name, value in events if name == "create"]
+        deleted = [value for name, value in events if name == "delete"]
+        assert len(created) == expected_attempts == len(set(created))
+        assert deleted == created
+        for index in range(1, len(created)):
+            assert events.index(("delete", created[index - 1])) < events.index(("create", created[index]))
+        history = await handle.fetch_history()
+        receipts = [
+            event.start_child_workflow_execution_initiated_event_attributes
+            for event in history.events
+            if event.HasField("start_child_workflow_execution_initiated_event_attributes")
+            and event.start_child_workflow_execution_initiated_event_attributes.workflow_type.name
+            == "TriageRequestReceiptWorkflow"
+        ]
+        assert len(receipts) == 1
+        retry_delays = [
+            event.timer_started_event_attributes.start_to_fire_timeout.ToTimedelta()
+            for event in history.events
+            if event.HasField("timer_started_event_attributes")
+        ]
+        assert retry_delays == [timedelta(milliseconds=2**index) for index in range(expected_attempts - 1)]

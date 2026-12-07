@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
@@ -10,10 +11,18 @@ from uuid import NAMESPACE_URL, uuid5
 
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy, WorkflowIDReusePolicy
-from temporalio.exceptions import ApplicationError, WorkflowAlreadyStartedError
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    FailureError,
+    TimeoutError,
+    TimeoutType,
+    WorkflowAlreadyStartedError,
+    is_cancelled_exception,
+)
 
 from ymir.agents import tasks
-from ymir.agents.temporal_worker_pods import WorkerPod, run_in_worker_pod
+from ymir.agents.temporal_worker_pods import WORKER_POD_UNAVAILABLE, WorkerPod, run_in_worker_pod
 from ymir.agents.triage import agent as triage
 from ymir.agents.triage.agent import TriageState
 from ymir.agents.triage.analysis import (
@@ -45,6 +54,8 @@ WRITE_RETRY = RetryPolicy(maximum_attempts=8, maximum_interval=timedelta(seconds
 FIX_RESOLUTIONS = (Resolution.BACKPORT, Resolution.REBASE, Resolution.REBUILD)
 REQUEST_ALREADY_STARTED = "TriageRequestAlreadyStarted"
 POD_CLEANUP_FAILED = "TriagePodCleanupFailed"
+TRIAGE_ERROR_FINDING = "TriageErrorFinding"
+TRIAGE_RETRY_INITIAL_DELAY = timedelta(minutes=1)
 
 # A consumer can pop an item before the client gets the response. Check the
 # receipt instead of inspecting the queue. Both keys live on Ymir's Valkey.
@@ -66,6 +77,7 @@ class TriagePublicationRequest:
     request_id: str
     dry_run: bool = True
     enqueue_reproducer: bool = False
+    max_attempts: int = 3
 
     def operation_id(self, step: str) -> str:
         identity = ["ymir-triage-v1", self.analysis.jira_issue.upper(), self.request_id, step]
@@ -481,31 +493,83 @@ async def claim_triage_request(request: TriagePublicationRequest) -> None:
         ) from error
 
 
+def _retryable_triage_attempt(error: FailureError) -> bool:
+    cause: BaseException | None = error
+    while isinstance(cause, FailureError):
+        if is_cancelled_exception(cause):
+            return False
+        if isinstance(cause, ApplicationError) and cause.non_retryable:
+            return cause.type in {TRIAGE_ERROR_FINDING, WORKER_POD_UNAVAILABLE}
+        if (
+            isinstance(cause, ActivityError)
+            and cause.activity_type == "provision_triage_pod"
+            and isinstance(cause.cause, TimeoutError)
+            and cause.cause.type == TimeoutType.SCHEDULE_TO_CLOSE
+        ):
+            return False
+        cause = cause.cause
+    return True
+
+
 async def execute_triage_request(
     request: TriagePublicationRequest, execution_id: str, *, priority: bool = False
 ) -> TriagePublicationResult:
-    pod = WorkerPod(
-        f"ymir-triage-{execution_id}",
-        request.analysis.jira_issue,
-        request.dry_run,
-        sustaining=request.analysis.bucket == TriageBucket.SUSTAINING,
-        priority=priority,
-    )
-    return await run_in_worker_pod(
-        pod,
-        lambda queue: _run_request(request, execution_id, task_queue=queue),
-        activities=TriagePodActivities,
-        run_timeout=timedelta(minutes=43),
-        cleanup_retry_policy=WRITE_RETRY,
-        cleanup_error_type=POD_CLEANUP_FAILED,
-        provision_timeout=TRIAGE_PROVISION_TIMEOUT
-        if workflow.patched("triage-provision-timeout-v1")
-        else None,
-    )
+    """Retry before publication, with a fresh pod and analysis child each time."""
+    max_attempts = request.max_attempts if workflow.patched("triage-attempt-retries-v1") else 1
+    delay = TRIAGE_RETRY_INITIAL_DELAY
+    attempt = 1
+    while True:
+        attempt_id = (
+            execution_id if attempt == 1 else sha256(f"{execution_id}:{attempt}".encode()).hexdigest()[:36]
+        )
+        pod = WorkerPod(
+            f"ymir-triage-{attempt_id}",
+            request.analysis.jira_issue,
+            request.dry_run,
+            sustaining=request.analysis.bucket == TriageBucket.SUSTAINING,
+            priority=priority,
+        )
+        publication_started = False
+
+        def start_publication() -> None:
+            nonlocal publication_started
+            publication_started = True
+
+        try:
+            return await run_in_worker_pod(
+                pod,
+                lambda queue, run_id=attempt_id: _run_request(
+                    request, run_id, task_queue=queue, on_publication=start_publication
+                ),
+                activities=TriagePodActivities,
+                run_timeout=timedelta(minutes=43),
+                cleanup_retry_policy=WRITE_RETRY,
+                cleanup_error_type=POD_CLEANUP_FAILED,
+                provision_timeout=TRIAGE_PROVISION_TIMEOUT
+                if workflow.patched("triage-provision-timeout-v1")
+                else None,
+            )
+        except FailureError as error:
+            if publication_started or attempt >= max_attempts or not _retryable_triage_attempt(error):
+                raise
+            workflow.logger.warning(
+                "Triage attempt %d/%d failed for %s. Retrying after %s",
+                attempt,
+                max_attempts,
+                request.analysis.jira_issue,
+                delay,
+            )
+            await workflow.sleep(delay)
+            attempt += 1
+            delay = min(2 * delay, timedelta(minutes=5))
 
 
 async def _run_request(
-    request: TriagePublicationRequest, execution_id: str, *, task_queue: str
+    request: TriagePublicationRequest,
+    execution_id: str,
+    *,
+    task_queue: str,
+    on_publication: Callable[[], None] | None = None,
 ) -> TriagePublicationResult:
     info = workflow.info()
     execute = partial(_run_activity, task_queue=task_queue)
@@ -539,7 +603,7 @@ async def _run_request(
     if state.triage_result.resolution == Resolution.ERROR:
         raise ApplicationError(
             f"Triage returned an error finding for {state.jira_issue}",
-            type="TriageErrorFinding",
+            type=TRIAGE_ERROR_FINDING,
             non_retryable=True,
         )
 
@@ -576,6 +640,8 @@ async def _run_request(
     )
 
     if not inputs.dry_run:
+        if on_publication:
+            on_publication()
         if state.triage_result.resolution in FIX_RESOLUTIONS:
             seen = set()
             for proposal in result.jira_fields:

@@ -40,6 +40,14 @@ from ymir.common.models import IssueStatus
 from ymir.jira_issue_fetcher.jira_issue_fetcher import JiraIssueFetcher
 
 BUCKET_MISMATCH = "The requested triage bucket does not match the Jira sustaining label."
+_PRESERVED_AT_TRIAGE_START = {
+    WAITING,
+    JiraLabels.TRIAGE_ONLY.value,
+    JiraLabels.TODO.value,
+    JiraLabels.TODO_TRIAGE.value,
+    JiraLabels.CONSOLIDATE_BASE.value,
+    JiraLabels.CONSOLIDATE_NEXT.value,
+}
 
 
 @activity.defn
@@ -65,6 +73,7 @@ async def prepare_triage_intent(intent: TriageIntent) -> TriagePublicationReques
         dry_run=intent.dry_run,
         enqueue_reproducer=intent.bucket == TriageBucket.STANDARD
         and os.getenv("TRIAGE_ENQUEUE_REPRODUCER", "true").lower() == "true",
+        max_attempts=max(1, int(os.getenv("MAX_RETRIES", "3"))),
     )
 
 
@@ -100,31 +109,40 @@ async def check_triage_intent(request: TriagePublicationRequest, intent: TriageI
 
 @activity.defn
 async def begin_triage_intent(request: TriagePublicationRequest, intent: TriageIntent, skipped: bool) -> None:
-    remove = []
+    labels = (await read_publication_inputs(request)).labels if intent.triggers or not skipped else []
+    remove = set()
+    if not skipped:
+        # Clear obsolete results when ownership moves to this intent. Keep
+        # coordination, other active workflows, and independently queued commands.
+        remove.update(
+            label
+            for label in labels
+            if label.startswith("ymir_")
+            and not label.endswith("_in_progress")
+            and label not in _PRESERVED_AT_TRIAGE_START
+        )
     if intent.triggers:
-        labels = (await read_publication_inputs(request)).labels
         fetcher = JiraIssueFetcher()
         for label, event in intent.triggers.items():
             if (
                 label in labels
                 and await asyncio.to_thread(fetcher.authorized_trigger_event, intent.issue, label) == event
             ):
-                remove.append(label)
-    if intent.retry_label:
-        if intent.retry_comment and not skipped:
+                remove.add(label)
+    if intent.retry_label and not skipped:
+        if intent.retry_comment:
             await _post_comment(request, "retry-reason", intent.retry_comment)
-        if intent.retry_label == JiraLabels.TRIAGE_ERRORED.value:
-            # Publication replaces the error label once a new result exists.
-            if not skipped:
-                remove.append(JiraLabels.RETRY_NEEDED.value)
-        else:
-            remove.extend([intent.retry_label, JiraLabels.RETRY_NEEDED.value])
+        remove.update({intent.retry_label, JiraLabels.RETRY_NEEDED.value})
     add = [] if skipped else [JiraLabels.TRIAGE_IN_PROGRESS.value]
-    # A Jira label trigger carries a choice to persist the triage mode.
-    if intent.triggered_by == "user" and not skipped and intent.triggers:
+    # Persist the mode only when the Jira trigger that selected it was consumed.
+    mode_trigger = JiraLabels.TODO_TRIAGE if intent.triage_only else JiraLabels.TODO
+    if intent.triggered_by == "user" and not skipped and mode_trigger.value in remove:
         marker = JiraLabels.TRIAGE_ONLY.value
-        (add if intent.triage_only else remove).append(marker)
-    await apply_triage_labels(request, add, [label for label in remove if label not in add])
+        if intent.triage_only:
+            add.append(marker)
+        else:
+            remove.add(marker)
+    await apply_triage_labels(request, add, sorted(remove.difference(add)))
 
 
 @activity.defn
@@ -252,6 +270,14 @@ class TriageIngressWorkflow:
                         request, pod_id, priority=JiraLabels.TODO.value in intent.triggers
                     )
                     skipped = result.skipped_reason
+                    if (
+                        skipped is not None
+                        and not request.dry_run
+                        and workflow.patched("triage-clear-in-progress-on-late-skip-v1")
+                    ):
+                        await _run_activity(
+                            apply_triage_labels, request, [], [JiraLabels.TRIAGE_IN_PROGRESS.value]
+                        )
                     if result.coordinated_handoffs:
                         state = result.analysis.state
                         if (key := package_stream(state)) is None:
@@ -324,4 +350,5 @@ INGRESS_ACTIVITIES = [
     acknowledge_triage_request,
     begin_triage_intent,
     record_triage_failure,
+    apply_triage_labels,
 ]

@@ -152,7 +152,10 @@ class JiraMember:
 
     @property
     def triaged(self) -> bool:
-        return bool(_TRIAGED.intersection(self.labels)) or self.status in {"Closed", "Done"}
+        return self.status in {"Closed", "Done"} or (
+            JiraLabels.TRIAGE_IN_PROGRESS.value not in self.labels
+            and bool(_TRIAGED.intersection(self.labels))
+        )
 
     @property
     def bucket(self) -> TriageBucket:

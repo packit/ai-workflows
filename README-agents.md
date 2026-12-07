@@ -573,6 +573,9 @@ pods finish normally. The three-hour provisioning deadline covers the wait
 for capacity, pod scheduling, and initial readiness.
 [Worker-pod template](openshift/templates/temporal-worker-pod.yml)
 
+An admitted live request clears stale Ymir outcome labels and sets
+`ymir_triage_in_progress` before provisioning its pod. The cleanup preserves
+current coordination state and triggers for other requests.
 An acknowledgement records the manual request ID and mode in Jira. The
 published finding records the disposition, target and planned follow-up.
 Jira comment attempts reconcile against a marker on a comment from the
@@ -607,6 +610,12 @@ in the `ymir-cli` namespace and prints the same JSON result. The local Jira
 fixtures and output directory options apply in this mode. Finish pending
 Redis triage work before cutting over an existing OpenShift installation.
 [OpenShift cutover](openshift/README.md#cut-over-triage-to-temporal)
+
+Temporal gives retryable failures before publication up to `MAX_RETRIES`
+triage attempts (three total by default). Each retry waits for backoff after
+cleaning up the previous pod. Once publication starts, Jira writes and
+downstream handoffs use their activity retry policies. Exhausted requests
+are recorded as failed in Temporal and marked `ymir_triage_errored` in Jira.
 
 Retry an issue marked `ymir_triage_errored` with
 `make -C openshift retry-triage ISSUE=RHEL-12345`. Historical failures that

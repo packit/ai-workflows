@@ -176,16 +176,17 @@ async def _execute(fn, *args):
     )
 
 
-def _eligible_jira_fields(answer) -> tuple[SetJiraFieldsToolInput, ...]:
-    """Keep proposals when the model's initial finding is eligible for updates."""
+def _eligible_jira_fields(answer, issue_key: str) -> tuple[SetJiraFieldsToolInput, ...]:
+    """Keep proposals for the requested issue when the initial finding is eligible."""
     if answer.output.resolution not in (Resolution.BACKPORT, Resolution.REBASE, Resolution.REBUILD):
         return ()
-    return tuple(
+    proposals = (
         SetJiraFieldsToolInput.model_validate(part.content)
         for message in answer.new_messages()
         for part in message.parts
         if isinstance(part, ToolReturnPart) and part.tool_name == "set_jira_fields"
     )
+    return tuple(proposal for proposal in proposals if proposal.issue_key == issue_key)
 
 
 @workflow.defn(failure_exception_types=[ValueError])
@@ -213,7 +214,7 @@ class TriageAnalysisWorkflow:
             }
             answer = await triage_model_agent.run(prompt, deps=context, **options)
             triage_usage = answer.usage
-            jira_fields = _eligible_jira_fields(answer)
+            jira_fields = _eligible_jira_fields(answer, request.jira_issue)
             triage.apply_triage_output(state, answer.output)
             if getattr(answer.output.data, "fix_version", None):
                 state = await _execute(normalize_version, state, override)

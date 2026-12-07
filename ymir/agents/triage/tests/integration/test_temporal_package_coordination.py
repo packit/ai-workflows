@@ -8,6 +8,7 @@ from hashlib import sha256
 from uuid import uuid4
 
 import pytest
+from aiohttp import ClientResponseError
 from flexmock import flexmock
 from opentelemetry import baggage, context
 from opentelemetry.sdk.trace import TracerProvider
@@ -53,6 +54,11 @@ from ymir.common.models import (
 )
 
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
+
+
+@activity.defn(name="clear_released_triage_label")
+async def _label_already_cleared(_work: CoordinatedTriage) -> bool:
+    return False
 
 
 def test_already_fixed_member_is_triaged():
@@ -197,12 +203,12 @@ async def test_package_workflow_waits_without_pod_and_releases_independent_work(
         capacity.set()
 
     @activity.defn(name="release_coordinated_triage")
-    async def release(item: CoordinatedTriage, decision: PlannedRelease) -> bool:
+    async def release(item: CoordinatedTriage, decision: PlannedRelease) -> str:
         released.append((item.issue, decision))
         if item.issue == neighbor.issue:
             neighbor.labels.remove(WAITING)
             neighbor.labels.append(JiraLabels.TRIAGED_BACKPORT.value)
-        return True
+        return "released"
 
     client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
     queue = f"package-test-{token}"
@@ -210,7 +216,7 @@ async def test_package_workflow_waits_without_pod_and_releases_independent_work(
     worker_config = {
         "task_queue": queue,
         "workflows": [PackageStreamWorkflow],
-        "activities": [plan_package_stream, submit_missing, release],
+        "activities": [plan_package_stream, submit_missing, release, _label_already_cleared],
         "workflow_runner": SandboxedWorkflowRunner(
             restrictions=SandboxRestrictions.default.with_passthrough_modules(
                 PackageStreamWorkflow.__module__
@@ -251,7 +257,12 @@ async def test_package_workflow_waits_without_pod_and_releases_independent_work(
         for event in history.events
         if event.HasField("activity_task_scheduled_event_attributes")
     }
-    assert activities == {"plan_package_stream", "submit_sibling_triage", "release_coordinated_triage"}
+    assert activities == {
+        "plan_package_stream",
+        "submit_sibling_triage",
+        "release_coordinated_triage",
+        "clear_released_triage_label",
+    }
 
 
 @pytest.mark.asyncio
@@ -286,9 +297,9 @@ async def test_sibling_deadline_releases_available_finding_without_searching_jir
         submitted.set()
 
     @activity.defn(name="release_coordinated_triage")
-    async def release(work: CoordinatedTriage, decision: PlannedRelease) -> bool:
+    async def release(work: CoordinatedTriage, decision: PlannedRelease) -> str:
         released.append((work.issue, decision))
-        return True
+        return "released"
 
     client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
     queue = f"package-test-{uuid4().hex}"
@@ -302,6 +313,7 @@ async def test_sibling_deadline_releases_available_finding_without_searching_jir
             coordination.plan_package_stream_after_sibling_window,
             submit_missing,
             release,
+            _label_already_cleared,
         ],
         workflow_runner=SandboxedWorkflowRunner(
             restrictions=SandboxRestrictions.default.with_passthrough_modules(
@@ -321,10 +333,8 @@ async def test_sibling_deadline_releases_available_finding_without_searching_jir
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not ADDRESS, reason="Set TEMPORAL_TEST_ADDRESS to a local Temporal server")
-@pytest.mark.parametrize("waiting_already_cleared", [False, True])
-async def test_partially_dispatched_release_resumes_before_planning_late_sibling(
-    monkeypatch, waiting_already_cleared
-):
+@pytest.mark.parametrize("cleanup", ["normal", "already_cleared", "deleted", "transient"])
+async def test_partially_dispatched_release_resumes_before_planning_late_sibling(monkeypatch, cleanup):
     token = uuid4().hex
     package = f"sample-{token}"
     first, late = (make_work(issue, package=package) for issue in ("RHEL-1", "RHEL-2"))
@@ -345,7 +355,9 @@ async def test_partially_dispatched_release_resumes_before_planning_late_sibling
     primary_accepted = asyncio.Event()
     late_registered = asyncio.Event()
     failed = False
+    cleanup_attempts = 0
     monkeypatch.setenv("REDIS_URL", "redis://fixture")
+    monkeypatch.setattr(coordination, "WAIT_INTERVAL", timedelta(milliseconds=50))
 
     async def discover(_key, pending, snapshot):
         pending_keys = [item.issue for item in pending]
@@ -353,18 +365,29 @@ async def test_partially_dispatched_release_resumes_before_planning_late_sibling
         return [
             JiraMember(issue, labels[issue], "New", ["rhel-9.8"])
             for issue in dict.fromkeys([*snapshot, *pending_keys])
+            if issue in labels
         ]
 
     async def jira(path, **_kwargs):
         if path == "myself":
             return {"accountId": "bot"}
-        return {"fields": {"labels": labels[path.split("/")[-1]], "status": {"name": "New"}}}
+        issue = path.split("/")[-1]
+        if issue not in labels:
+            assert dispatched == [*first.handoffs, *late.handoffs]
+            raise ClientResponseError(flexmock(real_url=f"https://jira.example/{path}"), (), status=404)
+        return {"fields": {"labels": labels[issue], "status": {"name": "New"}}}
 
     async def findings(issue, _account):
         return [{"request_id": cases[issue].request.request_id}]
 
     async def edit(request, add, remove):
+        nonlocal cleanup_attempts
         issue = request.analysis.jira_issue
+        if issue == first.issue and remove:
+            cleanup_attempts += 1
+            if cleanup == "transient" and cleanup_attempts <= 2:
+                assert dispatched == [*first.handoffs, *late.handoffs]
+                raise TimeoutError("Injected transient Jira label failure")
         labels[issue] = [*sorted(set(labels[issue]).union(add).difference(remove))]
 
     async def enqueue(handoff):
@@ -402,7 +425,11 @@ async def test_partially_dispatched_release_resumes_before_planning_late_sibling
         client,
         task_queue=queue,
         workflows=[PackageStreamWorkflow],
-        activities=[plan_package_stream, coordination.release_coordinated_triage],
+        activities=[
+            plan_package_stream,
+            coordination.release_coordinated_triage,
+            coordination.clear_released_triage_label,
+        ],
         workflow_runner=SandboxedWorkflowRunner(
             restrictions=SandboxRestrictions.default.with_passthrough_modules(
                 PackageStreamWorkflow.__module__
@@ -411,8 +438,10 @@ async def test_partially_dispatched_release_resumes_before_planning_late_sibling
     ):
         await submit.submit_package_coordination(first)
         await asyncio.wait_for(primary_accepted.wait(), 15)
-        if waiting_already_cleared:
+        if cleanup == "already_cleared":
             labels[first.issue].remove(WAITING)
+        elif cleanup == "deleted":
+            del labels[first.issue]
         await submit.submit_package_coordination(late)
         late_registered.set()
         handle = client.get_workflow_handle(first.key.workflow_id)
@@ -420,6 +449,8 @@ async def test_partially_dispatched_release_resumes_before_planning_late_sibling
     assert dispatched == [*first.handoffs, *late.handoffs]
     assert planned == [[first.issue], [late.issue]]
     assert all(value == [JiraLabels.TRIAGED_REBASE.value] for value in labels.values())
+    if cleanup == "transient":
+        assert cleanup_attempts == 3
 
 
 @pytest.mark.parametrize("resolution", [Resolution.REBASE, Resolution.REBUILD])
@@ -533,12 +564,12 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(
 
         async def query(name):
             assert workflow_id == "package-stream/fixture" and name == "status"
-            return {"pending": ["RHEL-4"]}
+            return {"pending": ["RHEL-4"], "label_cleanup": ["RHEL-5"]}
 
         return flexmock(describe=describe, query=query)
 
     async def waiting(_jql):
-        return [JiraMember(f"RHEL-{number}", [WAITING], "New", []) for number in range(1, 5)]
+        return [JiraMember(f"RHEL-{number}", [WAITING], "New", []) for number in range(1, 6)]
 
     flexmock(coordination).should_receive("_search_members").replace_with(waiting)
     client = flexmock(get_workflow_handle=workflow_handle)

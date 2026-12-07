@@ -18,8 +18,9 @@ Inspect the sibling snapshot (``members``), findings still awaiting handoff
 (``pending``), ``blockers``, and ``sibling_deadline`` (Unix seconds).
 In Temporal history, check planner and release activity retries and compare
 the released Jira keys with the issues linked on the downstream MR. A prepared
-batch keeps its original handoffs across release retries. The waiting label
-clears once Valkey accepts the handoff. Coordination history
+batch keeps its original handoffs across release retries. After Valkey accepts
+the handoffs, Jira label cleanup retries separately from stream planning and
+appears under ``label_cleanup`` in the workflow status. Coordination history
 is in Temporal. Individual sibling analyses have separate traces.
 
 Recovering split rebase batches
@@ -51,6 +52,7 @@ without another rebase. Incomplete or inconsistent evidence leads to a
 clarification request.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -58,12 +60,14 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
 from hashlib import sha256
+from typing import Literal
 
+from aiohttp import ClientResponseError
 from opentelemetry import baggage
 from opentelemetry import context as otel_context
 from temporalio import activity, workflow
 from temporalio.client import WorkflowExecutionStatus
-from temporalio.common import WorkflowIDConflictPolicy
+from temporalio.common import RetryPolicy, WorkflowIDConflictPolicy
 from temporalio.exceptions import ApplicationError, FailureError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -360,11 +364,20 @@ def combine_compatible_handoffs(pending: list[CoordinatedTriage], ready: dict[st
 
 @activity.defn
 async def plan_package_stream(
-    key: PackageStream, pending: list[CoordinatedTriage], snapshot: list[str]
+    key: PackageStream,
+    pending: list[CoordinatedTriage],
+    snapshot: list[str],
+    awaiting_cleanup: list[str] | None = None,
 ) -> CoordinationPlan:
     """Discover siblings and wait for their findings during the sibling window."""
     members = await _discover(key, pending, snapshot)
-    return await _plan_package_stream(key, pending, snapshot, {member.issue: member for member in members})
+    return await _plan_package_stream(
+        key,
+        pending,
+        snapshot,
+        {member.issue: member for member in members},
+        awaiting_cleanup=set(awaiting_cleanup or []),
+    )
 
 
 @activity.defn
@@ -384,6 +397,7 @@ async def _plan_package_stream(
     by_key: dict[str, JiraMember],
     *,
     wait_for_siblings: bool = True,
+    awaiting_cleanup: set[str] | None = None,
 ) -> CoordinationPlan:
     target = stream_rank(key.version)
     # Each bucket gets a finite snapshot when its first finding joins the
@@ -405,14 +419,15 @@ async def _plan_package_stream(
             and any(stream_rank(version) == target for version in member.versions)
         }
     )
+    pending_keys = {item.issue for item in pending}
+    released = (awaiting_cleanup or set()) - pending_keys
     siblings_by_bucket = {bucket: [] for bucket in TriageBucket}
     if wait_for_siblings:
         for entry in snapshot:
             issue, bucket = _snapshot_identity(entry)
             bucket = admitted.get(issue, bucket)
-            if issue not in siblings_by_bucket[bucket]:
+            if issue not in released and issue not in siblings_by_bucket[bucket]:
                 siblings_by_bucket[bucket].append(issue)
-    pending_keys = {item.issue for item in pending}
     ready, blockers, stale = {}, {}, []
     for item in pending:
         siblings = [
@@ -480,13 +495,11 @@ async def _plan_package_stream(
 
 
 @activity.defn
-async def release_coordinated_triage(item: CoordinatedTriage, release: PlannedRelease) -> bool:
-    """Revalidate Jira findings, enqueue the accepted batch, and clear its waiting labels.
+async def release_coordinated_triage(
+    item: CoordinatedTriage, release: PlannedRelease
+) -> Literal["released", "stale", "recheck"]:
+    """Validate fresh releases and resume committed handoffs from their receipts."""
 
-    A receipt commits the prepared batch. Complete its recorded handoffs even
-    if Jira changes, and clear labels only for findings that still match.
-    """
-    batch = [item, *release.siblings]
     accepted = False
     remaining_handoffs = []
     if release.handoffs:
@@ -501,38 +514,60 @@ async def release_coordinated_triage(item: CoordinatedTriage, release: PlannedRe
             else:
                 remaining_handoffs.append(handoff)
 
-    account = (await jira_api_get("myself"))["accountId"]
-    current = []
-    for work in batch:
-        fields = (await jira_api_get(f"issue/{work.issue}", params={"fields": "labels,status"}))["fields"]
-        labels = fields["labels"]
-        if WAITING not in labels or fields["status"]["name"] in {"Closed", "Done"}:
-            continue
-        if JiraLabels.TRIAGE_IN_PROGRESS.value in labels:
-            if not accepted:
-                return False
-            continue
-        findings = await _triage_findings(work.issue, account)
-        if not findings or findings[0].get("request_id") != work.request.request_id:
-            if not accepted:
-                return bool(findings) and not release.siblings
-            continue
-        current.append(work)
-    if not accepted and len(current) != len(batch):
-        return not current
-
-    label = {
-        Resolution.BACKPORT: JiraLabels.TRIAGED_BACKPORT,
-        Resolution.REBASE: JiraLabels.TRIAGED_REBASE,
-        Resolution.REBUILD: JiraLabels.TRIAGED_REBUILD,
-    }[item.state.triage_result.resolution]
-    for work in current:
-        await apply_triage_labels(work.request, [label.value], [])
+    if not accepted:
+        batch = [item, *release.siblings]
+        account = (await jira_api_get("myself"))["accountId"]
+        current = []
+        for work in batch:
+            status = await _release_finding_status(work, account)
+            if status == "recheck":
+                return "recheck"
+            if status == "replaced":
+                return "recheck" if release.siblings else "stale"
+            if status == "current":
+                current.append(work)
+        if len(current) != len(batch):
+            return "recheck" if current else "stale"
+        label = {
+            Resolution.BACKPORT: JiraLabels.TRIAGED_BACKPORT,
+            Resolution.REBASE: JiraLabels.TRIAGED_REBASE,
+            Resolution.REBUILD: JiraLabels.TRIAGED_REBUILD,
+        }[item.state.triage_result.resolution]
+        for work in current:
+            await apply_triage_labels(work.request, [label.value], [])
     for handoff in remaining_handoffs:
         await enqueue_triage_handoff(handoff)
-    for work in current:
-        await apply_triage_labels(work.request, [], [WAITING])
-    return True
+    return "released"
+
+
+async def _release_finding_status(
+    work: CoordinatedTriage, account: str
+) -> Literal["current", "stale", "recheck", "replaced"]:
+    fields = (await jira_api_get(f"issue/{work.issue}", params={"fields": "labels,status"}))["fields"]
+    labels = fields["labels"]
+    if WAITING not in labels or fields["status"]["name"] in {"Closed", "Done"}:
+        return "stale"
+    if JiraLabels.TRIAGE_IN_PROGRESS.value in labels:
+        return "recheck"
+    findings = await _triage_findings(work.issue, account)
+    if not findings:
+        return "recheck"
+    return "current" if findings[0].get("request_id") == work.request.request_id else "replaced"
+
+
+@activity.defn
+async def clear_released_triage_label(work: CoordinatedTriage) -> bool:
+    """Clear a matching finding's waiting label and report inaccessible issues."""
+    account = (await jira_api_get("myself"))["accountId"]
+    try:
+        if await _release_finding_status(work, account) == "current":
+            await apply_triage_labels(work.request, [], [WAITING])
+    except ClientResponseError as error:
+        if error.status not in {403, 404, 410}:
+            raise
+        activity.logger.info("Skipping label cleanup for inaccessible Jira issue %s", work.issue)
+        return True
+    return False
 
 
 @dataclass
@@ -548,6 +583,7 @@ class PackageStreamRun:
     snapshot: list[str] = field(default_factory=list)
     sibling_deadline: float | None = None
     prepared_release: PreparedRelease | None = None
+    label_cleanup: list[CoordinatedTriage] = field(default_factory=list)
 
 
 @workflow.defn
@@ -562,18 +598,73 @@ class PackageStreamWorkflow:
         self.blockers: dict[str, str] = {}
         self.sibling_deadline = state.sibling_deadline
         self.prepared_release = state.prepared_release
+        self.label_cleanup = state.label_cleanup
 
     async def _release_prepared(self, prepared: PreparedRelease) -> None:
-        released = await _run_activity(release_coordinated_triage, prepared.primary, prepared.plan)
+        outcome = await _run_activity(release_coordinated_triage, prepared.primary, prepared.plan)
         # If the activity fails, retain its exact payload for the next cycle.
-        # A false result means it found no receipts and can safely replan.
         self.prepared_release = None
-        if not released:
+        if outcome == "recheck":
             self.blockers[prepared.primary.issue] = "Waiting to recheck changed Jira inputs."
             return
-        for work in [prepared.primary, *prepared.plan.siblings]:
+        batch = [prepared.primary, *prepared.plan.siblings]
+        if outcome == "released":
+            self.label_cleanup.extend(batch)
+        for work in batch:
             if self.pending.get(work.issue) == work:
                 self.pending.pop(work.issue)
+
+    async def _clean_released_labels(self) -> bool:
+        cleanup = self.label_cleanup
+        results = await asyncio.gather(
+            *(
+                workflow.execute_activity(
+                    clear_released_triage_label,
+                    work,
+                    schedule_to_close_timeout=timedelta(seconds=30),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+                for work in cleanup
+            ),
+            return_exceptions=True,
+        )
+        self.label_cleanup = []
+        unavailable = set()
+        for work, result in zip(cleanup, results, strict=True):
+            if isinstance(result, FailureError):
+                self.label_cleanup.append(work)
+            elif isinstance(result, BaseException):
+                raise result
+            elif result:
+                unavailable.add(work.issue)
+        snapshot = [entry for entry in self.snapshot if _snapshot_identity(entry)[0] not in unavailable]
+        changed = snapshot != self.snapshot
+        self.snapshot = snapshot
+        return changed
+
+    async def _plan_and_release(self, key: PackageStream, window_open: bool) -> None:
+        planning = list(self.pending.values())
+        if window_open:
+            plan = await _run_activity(
+                plan_package_stream, key, planning, self.snapshot, [work.issue for work in self.label_cleanup]
+            )
+        else:
+            plan = await _run_activity(plan_package_stream_after_sibling_window, key, planning, self.snapshot)
+        self.snapshot = plan.members
+        self.blockers = plan.blockers
+        if plan.missing_triage and workflow.time() < self.sibling_deadline:
+            await _run_activity(PackageStreamActivities.submit_sibling_triage, plan.missing_triage)
+        for item in planning:
+            if self.pending.get(item.issue) != item:
+                continue
+            if item.issue in plan.ready:
+                release = plan.ready[item.issue]
+                if any(self.pending.get(sibling.issue) != sibling for sibling in release.siblings):
+                    continue
+                self.prepared_release = PreparedRelease(item, release)
+                await self._release_prepared(self.prepared_release)
+            elif item.issue in plan.stale:
+                self.pending.pop(item.issue)
 
     @workflow.signal
     def reconcile(self, item: CoordinatedTriage) -> None:
@@ -587,6 +678,7 @@ class PackageStreamWorkflow:
             "pending": sorted(self.pending),
             "blockers": self.blockers,
             "sibling_deadline": self.sibling_deadline,
+            "label_cleanup": sorted({work.issue for work in self.label_cleanup}),
         }
 
     @workflow.run
@@ -595,37 +687,20 @@ class PackageStreamWorkflow:
             raise ApplicationError("Expected the canonical package-stream workflow ID", non_retryable=True)
         if self.sibling_deadline is None:
             self.sibling_deadline = workflow.time() + SIBLING_WINDOW.total_seconds()
-        while self.pending:
+        while self.pending or self.label_cleanup:
             window_open = workflow.time() < self.sibling_deadline
-            planner = plan_package_stream if window_open else plan_package_stream_after_sibling_window
             revision = self.revision
             try:
                 if self.prepared_release:
                     await self._release_prepared(self.prepared_release)
-                if not self.pending:
-                    return
-                planning = list(self.pending.values())
-                plan = await _run_activity(planner, state.key, planning, self.snapshot)
-                self.snapshot = plan.members
-                self.blockers = plan.blockers
-                if plan.missing_triage and workflow.time() < self.sibling_deadline:
-                    await _run_activity(PackageStreamActivities.submit_sibling_triage, plan.missing_triage)
-                for item in planning:
-                    if self.pending.get(item.issue) != item:
-                        continue
-                    if item.issue in plan.ready:
-                        release = plan.ready[item.issue]
-                        if any(self.pending.get(sibling.issue) != sibling for sibling in release.siblings):
-                            continue
-                        self.prepared_release = PreparedRelease(item, release)
-                        await self._release_prepared(self.prepared_release)
-                    elif item.issue in plan.stale:
-                        self.pending.pop(item.issue)
+                if self.pending:
+                    await self._plan_and_release(state.key, window_open)
             except FailureError:
                 self.blockers = dict.fromkeys(
                     self.pending, "Jira discovery or handoff temporarily unavailable"
                 )
-            if not self.pending:
+            snapshot_changed = self.label_cleanup and await self._clean_released_labels()
+            if not self.pending and not self.label_cleanup:
                 return
             if workflow.info().is_continue_as_new_suggested():
                 workflow.continue_as_new(
@@ -635,8 +710,11 @@ class PackageStreamWorkflow:
                         self.snapshot,
                         self.sibling_deadline,
                         self.prepared_release,
+                        self.label_cleanup,
                     )
                 )
+            if snapshot_changed:
+                continue
             wait = WAIT_INTERVAL
             if window_open:
                 remaining = self.sibling_deadline - workflow.time()
@@ -709,9 +787,10 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
     """Submit fresh triage for waiting issues whose findings have lost their owner.
 
     A running triage workflow or a coordinator listing the issue as pending
-    retains ownership. Downstream and in-progress labels require manual Jira
-    and GitLab inspection. A bot-authored finding identifies the original
-    stream and preserves the trigger mode and forced CVE setting.
+    or awaiting label cleanup retains ownership. Downstream and in-progress
+    labels require manual Jira and GitLab inspection. A bot-authored finding
+    identifies the original stream and preserves the trigger mode and forced
+    CVE setting.
     """
     account = (await jira_api_get("myself"))["accountId"]
     recovered = {}
@@ -749,8 +828,10 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
             continue
         try:
             owner = await _running_workflow(client, workflow_id)
-            if owner is not None and issue in (await owner.query("status"))["pending"]:
-                continue
+            if owner is not None:
+                status = await owner.query("status")
+                if issue in status["pending"] or issue in status.get("label_cleanup", []):
+                    continue
         except RPCError as error:
             if error.status != RPCStatusCode.NOT_FOUND:
                 raise

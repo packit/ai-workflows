@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 from flexmock import flexmock
 from pydantic_ai.messages import ModelRequest, ToolReturnPart
+from temporalio.exceptions import ApplicationError
 
 from ymir.agents.triage import analysis, publication
 from ymir.agents.triage.agent import TriageState
@@ -18,13 +19,30 @@ def test_proposals_are_selected_from_initial_fix_result(resolution):
     answer.should_receive("new_messages").and_return(
         [ModelRequest(parts=[ToolReturnPart("set_jira_fields", proposal)])]
     )
-    assert analysis._eligible_jira_fields(answer) == (SetJiraFieldsToolInput(**proposal),)
+    assert analysis._eligible_jira_fields(answer, "RHEL-1") == (SetJiraFieldsToolInput(**proposal),)
 
 
 def test_proposals_are_not_selected_for_initial_non_fix_result():
     answer = flexmock(output=flexmock(resolution=Resolution.NOT_AFFECTED))
     answer.should_receive("new_messages").never()
-    assert analysis._eligible_jira_fields(answer) == ()
+    assert analysis._eligible_jira_fields(answer, "RHEL-1") == ()
+
+
+def test_proposals_for_other_issues_are_filtered():
+    answer = flexmock(output=flexmock(resolution=Resolution.REBASE))
+    answer.should_receive("new_messages").and_return(
+        [
+            ModelRequest(
+                parts=[
+                    ToolReturnPart("set_jira_fields", {"issue_key": "RHEL-2", "severity": "Important"}),
+                    ToolReturnPart("set_jira_fields", {"issue_key": "RHEL-1", "severity": "Moderate"}),
+                ]
+            )
+        ]
+    )
+    assert analysis._eligible_jira_fields(answer, "RHEL-1") == (
+        SetJiraFieldsToolInput(issue_key="RHEL-1", severity="Moderate"),
+    )
 
 
 @pytest.mark.asyncio
@@ -85,7 +103,8 @@ async def test_eligible_proposals_survive_later_verification(resolution, dry_run
     state = TriageState(
         jira_issue="RHEL-1", triage_result=TriageOutputSchema(resolution=resolution, data=data)
     )
-    result = TriageAnalysisResult(state, False, jira_fields=(proposal, proposal))
+    other = SetJiraFieldsToolInput(issue_key="RHEL-2", severity="Important")
+    result = TriageAnalysisResult(state, False, jira_fields=(other, proposal, proposal))
     request = publication.TriagePublicationRequest(TriageAnalysisRequest("RHEL-1", {}, 1), "request", dry_run)
     writes = []
 
@@ -107,3 +126,39 @@ async def test_eligible_proposals_survive_later_verification(resolution, dry_run
     await publication._run_request(request, "execution", task_queue="worker")
     updates = [args[1] for fn, args in writes if fn == publication.apply_triage_jira_fields]
     assert updates == ([] if dry_run else [proposal])
+
+
+@pytest.mark.asyncio
+async def test_field_activity_rejects_other_issue_before_gateway():
+    request = publication.TriagePublicationRequest(TriageAnalysisRequest("RHEL-1", {}, 1), "request", False)
+    flexmock(publication).should_receive("_gateway").never()
+    with pytest.raises(ApplicationError, match="does not match"):
+        await publication.apply_triage_jira_fields(
+            request, SetJiraFieldsToolInput(issue_key="RHEL-2", severity="Important")
+        )
+
+
+@pytest.mark.asyncio
+async def test_field_activity_writes_request_issue(monkeypatch):
+    request = publication.TriagePublicationRequest(TriageAnalysisRequest("RHEL-1", {}, 1), "request", False)
+    calls = []
+
+    class Gateway:
+        async def __aenter__(self):
+            return []
+
+        async def __aexit__(self, *_args):
+            pass
+
+    async def run_tool(name, **kwargs):
+        calls.append((name, kwargs))
+
+    monkeypatch.setattr(publication, "_require_writes", lambda: None)
+    monkeypatch.setattr(publication, "_gateway", lambda *_args: Gateway())
+    monkeypatch.setattr(publication, "run_tool", run_tool)
+    await publication.apply_triage_jira_fields(
+        request, SetJiraFieldsToolInput(issue_key="RHEL-1", severity="Moderate")
+    )
+    assert calls == [
+        ("set_jira_fields", {"available_tools": [], "issue_key": "RHEL-1", "severity": "Moderate"})
+    ]

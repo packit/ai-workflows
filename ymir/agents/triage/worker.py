@@ -20,6 +20,7 @@ from ymir.agents.triage.ingress import INGRESS_ACTIVITIES, TriageIngressWorkflow
 from ymir.agents.triage.package_coordination import (
     PackageStreamActivities,
     PackageStreamWorkflow,
+    clear_released_triage_label,
     plan_package_stream,
     plan_package_stream_after_sibling_window,
     release_coordinated_triage,
@@ -45,6 +46,7 @@ def _control_activities(client: Client, queue: str):
         plan_package_stream,
         plan_package_stream_after_sibling_window,
         release_coordinated_triage,
+        clear_released_triage_label,
         coordination.submit_package_coordination,
         coordination.submit_sibling_triage,
     ]

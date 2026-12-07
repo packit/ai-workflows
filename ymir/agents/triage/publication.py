@@ -257,13 +257,16 @@ async def acknowledge_triage_request(request: TriagePublicationRequest, skipped_
 
 @activity.defn
 async def apply_triage_jira_fields(request: TriagePublicationRequest, fields: SetJiraFieldsToolInput) -> None:
+    issue_key = request.analysis.jira_issue
+    if fields.issue_key != issue_key:
+        raise ApplicationError("Jira field proposal issue does not match the request", non_retryable=True)
     _require_writes()
-    async with _gateway(request.analysis.jira_issue, request.analysis.config_override) as tools:
+    async with _gateway(issue_key, request.analysis.config_override) as tools:
         # The existing gateway setter rereads the issue and fills only empty
         # fields, so a retried update never overwrites an applied value.
-        result = await run_tool(
-            "set_jira_fields", available_tools=tools, **fields.model_dump(mode="json", exclude_none=True)
-        )
+        arguments = fields.model_dump(mode="json", exclude_none=True)
+        arguments["issue_key"] = issue_key
+        result = await run_tool("set_jira_fields", available_tools=tools, **arguments)
         if isinstance(result, str) and result.startswith(("Dry run", "JIRA_DRY_RUN")):
             raise ApplicationError(
                 "Jira gateway skipped the field update in dry-run mode", non_retryable=True
@@ -642,6 +645,8 @@ async def _run_request(
             on_publication()
         seen = set()
         for proposal in result.jira_fields:
+            if proposal.issue_key != analysis.jira_issue:
+                continue
             key = json.dumps(proposal.model_dump(mode="json", exclude_none=True), sort_keys=True)
             if key not in seen:
                 await execute(

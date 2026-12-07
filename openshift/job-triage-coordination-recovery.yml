@@ -26,6 +26,8 @@ spec:
             - configMapRef:
                 name: temporal-triage-env
             - configMapRef:
+                name: endpoints-env
+            - configMapRef:
                 name: jira-env
             - secretRef:
                 name: jira-env

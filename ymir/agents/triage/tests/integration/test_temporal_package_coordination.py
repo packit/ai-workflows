@@ -1,6 +1,7 @@
 """Verify package-stream gating against local Temporal and mocked Jira."""
 
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -27,6 +28,7 @@ from ymir.agents.triage import publication as publication
 from ymir.agents.triage.agent import TriageState
 from ymir.agents.triage.analysis import TriageAnalysisRequest, TriageAnalysisResult
 from ymir.agents.triage.client import TriageBucket
+from ymir.agents.triage.coordination_ownership import read_coordination_owners
 from ymir.agents.triage.package_coordination import (
     WAITING,
     CoordinatedTriage,
@@ -54,6 +56,7 @@ from ymir.common.models import (
 )
 
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
+REDIS_URL = os.getenv("TEMPORAL_TEST_REDIS_URL")
 
 
 @activity.defn(name="clear_released_triage_label")
@@ -453,6 +456,116 @@ async def test_partially_dispatched_release_resumes_before_planning_late_sibling
         assert cleanup_attempts == 3
 
 
+@pytest.mark.asyncio
+@pytest.mark.skipif(not (ADDRESS and REDIS_URL), reason="Requires local Temporal and Valkey")
+async def test_old_label_cleanup_cannot_erase_newer_finding(monkeypatch):
+    monkeypatch.setenv("REDIS_URL", REDIS_URL)
+    token = uuid4()
+    issue = f"RHEL-{token.int}"
+    old, new = (make_work(issue, package=f"sample-{token}") for _ in range(2))
+    for work in (old, new):
+        work.request_owned = True
+    labels = []
+    findings = []
+    dispatched = []
+    old_cleanup_checked = asyncio.Event()
+    resume_old_cleanup = asyncio.Event()
+
+    async def discover(_key, _pending, _snapshot):
+        return [JiraMember(issue, labels.copy(), "New", ["rhel-9.8"])]
+
+    async def jira(path, **_kwargs):
+        if path == "myself":
+            return {"accountId": "bot"}
+        assert path == f"issue/{issue}"
+        return {"fields": {"labels": labels.copy(), "status": {"name": "New"}}}
+
+    async def read_findings(_issue, _account):
+        return findings.copy()
+
+    async def post_finding(request, step, body):
+        assert step == "finding"
+        record = json.loads(coordination._JIRA_RECORD.search(body).group(1))
+        assert record["request_id"] == request.request_id and record["coordination_owner"] is True
+        findings.insert(0, record)
+
+    async def edit(request, add, remove):
+        if request.request_id == old.request.request_id and WAITING in remove:
+            old_cleanup_checked.set()
+            await resume_old_cleanup.wait()
+        labels[:] = sorted(set(labels).union(add).difference(remove))
+
+    async def enqueue(handoff):
+        if handoff in new.handoffs:
+            assert WAITING not in labels
+        dispatched.append(handoff)
+
+    for name, stub in (
+        ("_discover", discover),
+        ("jira_api_get", jira),
+        ("_triage_findings", read_findings),
+        ("apply_triage_labels", edit),
+        ("enqueue_triage_handoff", enqueue),
+    ):
+        flexmock(coordination).should_receive(name).replace_with(stub)
+    flexmock(publication).should_receive("_post_comment").replace_with(post_finding)
+
+    async def publish(work):
+        result = TriageAnalysisResult(work.state, True, coordination_workflow_id=work.key.workflow_id)
+        await publication.publish_triage_finding(work.request, result, work.handoffs)
+        labels[:] = [WAITING]
+
+    client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
+    queue = f"package-test-{token}"
+    submit = PackageStreamActivities(client, queue)
+    async with Worker(
+        client,
+        task_queue=queue,
+        workflows=[PackageStreamWorkflow],
+        activities=[
+            plan_package_stream,
+            coordination.release_coordinated_triage,
+            coordination.clear_released_triage_label,
+        ],
+        workflow_runner=SandboxedWorkflowRunner(
+            restrictions=SandboxRestrictions.default.with_passthrough_modules(
+                PackageStreamWorkflow.__module__
+            )
+        ),
+    ):
+        await publish(old)
+        await submit.submit_package_coordination(old)
+        try:
+            await asyncio.wait_for(old_cleanup_checked.wait(), 15)
+            await publish(new)
+            await submit.submit_package_coordination(new)
+        finally:
+            resume_old_cleanup.set()
+        handle = client.get_workflow_handle(old.key.workflow_id)
+        await asyncio.wait_for(handle.result(), 15)
+    assert dispatched == [*old.handoffs, *new.handoffs]
+    assert await read_coordination_owners([issue]) == {}
+
+
+@pytest.mark.asyncio
+async def test_request_owner_does_not_hide_sibling_triage_in_progress():
+    first, sibling = make_work("RHEL-1"), make_work("RHEL-2")
+    first.request_owned = sibling.request_owned = True
+    owners = {work.issue: work.request.request_id for work in (first, sibling)}
+    members = {
+        first.issue: JiraMember(first.issue, [WAITING], "New", ["rhel-9.8"]),
+        sibling.issue: JiraMember(sibling.issue, [JiraLabels.TRIAGE_IN_PROGRESS.value], "New", ["rhel-9.8"]),
+    }
+
+    async def read_owners(_issues):
+        return owners
+
+    flexmock(coordination).should_receive("read_coordination_owners").replace_with(read_owners)
+    plan = await coordination._plan_package_stream(first.key, [first, sibling], [], members)
+    assert not plan.ready
+    assert sibling.issue in plan.blockers[first.issue]
+
+
 @pytest.mark.parametrize("resolution", [Resolution.REBASE, Resolution.REBUILD])
 @pytest.mark.parametrize(
     ("trigger_modes", "primary_index"),
@@ -571,6 +684,10 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(
     async def waiting(_jql):
         return [JiraMember(f"RHEL-{number}", [WAITING], "New", []) for number in range(1, 6)]
 
+    async def owners():
+        return {}
+
+    flexmock(coordination).should_receive("list_coordination_owners").replace_with(owners)
     flexmock(coordination).should_receive("_search_members").replace_with(waiting)
     client = flexmock(get_workflow_handle=workflow_handle)
     flexmock(coordination).should_receive("jira_api_get").replace_with(jira)
@@ -600,6 +717,68 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(
     flexmock(ingress).should_receive("apply_triage_labels").replace_with(apply_labels).once()
     flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
     await ingress.begin_triage_intent(request, intent, skipped=False)
+
+
+@pytest.mark.asyncio
+async def test_recovery_requires_matching_owner_for_versioned_findings():
+    async def owners():
+        return {"RHEL-1": "current", "RHEL-2": "newer", "RHEL-3": "current"}
+
+    async def waiting(_jql):
+        return [JiraMember(f"RHEL-{number}", [WAITING], "New", []) for number in (2, 4, 5)]
+
+    async def jira(path, params=None):
+        if path == "myself":
+            return {"accountId": "bot"}
+        labels = [WAITING] if path.endswith(("RHEL-2", "RHEL-4", "RHEL-5")) else []
+        return {"fields": {"labels": labels, "status": {"name": "New"}, "updated": "1"}}
+
+    async def findings(issue, _account):
+        finding = {"coordination_workflow_id": "package-stream/fixture", "request_id": "current"}
+        if issue != "RHEL-4":
+            finding["coordination_owner"] = True
+        return [finding]
+
+    async def no_running(_client, _workflow_id):
+        return None
+
+    async def submit(_client, _intent, *, task_queue):
+        return "accepted"
+
+    flexmock(coordination).should_receive("list_coordination_owners").replace_with(owners)
+    flexmock(coordination).should_receive("_search_members").replace_with(waiting)
+    flexmock(coordination).should_receive("jira_api_get").replace_with(jira)
+    flexmock(coordination).should_receive("_triage_findings").replace_with(findings)
+    flexmock(coordination).should_receive("_running_workflow").replace_with(no_running)
+    flexmock(coordination).should_receive("submit_triage_intent").replace_with(submit)
+    result = await coordination.recover_package_coordination(None, "control")
+    assert result == {"RHEL-1": "accepted", "RHEL-3": "accepted", "RHEL-4": "accepted"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 404, 410, 500])
+async def test_recovery_handles_inaccessible_indexed_issues(status):
+    async def owners():
+        return {"RHEL-1": "original"}
+
+    async def waiting(_jql):
+        return []
+
+    async def jira(path, params=None):
+        if path == "myself":
+            return {"accountId": "bot"}
+        raise ClientResponseError(None, (), status=status)
+
+    flexmock(coordination).should_receive("list_coordination_owners").replace_with(owners)
+    flexmock(coordination).should_receive("_search_members").replace_with(waiting)
+    flexmock(coordination).should_receive("jira_api_get").replace_with(jira)
+    flexmock(coordination).should_receive("clear_coordination_owner").never()
+    if status == 500:
+        with pytest.raises(ClientResponseError):
+            await coordination.recover_package_coordination(None, "control")
+    else:
+        result = await coordination.recover_package_coordination(None, "control")
+        assert result == {"RHEL-1": "Jira issue is inaccessible"}
 
 
 @pytest.mark.asyncio
@@ -677,6 +856,11 @@ async def test_publication_reports_manual_branch_hold(branch_exists):
         assert ("`ymir_todo` label to RHEL-1" in body) is waiting
 
     flexmock(publication).should_receive("_post_comment").replace_with(post_comment).once()
+
+    async def clear_old_owner(issue, request_id):
+        assert (issue, request_id) == (work.issue, None)
+
+    flexmock(publication).should_receive("write_coordination_owner").replace_with(clear_old_owner).once()
     handoff = publication._downstream_handoff(work.request, result)
     assert (handoff is None) is waiting
     await publication.publish_triage_finding(work.request, result, [handoff] if handoff else [])

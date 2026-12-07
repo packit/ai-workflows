@@ -53,3 +53,32 @@ async def test_coordination_recovery_uses_the_recorded_bucket_after_a_label_chan
     flexmock(ingress).should_receive("jira_api_get").replace_with(account).once()
     flexmock(ingress).should_receive("_triage_findings").replace_with(findings).once()
     assert await ingress.check_triage_intent(request, intent) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [False, True])
+@pytest.mark.parametrize("owner", ["original", "newer", None])
+async def test_recovery_admits_only_current_versioned_owner(monkeypatch, waiting, owner):
+    monkeypatch.setenv("CHAT_MODEL", "gemini-2.5-pro")
+    intent = TriageIntent("RHEL-1", "coordination-recovery:fixture", "retry", retry_label=ingress.WAITING)
+    request = await ingress.prepare_triage_intent(intent)
+
+    async def read_inputs(_request):
+        return PublicationInputs([ingress.WAITING] if waiting else [], "New", True)
+
+    async def account(_path):
+        return {"accountId": "bot"}
+
+    async def findings(_issue, _account_id):
+        return [{"coordination_owner": True, "request_id": "original", "coordination_workflow_id": "stream"}]
+
+    async def owners(issues):
+        assert issues == ["RHEL-1"]
+        return {"RHEL-1": owner} if owner else {}
+
+    flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs)
+    flexmock(ingress).should_receive("jira_api_get").replace_with(account)
+    flexmock(ingress).should_receive("_triage_findings").replace_with(findings)
+    flexmock(ingress).should_receive("read_coordination_owners").replace_with(owners)
+    result = await ingress.check_triage_intent(request, intent)
+    assert (result is None) == (owner == "original")

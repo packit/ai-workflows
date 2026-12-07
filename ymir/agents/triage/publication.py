@@ -32,6 +32,7 @@ from ymir.agents.triage.analysis import (
     _gateway,
 )
 from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
+from ymir.agents.triage.coordination_ownership import write_coordination_owner
 from ymir.agents.triage.provisioning import TRIAGE_PROVISION_TIMEOUT, TriagePodActivities
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
 from ymir.common.config import rhel_config_override
@@ -319,6 +320,7 @@ async def publish_triage_finding(
             **(
                 {
                     "coordination_workflow_id": coordination_workflow_id,
+                    "coordination_owner": True,
                     "user_triggered": request.analysis.user_triggered,
                     "force_cve_triage": request.analysis.force_cve_triage,
                 }
@@ -328,6 +330,9 @@ async def publish_triage_finding(
         }
     )
     await _post_comment(request, "finding", f"{body}\n\n{record}")
+    await write_coordination_owner(
+        request.analysis.jira_issue, request.request_id if coordination_workflow_id else None
+    )
 
 
 @activity.defn

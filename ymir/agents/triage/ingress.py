@@ -11,6 +11,7 @@ from temporalio.exceptions import ApplicationError, FailureError
 
 from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import TriageBucket, TriageIntent, triage_issue_workflow_id
+from ymir.agents.triage.coordination_ownership import read_coordination_owners
 from ymir.agents.triage.package_coordination import (
     WAITING,
     CoordinatedTriage,
@@ -82,27 +83,36 @@ async def check_triage_intent(request: TriagePublicationRequest, intent: TriageI
     inputs = await read_publication_inputs(request)
     if inputs.dry_run != request.dry_run:
         raise ApplicationError("Triage controller has Jira writes disabled", non_retryable=True)
-    if is_sustaining_issue(inputs.labels) != (request.analysis.bucket == TriageBucket.SUSTAINING):
-        # An orphaned handoff keeps the billing and build policy of its recorded finding.
-        if not (
-            intent.retry_label == WAITING
-            and WAITING in inputs.labels
-            and intent.request_id.startswith("coordination-recovery:")
-        ):
-            return BUCKET_MISMATCH
+    recovery = intent.retry_label == WAITING and intent.request_id.startswith("coordination-recovery:")
+    finding = None
+    owned = False
+    if recovery:
         account = (await jira_api_get("myself"))["accountId"]
         findings = await _triage_findings(request.analysis.jira_issue, account)
+        finding = findings[0] if findings else None
+        if finding and finding.get("coordination_owner") is True:
+            owners = await read_coordination_owners([request.analysis.jira_issue])
+            owned = (
+                bool(finding.get("request_id"))
+                and owners.get(request.analysis.jira_issue) == finding["request_id"]
+            )
+            if not owned or not finding.get("coordination_workflow_id"):
+                return "Issue no longer has the retry or stale work label."
+    if is_sustaining_issue(inputs.labels) != (request.analysis.bucket == TriageBucket.SUSTAINING):
+        # An orphaned handoff keeps the billing and build policy of its recorded finding.
+        if not (recovery and (WAITING in inputs.labels or owned)):
+            return BUCKET_MISMATCH
         if not (
-            findings
-            and findings[0].get("coordination_workflow_id")
-            and findings[0].get("bucket", TriageBucket.STANDARD) == request.analysis.bucket
+            finding
+            and finding.get("coordination_workflow_id")
+            and finding.get("bucket", TriageBucket.STANDARD) == request.analysis.bucket
         ):
             return BUCKET_MISMATCH
     if inputs.status in {IssueStatus.CLOSED.value, IssueStatus.DONE.value}:
         return f"Issue is already {inputs.status}. Skipping processing."
     if intent.triggered_by == "discovery" and any(label.startswith("ymir_") for label in inputs.labels):
         return "Issue has entered a Ymir workflow since discovery."
-    if intent.retry_label and intent.retry_label not in inputs.labels:
+    if intent.retry_label and intent.retry_label not in inputs.labels and not owned:
         return "Issue no longer has the retry or stale work label."
     return None
 
@@ -303,7 +313,9 @@ class TriageIngressWorkflow:
                             )
                         await _run_activity(
                             PackageStreamActivities.submit_package_coordination,
-                            CoordinatedTriage(key, request, state, result.coordinated_handoffs),
+                            CoordinatedTriage(
+                                key, request, state, result.coordinated_handoffs, request_owned=True
+                            ),
                             operation_id=request.operation_id("package-stream"),
                         )
                 self._complete_request(intent, "skipped" if skipped else "completed", skipped, result)

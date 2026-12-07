@@ -3,6 +3,7 @@ from flexmock import flexmock
 
 from ymir.agents.triage import ingress
 from ymir.agents.triage.client import TriageBucket, TriageIntent
+from ymir.agents.triage.coordination_ownership import coordination_wait_label
 from ymir.agents.triage.publication import PublicationInputs
 from ymir.common.constants import SUSTAINING_LABEL
 
@@ -35,6 +36,7 @@ async def test_coordination_recovery_uses_the_recorded_bucket_after_a_label_chan
         "coordination-recovery:fixture",
         "retry",
         retry_label=ingress.WAITING,
+        recovery_finding_id="original",
         bucket=TriageBucket.SUSTAINING,
     )
     request = await ingress.prepare_triage_intent(intent)
@@ -47,7 +49,13 @@ async def test_coordination_recovery_uses_the_recorded_bucket_after_a_label_chan
 
     async def findings(issue, account_id):
         assert issue == "RHEL-1" and account_id == "bot"
-        return [{"bucket": "sustaining", "coordination_workflow_id": "package-stream/fixture"}]
+        return [
+            {
+                "request_id": "original",
+                "bucket": "sustaining",
+                "coordination_workflow_id": "package-stream/fixture",
+            }
+        ]
 
     flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
     flexmock(ingress).should_receive("jira_api_get").replace_with(account).once()
@@ -56,29 +64,53 @@ async def test_coordination_recovery_uses_the_recorded_bucket_after_a_label_chan
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("waiting", [False, True])
-@pytest.mark.parametrize("owner", ["original", "newer", None])
-async def test_recovery_admits_only_current_versioned_owner(monkeypatch, waiting, owner):
+@pytest.mark.parametrize("pending_id", ["original", "newer", None])
+@pytest.mark.parametrize("finding_id", ["original", "newer", None])
+async def test_recovery_admits_only_inspected_pending_finding(monkeypatch, pending_id, finding_id):
     monkeypatch.setenv("CHAT_MODEL", "gemini-2.5-pro")
-    intent = TriageIntent("RHEL-1", "coordination-recovery:fixture", "retry", retry_label=ingress.WAITING)
+    intent = TriageIntent(
+        "RHEL-1",
+        "coordination-recovery:fixture",
+        "retry",
+        retry_label=ingress.WAITING,
+        recovery_finding_id="original",
+    )
     request = await ingress.prepare_triage_intent(intent)
 
     async def read_inputs(_request):
-        return PublicationInputs([ingress.WAITING] if waiting else [], "New", True)
+        labels = [coordination_wait_label("RHEL-1", pending_id)] if pending_id else []
+        return PublicationInputs(labels, "New", True)
 
     async def account(_path):
         return {"accountId": "bot"}
 
     async def findings(_issue, _account_id):
-        return [{"coordination_owner": True, "request_id": "original", "coordination_workflow_id": "stream"}]
-
-    async def owners(issues):
-        assert issues == ["RHEL-1"]
-        return {"RHEL-1": owner} if owner else {}
+        return [{"coordination_owner": True, "request_id": finding_id, "coordination_workflow_id": "stream"}]
 
     flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs)
     flexmock(ingress).should_receive("jira_api_get").replace_with(account)
     flexmock(ingress).should_receive("_triage_findings").replace_with(findings)
-    flexmock(ingress).should_receive("read_coordination_owners").replace_with(owners)
     result = await ingress.check_triage_intent(request, intent)
-    assert (result is None) == (owner == "original")
+    assert (result is None) == (pending_id == finding_id == "original")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finding_id", [None, "original"])
+async def test_recovery_without_finding_identity_is_rejected(monkeypatch, finding_id):
+    monkeypatch.setenv("CHAT_MODEL", "gemini-2.5-pro")
+    intent = TriageIntent("RHEL-1", "coordination-recovery:fixture", "retry", retry_label=ingress.WAITING)
+    request = await ingress.prepare_triage_intent(intent)
+
+    async def read_inputs(_request):
+        return PublicationInputs([ingress.WAITING], "New", True)
+
+    async def account(_path):
+        return {"accountId": "bot"}
+
+    async def findings(_issue, _account_id):
+        return [{"request_id": finding_id, "coordination_workflow_id": "stream"}]
+
+    flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs)
+    flexmock(ingress).should_receive("jira_api_get").replace_with(account)
+    flexmock(ingress).should_receive("_triage_findings").replace_with(findings)
+    assert await ingress.check_triage_intent(request, intent) is not None

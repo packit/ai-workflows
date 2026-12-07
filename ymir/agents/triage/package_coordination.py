@@ -1,7 +1,7 @@
 """Coordinate downstream fix handoffs for triaged issues in one package stream.
 
 When a live triage run has a downstream fix to hand off, it records a finding
-in Jira, records the pending request in Valkey, adds the Jira display label
+in Jira, adds a request-specific Jira label and the display label
 ``ymir_triage_waiting_for_coordination``, and sends its handoffs to the Temporal
 workflow identified by the package, downstream component, normalized
 RHEL stream, dist-git namespace, and target branch. The coordinator discovers
@@ -39,9 +39,10 @@ affected issues with ``ymir_todo``.
 For orphaned, undelivered findings, run
 ``oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin recover-coordination``.
 Review the command's output before retrying by hand. It skips active owners
-and flags signs of downstream work for inspection. Recovery reads pending
-request IDs from Valkey and uses the corresponding Jira finding to identify
-the original stream. Older findings use the Jira waiting label for discovery.
+and flags signs of downstream work for inspection. Recovery discovers issues
+from the Valkey index and Jira display label. It verifies the corresponding
+Jira finding and request label before retrying. Older findings use the display
+label for verification.
 
 When a rebase already exists
 ----------------------------
@@ -83,8 +84,9 @@ from ymir.agents.triage.client import (
 )
 from ymir.agents.triage.coordination_ownership import (
     clear_coordination_owner,
+    coordination_wait_label,
+    is_coordination_wait_label,
     list_coordination_owners,
-    read_coordination_owners,
 )
 from ymir.agents.triage.publication import (
     PackageStream,
@@ -428,11 +430,9 @@ async def _plan_package_stream(
         }
     )
     pending_keys = {item.issue for item in pending}
-    owners = (
-        await read_coordination_owners(sorted(by_key.keys() | pending_keys))
-        if any(item.request_owned for item in pending)
-        else {}
-    )
+    request_marked = {
+        issue for issue, member in by_key.items() if any(map(is_coordination_wait_label, member.labels))
+    }
     released = (awaiting_cleanup or set()) - pending_keys
     siblings_by_bucket = {bucket: [] for bucket in TriageBucket}
     if wait_for_siblings:
@@ -453,7 +453,7 @@ async def _plan_package_stream(
             issue
             for issue in siblings
             if issue in by_key
-            and (issue in owners or WAITING in by_key[issue].labels)
+            and (issue in request_marked or WAITING in by_key[issue].labels)
             and issue not in pending_keys
             and by_key[issue].status not in {"Closed", "Done"}
         ]
@@ -462,17 +462,13 @@ async def _plan_package_stream(
             for issue in siblings
             if issue in by_key
             and not by_key[issue].triaged
-            and (issue not in owners or JiraLabels.TRIAGE_IN_PROGRESS.value in by_key[issue].labels)
+            and (issue not in request_marked or JiraLabels.TRIAGE_IN_PROGRESS.value in by_key[issue].labels)
         ]
         current = by_key.get(item.issue)
         if not current:
             blockers[item.issue] = "Jira discovery did not return this issue."
             continue
-        waiting = (
-            owners.get(item.issue) == item.request.request_id
-            if item.request_owned
-            else WAITING in current.labels
-        )
+        waiting = _wait_label(item) in current.labels
         if (
             not waiting
             or current.status in {"Closed", "Done"}
@@ -506,7 +502,7 @@ async def _plan_package_stream(
             if (
                 member
                 and member.bucket == bucket
-                and issue not in owners
+                and issue not in request_marked
                 and not member.triaged
                 and not any(label.startswith("ymir_") for label in member.labels)
             ):
@@ -570,12 +566,7 @@ async def _release_finding_status(
 ) -> Literal["current", "stale", "recheck", "replaced"]:
     fields = (await jira_api_get(f"issue/{work.issue}", params={"fields": "labels,status"}))["fields"]
     labels = fields["labels"]
-    if fields["status"]["name"] in {"Closed", "Done"}:
-        return "stale"
-    if work.request_owned:
-        if (await read_coordination_owners([work.issue])).get(work.issue) != work.request.request_id:
-            return "stale"
-    elif WAITING not in labels:
+    if fields["status"]["name"] in {"Closed", "Done"} or _wait_label(work) not in labels:
         return "stale"
     if JiraLabels.TRIAGE_IN_PROGRESS.value in labels:
         return "recheck"
@@ -585,14 +576,22 @@ async def _release_finding_status(
     return "current" if findings[0].get("request_id") == work.request.request_id else "replaced"
 
 
+def _wait_label(work: CoordinatedTriage) -> str:
+    return coordination_wait_label(work.issue, work.request.request_id) if work.request_owned else WAITING
+
+
 @activity.defn
 async def clear_released_triage_label(work: CoordinatedTriage) -> bool:
-    """Clear a matching finding's waiting label and report inaccessible issues."""
+    """Retire a request's marker and index entry, and report inaccessible issues."""
     account = (await jira_api_get("myself"))["accountId"]
     unavailable = False
     try:
-        if await _release_finding_status(work, account) == "current":
-            await apply_triage_labels(work.request, [], [WAITING])
+        current = await _release_finding_status(work, account) == "current"
+        remove = [_wait_label(work)] if work.request_owned else []
+        if current:
+            remove.append(WAITING)
+        if remove:
+            await apply_triage_labels(work.request, [], remove)
     except ClientResponseError as error:
         if error.status not in {403, 404, 410}:
             raise
@@ -641,8 +640,7 @@ class PackageStreamWorkflow:
             self.blockers[prepared.primary.issue] = "Waiting to recheck changed Jira inputs."
             return
         batch = [prepared.primary, *prepared.plan.siblings]
-        if outcome == "released":
-            self.label_cleanup.extend(batch)
+        self.label_cleanup.extend(work for work in batch if outcome == "released" or work.request_owned)
         for work in batch:
             if self.pending.get(work.issue) == work:
                 self.pending.pop(work.issue)
@@ -698,6 +696,8 @@ class PackageStreamWorkflow:
                 await self._release_prepared(self.prepared_release)
             elif item.issue in plan.stale:
                 self.pending.pop(item.issue)
+                if item.request_owned:
+                    self.label_cleanup.append(item)
 
     @workflow.signal
     def reconcile(self, item: CoordinatedTriage) -> None:
@@ -834,9 +834,9 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
     issues = set(owners) | {member.issue for member in waiting}
     for issue in sorted(issues):
         try:
-            fields = (await jira_api_get(f"issue/{issue}", params={"fields": "labels,status,updated"}))[
-                "fields"
-            ]
+            fields = (
+                await jira_api_get(f"issue/{issue}", params={"fields": "labels,status,updated,fixVersions"})
+            )["fields"]
         except ClientResponseError as error:
             if error.status not in {403, 404, 410}:
                 raise
@@ -844,6 +844,8 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
             continue
         labels = fields["labels"]
         if fields["status"]["name"] in {"Closed", "Done"}:
+            if issue in owners:
+                await clear_coordination_owner(issue, owners[issue])
             continue
         if {
             JiraLabels.TRIAGED_BACKPORT.value,
@@ -865,8 +867,18 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
             if WAITING in labels:
                 recovered[issue] = "Waiting issue has no package-stream finding"
             continue
+        if not finding.get("request_id"):
+            recovered[issue] = (
+                "Waiting issue has a finding without a request ID; inspect it before resubmitting"
+            )
+            continue
         if finding.get("coordination_owner") is True:
-            if not finding.get("request_id") or owners.get(issue) != finding["request_id"]:
+            marker = coordination_wait_label(issue, finding["request_id"])
+            version = stream_rank(finding.get("coordination_version") or "")
+            current_streams = {stream_rank(item["name"]) for item in fields["fixVersions"]}
+            if marker not in labels or version is None or version not in current_streams:
+                if owners.get(issue) == finding["request_id"]:
+                    await clear_coordination_owner(issue, finding["request_id"])
                 continue
         elif WAITING not in labels:
             continue
@@ -893,6 +905,7 @@ async def recover_package_coordination(client, queue: str) -> dict[str, str]:
                 dry_run=False,
                 force_cve_triage=finding.get("force_cve_triage") is True,
                 retry_label=WAITING,
+                recovery_finding_id=finding["request_id"],
                 bucket=bucket,
             ),
             task_queue=queue,

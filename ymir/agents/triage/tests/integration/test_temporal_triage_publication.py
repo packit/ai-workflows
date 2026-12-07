@@ -23,6 +23,7 @@ from ymir.agents.triage import ingress as ingress
 from ymir.agents.triage import package_coordination as coordination
 from ymir.agents.triage import publication as publication
 from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
+from ymir.agents.triage.coordination_ownership import coordination_wait_label
 from ymir.agents.triage.ingress import TriageIngressWorkflow, prepare_triage_intent
 from ymir.agents.triage.worker import create_analysis_worker, create_triage_control_worker
 from ymir.common.base_utils import fix_await, redis_client
@@ -273,7 +274,11 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
                 assert len(model_calls) == 2
                 assert attempts["fields"] == 2 and accepted["fields"] == 1
                 assert attempts["labels"] == 2
-                assert labels == {"fixture-label", coordination.WAITING}
+                assert labels == {
+                    "fixture-label",
+                    coordination.WAITING,
+                    coordination_wait_label(ISSUE, first.request_id),
+                }
                 assert not popped
                 allow_coordination.set()
                 await asyncio.wait_for(coordination_runs[first.request_id].result(), timeout=20)

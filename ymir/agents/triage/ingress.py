@@ -11,7 +11,7 @@ from temporalio.exceptions import ApplicationError, FailureError
 
 from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import TriageBucket, TriageIntent, triage_issue_workflow_id
-from ymir.agents.triage.coordination_ownership import read_coordination_owners
+from ymir.agents.triage.coordination_ownership import coordination_wait_label, is_coordination_wait_label
 from ymir.agents.triage.package_coordination import (
     WAITING,
     CoordinatedTriage,
@@ -90,13 +90,19 @@ async def check_triage_intent(request: TriagePublicationRequest, intent: TriageI
         account = (await jira_api_get("myself"))["accountId"]
         findings = await _triage_findings(request.analysis.jira_issue, account)
         finding = findings[0] if findings else None
-        if finding and finding.get("coordination_owner") is True:
-            owners = await read_coordination_owners([request.analysis.jira_issue])
+        if not (
+            finding
+            and intent.recovery_finding_id
+            and finding.get("request_id") == intent.recovery_finding_id
+            and finding.get("coordination_workflow_id")
+        ):
+            return "Issue no longer has the inspected coordination finding."
+        if finding.get("coordination_owner") is True:
             owned = (
-                bool(finding.get("request_id"))
-                and owners.get(request.analysis.jira_issue) == finding["request_id"]
+                coordination_wait_label(request.analysis.jira_issue, intent.recovery_finding_id)
+                in inputs.labels
             )
-            if not owned or not finding.get("coordination_workflow_id"):
+            if not owned:
                 return "Issue no longer has the retry or stale work label."
     if is_sustaining_issue(inputs.labels) != (request.analysis.bucket == TriageBucket.SUSTAINING):
         # An orphaned handoff keeps the billing and build policy of its recorded finding.
@@ -130,6 +136,7 @@ async def begin_triage_intent(request: TriagePublicationRequest, intent: TriageI
             if label.startswith("ymir_")
             and not label.endswith("_in_progress")
             and label not in _PRESERVED_AT_TRIAGE_START
+            and not is_coordination_wait_label(label)
         )
     if intent.triggers:
         fetcher = JiraIssueFetcher()

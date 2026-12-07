@@ -1,10 +1,21 @@
-"""Store pending package coordination ownership independently of Jira display labels."""
+"""Identify pending requests in Jira and index them for recovery in Valkey."""
 
 import os
+from hashlib import sha256
 
 from ymir.common.base_utils import redis_client
 
 OWNERS_KEY = "ymir:temporal-triage:coordination-owners"
+_WAIT_LABEL_PREFIX = "ymir_coordination_request_"
+
+
+def coordination_wait_label(issue: str, request_id: str) -> str:
+    digest = sha256(f"{issue.upper()}:{request_id}".encode()).hexdigest()
+    return f"{_WAIT_LABEL_PREFIX}{digest}"
+
+
+def is_coordination_wait_label(label: str) -> bool:
+    return label.startswith(_WAIT_LABEL_PREFIX)
 
 
 def _text(value: str | bytes) -> str:
@@ -18,14 +29,6 @@ async def write_coordination_owner(issue: str, request_id: str | None) -> None:
             await redis.hdel(OWNERS_KEY, issue)
         else:
             await redis.hset(OWNERS_KEY, issue, request_id)
-
-
-async def read_coordination_owners(issues: list[str]) -> dict[str, str]:
-    if not issues:
-        return {}
-    async with redis_client(os.environ["REDIS_URL"], socket_timeout=10) as redis:
-        values = await redis.hmget(OWNERS_KEY, issues)
-    return {issue: _text(value) for issue, value in zip(issues, values, strict=True) if value is not None}
 
 
 async def list_coordination_owners() -> dict[str, str]:

@@ -32,7 +32,11 @@ from ymir.agents.triage.analysis import (
     _gateway,
 )
 from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
-from ymir.agents.triage.coordination_ownership import write_coordination_owner
+from ymir.agents.triage.coordination_ownership import (
+    coordination_wait_label,
+    is_coordination_wait_label,
+    write_coordination_owner,
+)
 from ymir.agents.triage.provisioning import TRIAGE_PROVISION_TIMEOUT, TriagePodActivities
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
 from ymir.common.config import rhel_config_override
@@ -321,6 +325,7 @@ async def publish_triage_finding(
                 {
                     "coordination_workflow_id": coordination_workflow_id,
                     "coordination_owner": True,
+                    "coordination_version": output.data.fix_version,
                     "user_triggered": request.analysis.user_triggered,
                     "force_cve_triage": request.analysis.force_cve_triage,
                 }
@@ -673,13 +678,17 @@ async def _run_request(
             operation_id=request.operation_id("finding"),
         )
         add, remove = _terminal_labels(result)
+        request_marker = coordination_wait_label(analysis.jira_issue, request.request_id) if held else None
+        remove.extend(
+            label for label in inputs.labels if is_coordination_wait_label(label) and label != request_marker
+        )
         waiting = JiraLabels.TRIAGE_COORDINATION_WAITING.value
-        if held:
+        if request_marker:
             label = triage._resolution_label(state.triage_result.resolution, state.triage_only)
             if label is not None:
                 remove.append(label.value)
                 add = [value for value in add if value != label.value]
-            add.append(waiting)
+            add.extend([waiting, request_marker])
         else:
             remove.append(waiting)
         await execute(apply_triage_labels, request, add, remove, operation_id=request.operation_id("labels"))

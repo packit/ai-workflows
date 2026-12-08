@@ -10,6 +10,7 @@ from ymir.agents.triage import admin as admin
 from ymir.agents.triage import ingress as ingress
 from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import TriageIntent
+from ymir.agents.triage.coordination_ownership import coordination_wait_label
 from ymir.agents.triage.package_coordination import WAITING
 from ymir.agents.triage.publication import PublicationInputs, TriagePublicationRequest
 from ymir.common.constants import JiraLabels
@@ -229,16 +230,31 @@ async def test_triage_only_marker_is_set_only_for_claimed_trigger(current_event)
 @pytest.mark.asyncio
 async def test_recovery_consumes_waiting_marker_but_keeps_other_active_labels():
     issue = "RHEL-1"
-    intent = TriageIntent(issue, "coordination-recovery:fixture", "retry", dry_run=False, retry_label=WAITING)
+    finding_id = "original"
+    intent = TriageIntent(
+        issue,
+        "coordination-recovery:fixture",
+        "retry",
+        dry_run=False,
+        retry_label=WAITING,
+        recovery_finding_id=finding_id,
+    )
     request = TriagePublicationRequest(TriageAnalysisRequest(issue, {}, 1), intent.request_id, dry_run=False)
+    labels = [
+        WAITING,
+        JiraLabels.RETRY_NEEDED.value,
+        coordination_wait_label(issue, finding_id),
+        "ymir_backport_in_progress",
+        "ymir_old_result",
+    ]
 
     async def read_inputs(_request):
-        return PublicationInputs([WAITING, "ymir_backport_in_progress", "ymir_old_result"], "New", False)
+        return PublicationInputs(labels, "New", False)
 
-    async def edit_labels(_request, add, remove):
+    async def edit_labels(publication_request, add, remove):
+        assert publication_request is request
         assert add == [JiraLabels.TRIAGE_IN_PROGRESS.value]
-        assert WAITING in remove and "ymir_old_result" in remove
-        assert "ymir_backport_in_progress" not in remove
+        assert set(remove) == {WAITING, JiraLabels.RETRY_NEEDED.value, "ymir_old_result"}
 
     flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
     flexmock(ingress).should_receive("apply_triage_labels").replace_with(edit_labels).once()

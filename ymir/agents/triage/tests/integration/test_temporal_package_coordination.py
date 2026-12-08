@@ -22,7 +22,6 @@ from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
 
 from ymir.agents.observability import AgentSpanProcessor
-from ymir.agents.triage import ingress as ingress
 from ymir.agents.triage import package_coordination as coordination
 from ymir.agents.triage import publication as publication
 from ymir.agents.triage.agent import TriageState
@@ -232,7 +231,7 @@ async def test_package_workflow_waits_without_pod_and_releases_independent_work(
         ),
     }
     handle = client.get_workflow_handle_for(PackageStreamWorkflow.run, issue.key.workflow_id)
-    async with Worker(client, patch_activation_callback=lambda _: False, **worker_config):
+    async with Worker(client, **worker_config):
         await submit.submit_package_coordination(issue)
         await asyncio.wait_for(capacity.wait(), 15)
         status = await handle.query(PackageStreamWorkflow.status)
@@ -785,30 +784,6 @@ async def test_recovery_resumes_waiting_intent_and_preserves_manual_override(
     assert intent.triggered_by == triggered_by and intent.retry_label == WAITING and not intent.dry_run
     assert intent.recovery_finding_id == "original"
     assert intent.bucket == (TriageBucket.SUSTAINING if bucket else TriageBucket.STANDARD)
-
-    request = TriagePublicationRequest(
-        TriageAnalysisRequest(intent.issue, {}, 1), intent.request_id, dry_run=intent.dry_run
-    )
-
-    async def apply_labels(publication_request, add, remove):
-        assert publication_request is request
-        assert add == [JiraLabels.TRIAGE_IN_PROGRESS.value]
-        assert set(remove) == {WAITING, JiraLabels.RETRY_NEEDED.value}
-
-    async def read_inputs(_request):
-        return PublicationInputs(
-            [
-                WAITING,
-                JiraLabels.RETRY_NEEDED.value,
-                ingress.coordination_wait_label(intent.issue, "original"),
-            ],
-            "New",
-            False,
-        )
-
-    flexmock(ingress).should_receive("apply_triage_labels").replace_with(apply_labels).once()
-    flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
-    await ingress.begin_triage_intent(request, intent, skipped=False)
 
 
 @pytest.mark.asyncio

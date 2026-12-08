@@ -177,8 +177,8 @@ class MrCommentToPost(BaseModel):
     kind: Literal["new", "update", "blocking"] = Field(
         description=(
             "'new': post a plain new comment. "
-            "'update': replace an existing comment in place (note_id required) -- used only to "
-            "fold the Testing Farm Results summary into anewa's own completed comment. "
+            "'update': replace anewa's own completed comment in place -- used only to fold the "
+            "Testing Farm Results summary into it. Python picks that comment; you do not give an id. "
             "'blocking': this needs explicit human sign-off (Untested Issues / Test Failure "
             "Analysis) -- posted as an unresolved discussion thread, or a plain comment in poc "
             "mode; which one is Python's decision, not yours."
@@ -188,9 +188,6 @@ class MrCommentToPost(BaseModel):
         description="Fully formatted comment markdown, built via format_mr_testing_comment -- "
         "never hand-composed. For kind='update', just the formatted testing_farm_markdown/"
         "gating_results_markdown output -- Python folds it into anewa's note"
-    )
-    note_id: int | None = Field(
-        default=None, description="Required when kind == 'update': the note ID to update in place"
     )
 
 
@@ -922,16 +919,8 @@ async def run_mr_testing_analyst(
 
             for comment in result.mr_comments:
                 if comment.kind == "update":
-                    # Only the anewa note Python parsed may be edited. A note_id from the model could be
-                    # any note on the MR (prompt injection could aim it at another), so it is ignored.
+                    # Only the anewa note Python parsed is ever edited: the model does not choose a note.
                     note_id = state.note_id
-                    if comment.note_id is not None and comment.note_id != note_id:
-                        logger.warning(
-                            "Ignoring model-supplied note_id %s for %s; updating the parsed anewa note %s",
-                            comment.note_id,
-                            state.mr_url,
-                            note_id,
-                        )
                     if note_id is None:
                         logger.warning(
                             "No anewa note to update for %s, posting as a new comment instead",

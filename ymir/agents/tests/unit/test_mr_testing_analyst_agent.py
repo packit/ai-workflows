@@ -609,7 +609,7 @@ async def test_act_on_result_update_kind_folds_into_anewas_note(monkeypatch):
     result = MrTestingAnalystResult(
         analyzed=True,
         summary="done",
-        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew", note_id=42)],
+        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew")],
     )
     overrides = {
         "parse_mr_test_results": {
@@ -635,7 +635,7 @@ async def test_act_on_result_update_kind_without_note_id_falls_back_to_new(monke
     result = MrTestingAnalystResult(
         analyzed=True,
         summary="done",
-        mr_comments=[MrCommentToPost(kind="update", body="merged body", note_id=None)],
+        mr_comments=[MrCommentToPost(kind="update", body="merged body")],
     )
 
     _, calls = await _run_with_result(monkeypatch, result)
@@ -1163,7 +1163,7 @@ async def test_update_kind_folds_per_plan_counts_into_anewas_table(monkeypatch, 
     result = MrTestingAnalystResult(
         analyzed=True,
         summary="done",
-        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew", note_id=42)],
+        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew")],
     )
     overrides = {
         "parse_mr_test_results": {
@@ -1218,7 +1218,7 @@ async def test_act_on_result_posts_separately_when_the_bots_note_cannot_be_updat
     result = MrTestingAnalystResult(
         analyzed=True,
         summary="done",
-        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew", note_id=42)],
+        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew")],
     )
     overrides = {
         "parse_mr_test_results": {
@@ -1245,11 +1245,14 @@ async def test_act_on_result_posts_separately_when_the_bots_note_cannot_be_updat
 
 @pytest.mark.asyncio
 async def test_act_on_result_updates_only_the_parsed_anewa_note(monkeypatch):
-    """A note_id supplied by the model is ignored: the update goes to the anewa note Python parsed."""
+    """The model cannot name a note: the update goes to the anewa note Python parsed."""
+    from ymir.agents.mr_testing_analyst_agent import MrCommentToPost as Comment
+
+    assert "note_id" not in Comment.model_fields
     result = MrTestingAnalystResult(
         analyzed=True,
         summary="done",
-        mr_comments=[MrCommentToPost(kind="update", body="## Testing Farm Results\nnew", note_id=999)],
+        mr_comments=[Comment(kind="update", body="## Testing Farm Results\nnew")],
     )
     overrides = {
         "parse_mr_test_results": {

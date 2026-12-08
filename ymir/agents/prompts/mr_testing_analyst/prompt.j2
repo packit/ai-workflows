@@ -145,14 +145,14 @@ if PARSED_RESULTS has a non-empty `unfixed_results_by_arch`.
 
 - **If PARSED_RESULTS' `note_id` is non-null** (anewa already posted a completed
   comment on this MR), add the formatted markdown to `mr_comments` with
-  `kind: "update"` and `note_id` set to PARSED_RESULTS' `note_id` -- put just the
+  `kind: "update"` (Python updates anewa's own comment; you give no id) -- put just the
   plain `testing_farm_markdown` output in `body` (call it with
   `include_results_table: false` -- Python already adds each plan's pass/fail counts
   to anewa's own table, so a second per-architecture table would just duplicate it),
   **not** folded into anewa's comment yourself; Python does that fold deterministically
   after you return, using anewa's original comment, which Python already holds, so a
   paraphrase here could never corrupt or lose it.
-- **If `note_id` is null** (no anewa comment exists to fold into), add the
+- **If PARSED_RESULTS' `note_id` is null** (no anewa comment exists to fold into), add the
   formatted markdown to `mr_comments` with `kind: "new"` instead.
 
 Also build a Jira-safe version (`target: "jira"`) of the same call and remember

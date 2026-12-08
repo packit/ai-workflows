@@ -501,7 +501,7 @@ async def resolve_resolved_sibling_source(
             "fetch_commit",
             repository=source.repository_url,
             commit_sha=source.commit_sha,
-            clone_path=local_clone,
+            clone_path=str(local_clone),
             available_tools=available_tools,
         )
         title, _ = await check_subprocess(

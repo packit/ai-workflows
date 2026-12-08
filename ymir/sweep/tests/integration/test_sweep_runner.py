@@ -13,9 +13,8 @@ The real ``parse_ymir_comment()`` runs on fixture comments built by
 together.
 """
 
+import aiohttp
 import pytest
-import requests
-from flexmock import flexmock
 
 from ymir.common import CVEEligibilityResult, TriageEligibility
 from ymir.common.brew import BrewBuild
@@ -200,8 +199,7 @@ async def test_dependency_sweep_counts_error_on_blocker_fetch_failure(monkeypatc
     monkeypatch.setattr("ymir.sweep.base.get_current_issues", lambda jql, full=False: iter([issue]))
 
     def raise_http(key, full=False):
-        resp = flexmock(status_code=404)
-        raise requests.HTTPError("Not found", response=resp)
+        raise aiohttp.ClientConnectionError("Jira unreachable")
 
     monkeypatch.setattr("ymir.sweep.dependency.get_issue", raise_http)
     mock_redis, pushed = make_redis()

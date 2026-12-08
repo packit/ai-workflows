@@ -12,11 +12,14 @@ yet landed in the target buildroot.
 import re
 
 import aiohttp
-import requests
 import sentry_sdk
 
 from ymir.common.base_utils import fix_await
-from ymir.common.brew import check_build_in_buildroot, resolve_brew_build
+from ymir.common.brew import (
+    PermanentValidationError,
+    check_build_in_buildroot,
+    resolve_brew_build,
+)
 from ymir.common.config import load_rhel_config
 from ymir.common.constants import JiraLabels
 from ymir.common.jira_api import get_issue
@@ -95,7 +98,7 @@ class DependencySweep(SweepStrategy):
 
         try:
             blocker = await fix_await(get_issue(blocker_key))
-        except (requests.HTTPError, aiohttp.ClientError, TimeoutError) as exc:
+        except (aiohttp.ClientError, TimeoutError) as exc:
             sentry_sdk.capture_exception(exc)
             return SweepResult(
                 issue_key=issue.key,
@@ -164,9 +167,11 @@ class DependencySweep(SweepStrategy):
                 fix_version=fix_version,
             )
         except Exception as exc:
-            # Alert on infrastructure failures (Brew/Koji unreachable, TLS,
-            # timeouts) instead of only logging a per-issue warning.
-            sentry_sdk.capture_exception(exc)
+            # Permanent validation/data errors (bad NVR, bad Brew metadata,
+            # component mismatch) recur every sweep until the Jira data is
+            # fixed, so they are data bugs rather than infrastructure alerts.
+            if not isinstance(exc, PermanentValidationError):
+                sentry_sdk.capture_exception(exc)
             return SweepResult(
                 issue_key=issue.key,
                 action="error",

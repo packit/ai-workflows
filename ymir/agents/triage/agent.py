@@ -433,8 +433,6 @@ class TriageState(BaseModel):
         description="Jira issue summary (title), used for modular detection.",
     )
     ticket_fix_version: str | None = None
-    applicability_local_clone: Path | None = Field(default=None)
-    applicability_unpacked_sources: Path | None = Field(default=None)
     applicability_used_fallback: bool = Field(default=False)
     applicability_check_skipped: bool = Field(default=False)
     applicability_skip_reason: str = Field(default="source preparation failed")
@@ -1499,8 +1497,6 @@ async def prepare_cve_applicability(
                     f"skipping applicability check"
                 )
                 state.applicability_check_skipped = True
-                if state.triage_result.resolution == Resolution.REBUILD:
-                    return None, "consolidate_rebuild_siblings"
                 return None, "comment_in_jira"
         elif older_zstream is False:
             clone_branch = f"c{major_version}s"
@@ -1529,8 +1525,6 @@ async def prepare_cve_applicability(
     if not prep_ok:
         logger.warning(f"Source prep failed for {package} — analyzing unpatched upstream source")
 
-    state.applicability_local_clone = local_clone
-    state.applicability_unpacked_sources = unpacked_sources
     state.applicability_used_fallback = not prep_ok
 
     patch_files = []
@@ -1660,46 +1654,11 @@ async def read_rebuild_buildroot(state: TriageState, gateway_tools) -> tuple[boo
     return in_buildroot, fixed_in_build
 
 
-def apply_rebuild_buildroot(state: TriageState, buildroot: tuple[bool, str] | None) -> str:
-    if buildroot is None:
-        return "consolidate_rebuild_siblings"
-    in_buildroot, fixed_in_build = buildroot
-    data = state.triage_result.data
-    dep_issue_key = data.dependency_issue
-    dep_component = data.dependency_component
-    if in_buildroot:
-        return "consolidate_rebuild_siblings"
-
-    logger.info(
-        f"Dependency {dep_component} ({fixed_in_build}) not in "
-        f"{state.target_branch} buildroot — postponing {state.jira_issue}"
-    )
-    state.triage_result = OutputSchema(
-        resolution=Resolution.POSTPONED_DEPENDENCY,
-        confidence=state.triage_result.confidence,
-        data=PostponedData(
-            summary=(
-                f"Rebuild of {data.package} waiting for {dep_component} "
-                f"({fixed_in_build}) to land in {state.target_branch} buildroot"
-            ),
-            pending_issues=[dep_issue_key],
-            jira_issue=state.jira_issue,
-            blocker_references=[dep_issue_key],
-            package=data.package,
-            fix_version=data.fix_version,
-            cve_id=data.cve_id,
-            dependency_issue=dep_issue_key,
-            dependency_component=dep_component,
-        ),
-    )
-    return "comment_in_jira"
-
-
 _JIRA_COMMENT_MAX_CHARS = 30_000
 _JIRA_COMMENT_MIN_REPORT_CHARS = 500
 
 
-async def verify_already_fixed(state, gateway_tools):
+async def verify_already_fixed(state: TriageState, gateway_tools) -> None:
     """Verify an LLM-produced already-fixed answer before publishing it.
 
     The rebase path lets the model return ``already-fixed`` pointing at the
@@ -1768,7 +1727,7 @@ async def verify_already_fixed(state, gateway_tools):
                     "rebase/backport is required."
                 ),
             )
-            return "comment_in_jira"
+            return
         fix_version = ticket_fix_version
         if hasattr(data, "fix_version"):
             data.fix_version = ticket_fix_version
@@ -1799,7 +1758,7 @@ async def verify_already_fixed(state, gateway_tools):
                 "is required."
             ),
         )
-        return "comment_in_jira"
+        return
     # The Downstream Component field is optional on tickets: when it is
     # genuinely absent, the model's package stands, still guarded by the
     # Brew build-name check in verify_already_fixed_build.
@@ -1826,13 +1785,12 @@ async def verify_already_fixed(state, gateway_tools):
             findings,
             additional_info_needed,
         )
-        return "comment_in_jira"
+        return
 
     logger.info(f"already-fixed build {package_nvr} verified for {state.jira_issue}")
-    return "comment_in_jira"
 
 
-async def verify_rebuild_buildroot(state, gateway_tools):
+async def verify_rebuild_buildroot(state: TriageState, gateway_tools) -> None:
     """Verify the dependency's fixed build is available in the target buildroot.
 
     Also checks if the package was already built with the fixed dependency,
@@ -1840,7 +1798,7 @@ async def verify_rebuild_buildroot(state, gateway_tools):
     """
     verification_report = None
 
-    def comment_result():
+    def append_verification_report() -> None:
         data = state.triage_result.data
         if isinstance(data, ClarificationNeededData) and verification_report is not None:
             # Jira rejects comment bodies beyond its size limit. Budget the
@@ -1859,7 +1817,6 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                     state.jira_issue,
                     remaining,
                 )
-        return "comment_in_jira"
 
     data = state.triage_result.data
     dep_issue_key = getattr(data, "dependency_issue", None)
@@ -1867,7 +1824,7 @@ async def verify_rebuild_buildroot(state, gateway_tools):
 
     if not dep_issue_key or not dep_component or not state.target_branch:
         logger.info("Missing dependency info or target branch — skipping buildroot check")
-        return "consolidate_rebuild_siblings"
+        return
 
     try:
         dep_details = await run_tool(
@@ -1891,7 +1848,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                     "correct it, then re-run triage."
                 ),
             )
-            return comment_result()
+            append_verification_report()
+            return
         # A Jira/gateway outage is transient: retry with backoff.
         logger.warning("Jira lookup for %s failed; retrying: %s", dep_issue_key, error)
         raise TransientInfrastructureError(
@@ -1900,7 +1858,7 @@ async def verify_rebuild_buildroot(state, gateway_tools):
     fixed_in_build = dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
     if not fixed_in_build:
         logger.warning(f"Dependency {dep_issue_key} has no Fixed in Build — skipping buildroot check")
-        return "consolidate_rebuild_siblings"
+        return
 
     try:
         fixed_dep_build = await resolve_brew_build(fixed_in_build)
@@ -1926,7 +1884,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                 f"still needed."
             ),
         )
-        return comment_result()
+        append_verification_report()
+        return
     if fixed_dep_build is None:
         logger.warning("Dependency %s Fixed in Build was not found in Brew", dep_issue_key)
         _request_clarification(
@@ -1940,7 +1899,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                 "exists in Brew, then re-run triage."
             ),
         )
-        return comment_result()
+        append_verification_report()
+        return
     # Cross-validate the LLM-provided dependency component against the
     # authoritative Brew build name right where both are first available:
     # a mismatch means a hallucinated or corrupted dependency record, and
@@ -1969,7 +1929,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                 f"rebuilt with the fixed dependency."
             ),
         )
-        return comment_result()
+        append_verification_report()
+        return
     # fix_version is already normalized by run_triage_analysis (e.g. rhel-9.8 → rhel-9.8.z)
     fix_version = getattr(data, "fix_version", None) or ""
     package = getattr(data, "package", None)
@@ -2028,7 +1989,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                         fix_version=fix_version,
                     ),
                 )
-                return comment_result()
+                append_verification_report()
+                return
             if needs_clarification:
                 cve_id = getattr(data, "cve_id", None) or ""
 
@@ -2058,7 +2020,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"rebuild is required."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.BUILT_AFTER_FIX_NO_INSTALLED_PKGS_LOG:
                     # Package built after fix but no installed_pkgs.log - needs manual verification
                     logger.info(
@@ -2087,7 +2050,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"version was used, proceed with rebuild."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.ACTIVE_BUILDS_NOT_CLOSED:
                     # Active builds exist but not yet closed - can't trust them yet
                     active_issues = ", ".join(outcome.details.issues)
@@ -2112,7 +2076,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"proceed with rebuild."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.UNRESOLVED_SUBPACKAGE_NEEDS_VERIFICATION:
                     subpkg_list = ", ".join(outcome.details.rpm_names)
                     _request_clarification(
@@ -2130,7 +2095,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             "or newer, mark as Already Fixed; otherwise proceed with rebuild."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.SUBPACKAGE_MATCH_NEEDS_VERIFICATION:
                     subpkg_list = ", ".join(outcome.details.rpm_names)
                     logger.info(
@@ -2159,7 +2125,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"proceed with rebuild."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.PARTIAL_ARCHITECTURE_COVERAGE:
                     # Dependency found in some architectures but not others
                     logger.warning(
@@ -2184,7 +2151,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"or newer, mark as Already Fixed. Otherwise, rebuild."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.ARCHITECTURE_DEPENDENCY_CONFLICT:
                     # Different architectures have different dependency versions
                     logger.warning(
@@ -2207,7 +2175,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"version, rebuild the affected architectures."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.NO_BUILDS_FOUND:
                     logger.info(
                         f"No builds found for {package} in {fix_version}. "
@@ -2228,7 +2197,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"Jira records and re-run triage."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.INVALID_BUILD_RECORDS:
                     rejected_issues = ", ".join(outcome.details.issues)
                     logger.warning(
@@ -2248,7 +2218,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"build records are incorrect, proceed with rebuild."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.INVALID_DEPENDENCY_EVIDENCE:
                     evidence_problems = ", ".join(outcome.details.references)
                     _request_clarification(
@@ -2263,7 +2234,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"{dep_component} {fixed_in_build} or newer."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.DEPENDENCY_DISCOVERY_INCOMPLETE:
                     _request_clarification(
                         state,
@@ -2278,7 +2250,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"{fixed_in_build} or newer."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.BUILDS_NOT_IN_STREAM:
                     # Every completed-build reference on the ticket
                     # points at another stream: the fix version and
@@ -2302,7 +2275,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"confirm a rebuild is required."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 if reason == VerificationReason.FIX_IN_PROGRESS_IN_STREAM:
                     # The referenced build is only in candidate/gate-stage
                     # tags: a fix is being worked on in this stream — stop
@@ -2326,7 +2300,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                             f"the fix ships."
                         ),
                     )
-                    return comment_result()
+                    append_verification_report()
+                    return
                 # Any other None result carries a reason we do not
                 # specifically handle. Never default to a rebuild
                 # verdict from an unhandled outcome.
@@ -2346,7 +2321,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                         f"proceeding with another rebuild."
                     ),
                 )
-                return comment_result()
+                append_verification_report()
+                return
         except TransientInfrastructureError:
             logger.warning("Transient rebuild verification failure for %s; retrying", package)
             raise
@@ -2364,7 +2340,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                     "the fixed dependency before proceeding with another rebuild."
                 ),
             )
-            return comment_result()
+            append_verification_report()
+            return
 
     try:
         in_buildroot = await check_build_in_buildroot(
@@ -2383,7 +2360,8 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                 f"expected ({dep_component}). Manual verification required."
             ),
         )
-        return comment_result()
+        append_verification_report()
+        return
     except TransientInfrastructureError:
         logger.warning("Transient Brew buildroot failure for %s; retrying", dep_component)
         raise
@@ -2401,10 +2379,11 @@ async def verify_rebuild_buildroot(state, gateway_tools):
                 "before proceeding with a rebuild."
             ),
         )
-        return comment_result()
+        append_verification_report()
+        return
 
     if in_buildroot:
-        return "consolidate_rebuild_siblings"
+        return
 
     logger.info(
         f"Dependency {dep_component} ({fixed_in_build}) not in "
@@ -2428,4 +2407,4 @@ async def verify_rebuild_buildroot(state, gateway_tools):
             dependency_component=dep_component,
         ),
     )
-    return comment_result()
+    append_verification_report()

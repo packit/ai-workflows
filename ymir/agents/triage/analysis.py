@@ -247,8 +247,6 @@ class TriageAnalysisWorkflow:
                             step = triage.next_after_cve_applicability(state)
                 finally:
                     await _execute(cleanup_applicability, prepared.builddir if prepared else None)
-                    state.applicability_local_clone = None
-                    state.applicability_unpacked_sources = None
 
             if step == "verify_already_fixed":
                 state = await _execute(verify_existing_build, state, override)

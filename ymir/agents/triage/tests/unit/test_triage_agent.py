@@ -775,6 +775,12 @@ def test_pending_dependencies_maps_to_postponed_y_stream():
 async def test_manual_branch_hold_uses_final_resolution(
     initial_resolution, is_affected, in_buildroot, final_resolution
 ):
+    from types import SimpleNamespace
+
+    from specfile.utils import NEVR
+
+    from ymir.common.build_verification import VerificationOutcome, VerificationVerdict
+
     common = {"package": "bash", "jira_issue": "RHEL-99999", "fix_version": "rhel-10.3.z"}
     if initial_resolution == Resolution.BACKPORT:
         data = BackportData(**common, patch_urls=[], justification="Apply upstream fix")
@@ -791,17 +797,19 @@ async def test_manual_branch_hold_uses_final_resolution(
     async def determine_branch(**_kwargs):
         return "rhel-10.3", "rhel"
 
-    async def list_branches(name, *, available_tools, package):
-        assert name == "get_internal_rhel_branches"
-        assert package == "bash"
-        return []
+    async def run_tool(name, *, available_tools, **kwargs):
+        if name == "get_internal_rhel_branches":
+            assert kwargs["package"] == "bash"
+            return []
+        assert name == "get_jira_details" and kwargs["issue_key"] == "RHEL-1"
+        return {"fields": {t_agent.FIXED_IN_BUILD_CUSTOM_FIELD: "openssl-3.0-1.el10"}}
 
     async def branch_policy(package, available_tools):
         assert package == "bash"
         return PackageBranchCreationConfig(automatic=False)
 
     flexmock(t_agent).should_receive("determine_target_branch").replace_with(determine_branch)
-    flexmock(t_agent).should_receive("run_tool").replace_with(list_branches)
+    flexmock(t_agent).should_receive("run_tool").replace_with(run_tool)
     flexmock(agent_tasks).should_receive("fetch_branch_creation_config").replace_with(branch_policy)
     await t_agent.resolve_triage_target(state, [], user_triggered=True, triage_only_requested=False)
     assert state.hold_for_manual_branch_creation
@@ -813,7 +821,31 @@ async def test_manual_branch_hold_uses_final_resolution(
         ),
     )
     if next_step == "verify_rebuild_buildroot":
-        t_agent.apply_rebuild_buildroot(state, (in_buildroot, "openssl-3.0-1.el10"))
+        fixed_build = SimpleNamespace(nevr=NEVR.from_string("openssl-3.0-1.el10"))
+
+        async def resolve(value):
+            assert value == "openssl-3.0-1.el10"
+            return fixed_build
+
+        async def verify(request):
+            assert request.fixed_dependency is fixed_build
+            return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, fixed_build)
+
+        async def check_buildroot(branch, component, build, *, fix_version):
+            assert (branch, component, build, fix_version) == (
+                "rhel-10.3",
+                "openssl",
+                fixed_build.nevr,
+                "rhel-10.3.z",
+            )
+            return in_buildroot
+
+        flexmock(t_agent).should_receive("resolve_brew_build").replace_with(resolve).once()
+        flexmock(t_agent).should_receive("verify_package_built_with_fixed_dependency").replace_with(
+            verify
+        ).once()
+        flexmock(t_agent).should_receive("check_build_in_buildroot").replace_with(check_buildroot).once()
+        await t_agent.verify_rebuild_buildroot(state, [])
 
     assert state.triage_result.resolution == final_resolution
     assert state.triage_result.confidence == confidence
@@ -1188,7 +1220,7 @@ async def test_rebuild_bad_fixed_build_requires_clarification():
 
     flexmock(t_agent).should_receive("run_tool").replace_with(details)
     flexmock(t_agent).should_receive("resolve_brew_build").replace_with(resolve)
-    assert await t_agent.verify_rebuild_buildroot(state, []) == "comment_in_jira"
+    await t_agent.verify_rebuild_buildroot(state, [])
     assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
 
 

@@ -218,24 +218,9 @@ def trace_db(tmp_path, monkeypatch):
     connection.close()
 
 
-@pytest.mark.parametrize("already_stored", [False, True])
-def test_temporal_triage_is_searchable_by_jira_issue(trace_db, already_stored):
+def test_temporal_triage_is_searchable_by_jira_issue(trace_db):
     payload = _temporal_payload("triage/RHEL-306459/analysis/012345")
-    if already_stored:
-        rows = _extract_spans(payload)
-        for row in rows:
-            row.jira_issues = []
-            row.workflow_name = None
-        trace_db.executemany(
-            "INSERT INTO spans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [row.as_tuple() for row in rows],
-        )
-        trace_db.execute("INSERT INTO span_issues VALUES (?, ?, ?)", ("d" * 32, "e" * 16, "RHEL-1"))
-        trace_db.commit()
-        trace_server.init_db()
-        trace_server.init_db()
-    else:
-        trace_server.ingest_spans(payload)
+    trace_server.ingest_spans(payload)
 
     traces = trace_server.query_recent_traces(0, "triage", 10)
     assert [(item["workflow"], item["issues"], item["num_spans"]) for item in traces] == [

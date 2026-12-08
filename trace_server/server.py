@@ -142,40 +142,6 @@ def _temporal_triage_issue(workflow_id: object) -> str | None:
     return None
 
 
-def _backfill_temporal_triage_index(db: sqlite3.Connection) -> None:
-    """Index retained triage spans that were ingested without Jira trace tags."""
-    last_rowid = 0
-    while rows := db.execute(
-        """SELECT rowid, trace_id, span_id, jira_issue,
-                  json_extract(attributes, '$.temporalWorkflowID.stringValue') AS workflow_id
-           FROM spans
-           WHERE rowid > ? AND (jira_issue IS NULL OR workflow_name IS NULL)
-             AND workflow_id GLOB 'triage/*'
-           ORDER BY rowid LIMIT ?""",
-        (last_rowid, _SQL_VAR_LIMIT),
-    ).fetchall():
-        last_rowid = rows[-1][0]
-        inferred = [
-            (trace_id, span_id, jira_issue, issue)
-            for _, trace_id, span_id, jira_issue, workflow_id in rows
-            if (issue := _temporal_triage_issue(workflow_id))
-        ]
-        db.executemany(
-            """UPDATE spans SET jira_issue = COALESCE(jira_issue, ?),
-                                workflow_name = COALESCE(workflow_name, 'TriageWorkflow')
-               WHERE trace_id = ? AND span_id = ?""",
-            ((issue, trace_id, span_id) for trace_id, span_id, _, issue in inferred),
-        )
-        db.executemany(
-            "INSERT OR IGNORE INTO span_issues (trace_id, span_id, jira_issue) VALUES (?, ?, ?)",
-            (
-                (trace_id, span_id, issue)
-                for trace_id, span_id, jira_issue, issue in inferred
-                if jira_issue is None
-            ),
-        )
-
-
 def _triage_trace_id(workflow_id: str, run_id: str) -> str:
     return hashlib.sha256(json.dumps([workflow_id, run_id]).encode()).hexdigest()[:32]
 
@@ -370,7 +336,6 @@ def init_db() -> None:
     deleted += db.execute("DELETE FROM spans WHERE start_time < ?", [cutoff_ns]).rowcount
     if deleted:
         logger.info("Retention cleanup: removed %d old rows (older than %d days)", deleted, RETENTION_DAYS)
-    _backfill_temporal_triage_index(db)
     db.commit()
     db.close()
 

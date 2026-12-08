@@ -142,9 +142,10 @@ Security-relevant assumptions this system makes about its environment:
   agent entrypoint fails fast at startup if a token is mounted anyway -
   defense in depth against manifest or RBAC drift. The non-agent
   workloads (fetchers, sweeps, infrastructure) intentionally keep the
-  default automounting since they are not model-driven. The only cluster
-  API access in the system is the `mcp-gateway`'s mounted Konflux
-  bearer token (see the Konflux boundary below).
+  default automounting since they are not model-driven. The Temporal triage
+  controller uses its own ServiceAccount to get, list, create, and delete
+  pods in the namespace. The `mcp-gateway` uses a separate bearer token to
+  access the Konflux cluster (see the Konflux boundary below).
 
 When the Konflux backend is selected, build validation crosses these additional
 service boundaries (configured in `openshift/deployment-mcp-gateway.yml`):

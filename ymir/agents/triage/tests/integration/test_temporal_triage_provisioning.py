@@ -4,6 +4,7 @@ import asyncio
 import os
 from contextlib import suppress
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,7 +15,7 @@ from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError
 
-from ymir.agents import temporal_worker_pods
+from ymir.agents import temporal_worker, temporal_worker_pods
 from ymir.agents.temporal_worker_pods import (
     GATEWAY_URL,
     READY_FILE,
@@ -32,6 +33,18 @@ from ymir.agents.triage.worker import create_triage_control_worker
 
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
 POD_TEMPLATE = Path("openshift/templates/temporal-worker-pod.yml")
+
+
+@pytest.mark.asyncio
+async def test_execution_worker_rejects_mounted_service_account_token(tmp_path, monkeypatch):
+    token_path = tmp_path / "token"
+    token_path.touch()
+    check_token = partial(temporal_worker.verify_no_sa_token, token_path)
+    monkeypatch.setattr(temporal_worker, "verify_no_sa_token", check_token)
+
+    with pytest.raises(SystemExit) as error:
+        await temporal_worker.serve_worker_pod(lambda *_: pytest.fail("Worker started with a token"))
+    assert error.value.code == 1
 
 
 @pytest.mark.asyncio

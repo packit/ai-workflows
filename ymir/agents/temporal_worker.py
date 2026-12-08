@@ -14,6 +14,7 @@ from temporalio.client import Client
 from ymir.agents.observability import setup_observability
 from ymir.agents.temporal_tracing import YmirTracingInterceptor
 from ymir.agents.temporal_worker_pods import READY_FILE
+from ymir.common.base_utils import verify_no_sa_token
 from ymir.common.temporal_tls import temporal_tls_config
 
 
@@ -36,6 +37,7 @@ async def serve_worker_pod(
     start_worker: Callable[[Path, Client, str], AbstractAsyncContextManager[None]],
 ) -> None:
     """Prepare pod storage and run the workflow's worker until termination."""
+    verify_no_sa_token()
     ready = Path(READY_FILE)
     ready.unlink(missing_ok=True)
     workspace = Path(os.environ["GIT_REPO_BASEPATH"])

@@ -1,15 +1,13 @@
-"""Submit triage requests and recover package coordination."""
+"""Submit triage requests."""
 
 import argparse
 import asyncio
 import json
-import os
 import sys
 from uuid import uuid4
 
 from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import (
-    CONTROL_QUEUE,
     TriageBucket,
     TriageIntent,
     connect_triage_ingress,
@@ -17,18 +15,12 @@ from ymir.agents.triage.client import (
     submit_triage_intent,
     triage_issue_workflow_id,
 )
-from ymir.agents.triage.package_coordination import recover_package_coordination
 from ymir.agents.triage.publication import TriagePublicationRequest
 from ymir.common.constants import JiraLabels
 
 
 async def main(args: argparse.Namespace) -> None:
     client = await connect_triage_ingress()
-    if args.command == "recover-coordination":
-        queue = os.getenv("TEMPORAL_TRIAGE_CONTROL_QUEUE", CONTROL_QUEUE)
-        print(json.dumps(await recover_package_coordination(client, queue), indent=2))
-        return
-
     intent = TriageIntent(
         args.issue,
         args.request_id or f"manual:{uuid4()}",
@@ -89,5 +81,4 @@ if __name__ == "__main__":
     submit.add_argument(
         "--retry-errored", action="store_true", help="Retry an issue marked ymir_triage_errored"
     )
-    actions.add_parser("recover-coordination", help="Resubmit waiting package-stream issues from Jira")
     asyncio.run(main(parser.parse_args()))

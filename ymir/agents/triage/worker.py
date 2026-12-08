@@ -16,14 +16,12 @@ from ymir.agents.temporal_worker import serve_worker_pod
 from ymir.agents.temporal_worker_pods import PodProvisioner
 from ymir.agents.triage import analysis
 from ymir.agents.triage.admission import TriagePodAdmissionClient, TriagePodAdmissionWorkflow
+from ymir.agents.triage.coordination_findings import load_reusable_findings
 from ymir.agents.triage.ingress import INGRESS_ACTIVITIES, TriageIngressWorkflow
 from ymir.agents.triage.package_coordination import (
     PackageStreamActivities,
     PackageStreamWorkflow,
-    clear_released_triage_label,
-    plan_package_stream,
-    plan_package_stream_after_sibling_window,
-    release_coordinated_triage,
+    plan_batch,
 )
 from ymir.agents.triage.provisioning import TriagePodActivities
 from ymir.agents.triage.publication import PUBLICATION_ACTIVITIES, TriageRequestReceiptWorkflow
@@ -43,12 +41,10 @@ def _control_activities(client: Client, queue: str):
     coordination = PackageStreamActivities(client, queue)
     return [
         *INGRESS_ACTIVITIES,
-        plan_package_stream,
-        plan_package_stream_after_sibling_window,
-        release_coordinated_triage,
-        clear_released_triage_label,
+        plan_batch,
+        load_reusable_findings,
         coordination.submit_package_coordination,
-        coordination.submit_sibling_triage,
+        coordination.release_batch_item,
     ]
 
 

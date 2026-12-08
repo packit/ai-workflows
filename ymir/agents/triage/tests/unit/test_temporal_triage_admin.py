@@ -10,8 +10,6 @@ from ymir.agents.triage import admin as admin
 from ymir.agents.triage import ingress as ingress
 from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import TriageIntent
-from ymir.agents.triage.coordination_ownership import coordination_wait_label
-from ymir.agents.triage.package_coordination import WAITING
 from ymir.agents.triage.publication import PublicationInputs, TriagePublicationRequest
 from ymir.common.constants import JiraLabels
 
@@ -49,27 +47,6 @@ async def test_submit_uses_requested_triage_policy(user_triggered, triggered_by,
             bucket="sustaining",
         )
     )
-
-
-@pytest.mark.asyncio
-async def test_recover_coordination_uses_configured_control_queue(monkeypatch, capsys):
-    monkeypatch.setenv("TEMPORAL_TRIAGE_CONTROL_QUEUE", "recovery-queue")
-    client = object()
-
-    async def connect():
-        return client
-
-    async def recover(recovery_client, queue):
-        assert recovery_client is client
-        assert queue == "recovery-queue"
-        return {"RHEL-1": "accepted"}
-
-    flexmock(admin).should_receive("connect_triage_ingress").replace_with(connect).once()
-    flexmock(admin).should_receive("recover_package_coordination").replace_with(recover).once()
-
-    await admin.main(Namespace(command="recover-coordination"))
-
-    assert json.loads(capsys.readouterr().out) == {"RHEL-1": "accepted"}
 
 
 @pytest.mark.asyncio
@@ -142,7 +119,6 @@ async def test_admitted_retry_clears_stale_results_but_preserves_active_and_uncl
     preserved = [
         "maintainer-label",
         "sustaining",
-        WAITING,
         JiraLabels.TRIAGE_ONLY.value,
         JiraLabels.TODO.value,
         JiraLabels.TODO_TRIAGE.value,
@@ -174,7 +150,7 @@ async def test_only_matching_manual_trigger_is_consumed_and_clears_triage_only(c
     issue = "RHEL-1"
     todo = JiraLabels.TODO.value
     marker = JiraLabels.TRIAGE_ONLY.value
-    labels = [todo, JiraLabels.TODO_TRIAGE.value, marker, JiraLabels.TRIAGED_REBASE.value, WAITING]
+    labels = [todo, JiraLabels.TODO_TRIAGE.value, marker, JiraLabels.TRIAGED_REBASE.value]
     intent = TriageIntent(issue, "manual", "user", dry_run=False, triggers={todo: "claimed-event"})
     request = TriagePublicationRequest(TriageAnalysisRequest(issue, {}, 1), "manual", dry_run=False)
 
@@ -187,7 +163,6 @@ async def test_only_matching_manual_trigger_is_consumed_and_clears_triage_only(c
         assert (todo in remove) == (current_event == "claimed-event")
         assert (marker in remove) == (current_event == "claimed-event")
         assert JiraLabels.TODO_TRIAGE.value not in remove
-        assert WAITING not in remove
 
     fetcher = flexmock()
     fetcher.should_receive("authorized_trigger_event").with_args(issue, todo).and_return(current_event).once()
@@ -222,40 +197,6 @@ async def test_triage_only_marker_is_set_only_for_claimed_trigger(current_event)
         current_event
     ).once()
     flexmock(ingress).should_receive("JiraIssueFetcher").and_return(fetcher).once()
-    flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
-    flexmock(ingress).should_receive("apply_triage_labels").replace_with(edit_labels).once()
-    await ingress.begin_triage_intent(request, intent, skipped=False)
-
-
-@pytest.mark.asyncio
-async def test_recovery_consumes_waiting_marker_but_keeps_other_active_labels():
-    issue = "RHEL-1"
-    finding_id = "original"
-    intent = TriageIntent(
-        issue,
-        "coordination-recovery:fixture",
-        "retry",
-        dry_run=False,
-        retry_label=WAITING,
-        recovery_finding_id=finding_id,
-    )
-    request = TriagePublicationRequest(TriageAnalysisRequest(issue, {}, 1), intent.request_id, dry_run=False)
-    labels = [
-        WAITING,
-        JiraLabels.RETRY_NEEDED.value,
-        coordination_wait_label(issue, finding_id),
-        "ymir_backport_in_progress",
-        "ymir_old_result",
-    ]
-
-    async def read_inputs(_request):
-        return PublicationInputs(labels, "New", False)
-
-    async def edit_labels(publication_request, add, remove):
-        assert publication_request is request
-        assert add == [JiraLabels.TRIAGE_IN_PROGRESS.value]
-        assert set(remove) == {WAITING, JiraLabels.RETRY_NEEDED.value, "ymir_old_result"}
-
     flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
     flexmock(ingress).should_receive("apply_triage_labels").replace_with(edit_labels).once()
     await ingress.begin_triage_intent(request, intent, skipped=False)

@@ -270,7 +270,6 @@ class JiraLabels(Enum):
     NEEDS_ATTENTION = "ymir_needs_attention"
     TRIAGED = "ymir_triaged"
     TRIAGE_IN_PROGRESS = "ymir_triage_in_progress"
-    TRIAGE_COORDINATION_WAITING = "ymir_triage_waiting_for_coordination"
     TRIAGED_BACKPORT = "ymir_triaged_backport"
     TRIAGED_REBASE = "ymir_triaged_rebase"
 

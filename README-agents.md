@@ -628,47 +628,23 @@ still have an `error_list` entry can be retried by error ID.
 
 #### Coordinate a package stream in Temporal
 
-The shared controller coordinates downstream fix handoffs for new triage
-requests. Reconcile old rebase sibling markers and outstanding downstream work
-before handing ownership to the new workflow.
+The shared controller coordinates downstream fix handoffs in a 20-minute
+Temporal batch for each exact package stream. At the start, the batch seeds its
+findings once from eligible Jira findings. It accepts completed findings until
+the cutoff; the first finding for each issue is frozen for that batch. A later
+finding can start a new batch. Coordination uses no Jira coordination labels
+or Valkey ownership index. Normal terminal labels and Valkey enqueue receipts
+remain in use.
 
-When a live triage run has a fix to hand off, it writes its finding and
-`ymir_triage_waiting_for_coordination`, releases its execution pod, and signals
-the shared `PackageStreamWorkflow`. The workflow exposes its finite sibling
-snapshot, pending issues, and blockers in the `status` query. Jira discovery
-walks every page within a bounded search. The coordinator requests missing
-triage for owned siblings through the regular triage workflow. Each sibling
-goes through the same CVE eligibility check before any model call. The
-coordinator waits on a Temporal timer between reads and wakes early when
-another triage result arrives. After 20 minutes from the start of coordination,
-the sibling barrier expires and the coordinator proceeds with the findings
-it has received. Compatible findings can still share a handoff. Any later
-finding can still be processed, and the coordinator continues checking
-rebuild dependencies before releasing the affected rebuilds.
+Use Temporal history and the `status` query to inspect a batch. Compatible
+rebases with the same target version and rebuilds with the same dependency and
+side tag can share a downstream handoff. Backports use the existing downstream
+MR consolidation path.
 
-Use Temporal history and the `status` query to inspect coordination. The trace
-server excludes package-stream coordination spans, and each sibling triage
-starts its own trace with its analysis and applicability activity.
-
-Eligible sibling rebases with the same target version and rebuilds with the same
-dependency and side tag share one downstream handoff across trigger sources.
-When a batch includes a maintainer request, the first such Jira key leads it and
-the shared task uses the priority queue and maintainer-triggered notifications.
-Known issue blockers remain visible while independent fixes proceed after the
-sibling triage barrier. The bridge still dispatches individual backport tasks and uses the
-existing downstream MR consolidation path.
-
-OpenShift deployment runs a one-shot coordination recovery job after the shared
-controller becomes ready. The job reads Jira findings and resubmits waiting
-issues that lack active triage and coordination workflows. It reports potentially
-partly delivered handoffs in the deploy log for Jira and GitLab inspection.
-To run the same recovery scan manually, use the controller's Temporal settings
-and Jira credentials:
-
-```bash
-oc exec deployment/triage-controller -- \
-  python3 -m ymir.agents.triage.admin recover-coordination
-```
+A controller startup identity change aborts an in-flight batch, including after
+a full cluster shutdown. Inspect Jira and GitLab for any downstream effects,
+then add `ymir_todo` to an issue to start a fresh batch. There is no automatic
+coordination recovery scan.
 
 For rollback, suspend the fetcher and sweep CronJobs and stop other triage
 submitters. Reconcile open package-stream workflows and their downstream

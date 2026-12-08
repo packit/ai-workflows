@@ -306,14 +306,8 @@ apply deployment-rebuild-agent-c10s-sustaining.yml
 apply deployment-mr-consolidation-agent-c9s-sustaining.yml
 apply deployment-mr-consolidation-agent-c10s-sustaining.yml
 
-# Recover orphaned package coordination once the controller is polling.
+# Wait for the controller before starting Jira producers.
 oc rollout status deployment/triage-controller --timeout=5m
-triage_recovery_job=$(oc create -f job-triage-coordination-recovery.yml -o name)
-if ! oc wait --for=condition=complete "$triage_recovery_job" --timeout=11m; then
-    oc logs "$triage_recovery_job" || true
-    exit 1
-fi
-oc logs "$triage_recovery_job" || true
 
 # Jira Issue Fetcher
 apply imagestream-jira-issue-fetcher.yml

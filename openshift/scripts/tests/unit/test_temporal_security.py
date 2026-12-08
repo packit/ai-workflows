@@ -30,7 +30,6 @@ def test_temporal_network_and_client_scopes_match():
         *sorted(OPENSHIFT.glob("cronjob-sweep-*.yml")),
         *sorted(OPENSHIFT.glob("cronjob-jira-issue-fetcher*.yml")),
         OPENSHIFT / "job-temporal-namespace.yml",
-        OPENSHIFT / "job-triage-coordination-recovery.yml",
         OPENSHIFT / "deployment-triage-controller.yml",
     ):
         manifest = yaml.safe_load(path.read_text())

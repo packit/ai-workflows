@@ -1,9 +1,11 @@
 """Execute and publish a triage request admitted by the issue workflow."""
 
+import base64
 import json
 import os
+import zlib
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 from functools import partial
 from hashlib import sha256
@@ -32,11 +34,6 @@ from ymir.agents.triage.analysis import (
     _gateway,
 )
 from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
-from ymir.agents.triage.coordination_ownership import (
-    coordination_wait_label,
-    is_coordination_wait_label,
-    write_coordination_owner,
-)
 from ymir.agents.triage.provisioning import TRIAGE_PROVISION_TIMEOUT, TriagePodActivities
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
 from ymir.common.config import rhel_config_override
@@ -142,6 +139,18 @@ class PackageStream:
         identity = [self.namespace, self.package, self.component, self.version, self.branch]
         digest = sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()[:24]
         return f"package-stream/{self.package}/{self.branch}/{digest}"
+
+
+@dataclass
+class CoordinatedTriage:
+    key: PackageStream
+    request: TriagePublicationRequest
+    state: TriageState
+    handoffs: list[RedisHandoff]
+
+    @property
+    def issue(self) -> str:
+        return self.request.analysis.jira_issue
 
 
 def package_stream(state: TriageState) -> PackageStream | None:
@@ -324,10 +333,18 @@ async def publish_triage_finding(
             **(
                 {
                     "coordination_workflow_id": coordination_workflow_id,
-                    "coordination_owner": True,
-                    "coordination_version": output.data.fix_version,
-                    "user_triggered": request.analysis.user_triggered,
-                    "force_cve_triage": request.analysis.force_cve_triage,
+                    "coordination_data_zlib": base64.b64encode(
+                        zlib.compress(
+                            json.dumps(
+                                {
+                                    "request": asdict(request),
+                                    "state": state.model_dump(mode="json"),
+                                    "handoffs": [asdict(item) for item in handoffs],
+                                },
+                                sort_keys=True,
+                            ).encode()
+                        )
+                    ).decode(),
                 }
                 if coordination_workflow_id
                 else {}
@@ -335,9 +352,6 @@ async def publish_triage_finding(
         }
     )
     await _post_comment(request, "finding", f"{body}\n\n{record}")
-    await write_coordination_owner(
-        request.analysis.jira_issue, request.request_id if coordination_workflow_id else None
-    )
 
 
 @activity.defn
@@ -647,7 +661,7 @@ async def _run_request(
     held = bool(
         not inputs.dry_run
         and any(item.purpose == state.triage_result.resolution.value for item in handoffs)
-        and state.triage_result.resolution in FIX_RESOLUTIONS
+        and state.triage_result.resolution in (Resolution.REBASE, Resolution.REBUILD)
     )
 
     if not inputs.dry_run:
@@ -678,19 +692,11 @@ async def _run_request(
             operation_id=request.operation_id("finding"),
         )
         add, remove = _terminal_labels(result)
-        request_marker = coordination_wait_label(analysis.jira_issue, request.request_id) if held else None
-        remove.extend(
-            label for label in inputs.labels if is_coordination_wait_label(label) and label != request_marker
-        )
-        waiting = JiraLabels.TRIAGE_COORDINATION_WAITING.value
-        if request_marker:
+        if held:
             label = triage._resolution_label(state.triage_result.resolution, state.triage_only)
             if label is not None:
                 remove.append(label.value)
                 add = [value for value in add if value != label.value]
-            add.extend([waiting, request_marker])
-        else:
-            remove.append(waiting)
         await execute(apply_triage_labels, request, add, remove, operation_id=request.operation_id("labels"))
         if not held:
             for item in handoffs:

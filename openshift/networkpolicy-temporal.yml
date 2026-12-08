@@ -25,7 +25,6 @@ spec:
                   - sweep-pr-pending
                   - sweep-y-stream
                   - temporal-namespace
-                  - triage-coordination-recovery
       ports:
         - protocol: TCP
           port: 7233

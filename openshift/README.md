@@ -641,10 +641,10 @@ and liveness. A heartbeat older than 30 seconds fails the probes, and
 repeated liveness failures trigger a container restart. The startup probe
 allows five minutes for initialization.
 
-Each deploy runs a one-shot `triage-coordination-recovery` Job after the
-controller becomes ready. It resubmits orphaned waiting issues from Jira and
-prints any handoffs that need inspection in Jira and GitLab. Ordinary worker
-pod restarts rely on Temporal history.
+A controller startup identity change aborts an in-flight package batch,
+including after a full cluster shutdown. Inspect Jira and GitLab for downstream
+effects and add `ymir_todo` to start a fresh batch when needed. Temporal history
+can be used to inspect the batch; deployments do not run a recovery scan.
 
 1. Publish the updated C10S agent, fetcher, and sweep images.
 2. For an existing Redis installation, suspend the old fetcher and sweep

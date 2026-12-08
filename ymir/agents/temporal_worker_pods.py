@@ -9,6 +9,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Protocol, TypeVar
 from urllib.parse import urlsplit
 
@@ -23,6 +24,7 @@ WORKSPACE = "/git-repos"
 READY_FILE = f"{WORKSPACE}/.temporal-worker-ready"
 GATEWAY_URL = "http://127.0.0.1:8000/sse"
 POLL_SECONDS = 3
+POD_UNAVAILABLE_GRACE_SECONDS = 30
 CAPACITY_RETRY_DELAY = timedelta(seconds=15)
 WORKER_POD_UNAVAILABLE = "WorkerPodUnavailable"
 Result = TypeVar("Result")
@@ -601,19 +603,29 @@ class WorkerPodActivities:
 
     @activity.defn
     async def watch_pod(self, pod: WorkerPod) -> None:
-        unavailable = 0
+        unavailable_since = None
         while True:
             activity.heartbeat()
-            if await self.provisioner.ready(pod):
-                unavailable = 0
+            status_error = None
+            try:
+                ready = await self.provisioner.ready(pod)
+            except (aiohttp.ClientError, ContainerCommandError, TimeoutError, json.JSONDecodeError) as error:
+                status_error = error
+                ready = False
+                activity.logger.warning("Could not read execution pod %s status: %s", pod.name, error)
+            if ready:
+                unavailable_since = None
             else:
-                unavailable += 1
-                if unavailable * POLL_SECONDS >= 30:
+                now = monotonic()
+                if unavailable_since is None:
+                    unavailable_since = now
+                elif now - unavailable_since >= POD_UNAVAILABLE_GRACE_SECONDS:
                     raise ApplicationError(
-                        f"Execution pod {pod.name} lost its worker or gateway",
+                        f"Could not confirm readiness of execution pod {pod.name} "
+                        f"for {POD_UNAVAILABLE_GRACE_SECONDS} seconds",
                         type=WORKER_POD_UNAVAILABLE,
                         non_retryable=True,
-                    )
+                    ) from status_error
             await asyncio.sleep(POLL_SECONDS)
 
     @activity.defn

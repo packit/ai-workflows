@@ -8,12 +8,14 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
+import aiohttp
 import pytest
 from flexmock import flexmock
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError
+from temporalio.testing import ActivityEnvironment
 
 from ymir.agents import temporal_worker, temporal_worker_pods
 from ymir.agents.temporal_worker_pods import (
@@ -33,6 +35,45 @@ from ymir.agents.triage.worker import create_triage_control_worker
 
 ADDRESS = os.getenv("TEMPORAL_TEST_ADDRESS")
 POD_TEMPLATE = Path("openshift/templates/temporal-worker-pod.yml")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [aiohttp.ClientConnectionError, TimeoutError])
+async def test_worker_monitor_grace_covers_status_read_errors(monkeypatch, error_type):
+    clock = iter([0, 29, 31, 60, 61])
+    status_error = error_type("Status temporarily unavailable")
+    outcomes = [status_error, False, True, False, status_error, status_error]
+    polls = iter(outcomes)
+    monkeypatch.setattr(temporal_worker_pods, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(temporal_worker_pods, "POLL_SECONDS", 0)
+
+    async def ready(_pod):
+        outcome = next(polls)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monitor = temporal_worker_pods.WorkerPodActivities(flexmock(ready=ready))
+    pod = WorkerPod("ymir-triage-fixture", "RHEL-987654", True)
+    with pytest.raises(ApplicationError, match="for 30 seconds") as caught:
+        await ActivityEnvironment().run(monitor.watch_pod, pod)
+    assert caught.value.type == temporal_worker_pods.WORKER_POD_UNAVAILABLE
+    assert caught.value.__cause__ is status_error
+    assert list(polls) == []
+
+
+@pytest.mark.asyncio
+async def test_worker_monitor_propagates_terminal_pod_failure():
+    failure = ApplicationError("Pod exited", non_retryable=True)
+
+    async def ready(_pod):
+        raise failure
+
+    monitor = temporal_worker_pods.WorkerPodActivities(flexmock(ready=ready))
+    pod = WorkerPod("ymir-triage-fixture", "RHEL-987654", True)
+    with pytest.raises(ApplicationError) as caught:
+        await ActivityEnvironment().run(monitor.watch_pod, pod)
+    assert caught.value is failure
 
 
 @pytest.mark.asyncio

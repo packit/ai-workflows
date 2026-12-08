@@ -22,7 +22,7 @@ import ymir.agents.tasks as tasks
 from ymir.agents.constants import I_AM_YMIR, mr_description_footer
 from ymir.agents.observability import setup_observability
 from ymir.agents.reasoning_agent import ReasoningAgent
-from ymir.agents.tasks import InvalidReproducerConfigError
+from ymir.agents.tasks import InvalidReproducerConfigError, ReproducerConfigUnavailableError
 from ymir.agents.tf_cleanup_middleware import TFReservationCleanupMiddleware
 from ymir.agents.utils import (
     check_subprocess,
@@ -1461,10 +1461,22 @@ async def _reproducer_enabled_for_package(
     *,
     dry_run: bool,
     user_triggered: bool,
+    run_when_disabled: bool = False,
 ) -> PackageReproducerConfig | None:
-    """Return the enabled package config, or None when it cannot run."""
+    """Return the package config to run with, or None when it cannot run.
+
+    A disabled package runs only when a maintainer asked for it
+    (``run_when_disabled``); a malformed ymir.yaml never runs.
+
+    Raises:
+        ReproducerConfigUnavailableError: ``run_when_disabled`` and ymir.yaml
+            could not be read; running with the defaults could use the wrong
+            test repository, so the caller retries.
+    """
     try:
-        config = await tasks.fetch_reproducer_config(package, gateway_tools)
+        config = await tasks.fetch_reproducer_config(
+            package, gateway_tools, raise_on_fetch_error=run_when_disabled
+        )
     except InvalidReproducerConfigError as e:
         logger.warning("Invalid reproducer config for %s: %s", package, e)
         if not dry_run:
@@ -1483,6 +1495,9 @@ async def _reproducer_enabled_for_package(
         return None
 
     if not config.enabled:
+        if run_when_disabled:
+            logger.info("Reproducer not enabled for %s, running it as requested by %s", package, jira_issue)
+            return config
         logger.info("Reproducer not enabled for %s, skipping", package)
         return None
 
@@ -2183,14 +2198,24 @@ async def main() -> None:
 
             call_meta = {"jira_issue": input_data.jira_issue, "package": input_data.package}
             async with mcp_tools(os.getenv("MCP_GATEWAY_URL"), call_meta=call_meta) as gateway_tools:
-                reproducer_config = await _reproducer_enabled_for_package(
-                    input_data.package,
-                    input_data.jira_issue,
-                    gateway_tools,
-                    dry_run=dry_run,
-                    user_triggered=user_triggered,
-                )
-                if reproducer_config is None or not reproducer_config.enabled:
+                try:
+                    reproducer_config = await _reproducer_enabled_for_package(
+                        input_data.package,
+                        input_data.jira_issue,
+                        gateway_tools,
+                        dry_run=dry_run,
+                        user_triggered=user_triggered,
+                        run_when_disabled=input_data.run_when_disabled,
+                    )
+                except ReproducerConfigUnavailableError as e:
+                    logger.warning("%s; retrying the reproducer for %s later", e, input_data.jira_issue)
+                    await retry(
+                        task,
+                        ErrorData(details=str(e), jira_issue=input_data.jira_issue),
+                        delay_seconds=retry_delay_seconds,
+                    )
+                    return
+                if reproducer_config is None:
                     return
                 if input_data.read_triage_from_fix_mr:
                     input_data = await _with_fix_mr_triage_context(input_data, gateway_tools)

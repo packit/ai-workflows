@@ -2437,6 +2437,7 @@ async def test_push_todo_reproducer_enqueues_user_triggered_task(fetcher, mock_r
         fix_version="rhel-9.8",
         target_branch="rhel-9.8.0",
         read_triage_from_fix_mr=True,
+        run_when_disabled=True,
     )
     expected_task = Task(metadata=expected_input.model_dump(), user_triggered=True)
     mock_redis.should_receive("lpush").with_args(
@@ -2852,6 +2853,7 @@ async def test_push_todo_reproducer_carries_triage_comment_context(fetcher, mock
         target_branch="rhel-9.8.0",
         read_triage_from_fix_mr=True,
         triage_result_created=comment["created"],
+        run_when_disabled=True,
     )
     expected_task = Task(metadata=expected_input.model_dump(), user_triggered=True)
     mock_redis.should_receive("lpush").with_args(

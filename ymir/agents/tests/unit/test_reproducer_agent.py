@@ -35,7 +35,11 @@ from ymir.agents.reproducer_agent import (
     create_reproducer_agent,
     main,
 )
-from ymir.agents.tasks import InvalidReproducerConfigError, fetch_reproducer_config
+from ymir.agents.tasks import (
+    InvalidReproducerConfigError,
+    ReproducerConfigUnavailableError,
+    fetch_reproducer_config,
+)
 from ymir.agents.utils import format_mr_triage_details
 from ymir.common.base_utils import check_subprocess
 from ymir.common.constants import GITLAB_MR_PAGE_SIZE, JiraLabels, RedisQueues
@@ -1976,8 +1980,10 @@ async def _async_noop(*_args, **_kwargs):
     pass
 
 
-def _make_reproducer_payload(issue: str = "RHEL-99999", user_triggered: bool = False) -> bytes:
-    input_data = ReproducerInputSchema(jira_issue=issue, package="bind")
+def _make_reproducer_payload(
+    issue: str = "RHEL-99999", user_triggered: bool = False, run_when_disabled: bool = False
+) -> bytes:
+    input_data = ReproducerInputSchema(jira_issue=issue, package="bind", run_when_disabled=run_when_disabled)
     task = Task(metadata=input_data.model_dump(), user_triggered=user_triggered)
     return task.model_dump_json().encode()
 
@@ -2249,6 +2255,20 @@ async def test_fetch_reproducer_config_returns_default_when_not_found():
 
 
 @pytest.mark.asyncio
+async def test_fetch_reproducer_config_fetch_error():
+    """A failed read falls back to the default config, or raises when the caller can't use it."""
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        raise RuntimeError("gateway timeout")
+
+    flexmock(agent_tasks).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    assert (await fetch_reproducer_config("bind", [])).enabled is False
+    with pytest.raises(ReproducerConfigUnavailableError, match="gateway timeout"):
+        await fetch_reproducer_config("bind", [], raise_on_fetch_error=True)
+
+
+@pytest.mark.asyncio
 async def test_fetch_reproducer_config_parses_enabled():
     async def _mock_run_tool(*_args, **_kwargs):
         return "reproducer:\n  enabled: true\n"
@@ -2399,6 +2419,100 @@ async def test_process_task_skips_when_reproducer_disabled(_mock_env_vars):
     flexmock(r_agent).should_receive("run_workflow").never()
     flexmock(r_agent).should_receive("try_acquire_reproducer_lock").never()
     await _run_process_task(_make_reproducer_payload())
+
+
+@pytest.mark.asyncio
+async def test_process_task_runs_disabled_package_when_requested(_mock_env_vars, _mock_workflow_lock):
+    """ymir_todo_reproducer runs the reproducer even when ymir.yaml doesn't enable it."""
+    config = PackageReproducerConfig(
+        enabled=False, test_repository="https://gitlab.com/redhat/rhel/tests/bind"
+    )
+
+    async def _disabled_config(*_args, **_kwargs):
+        return config
+
+    async def _mock_jira_metadata(*_args, **_kwargs):
+        return [], "New"
+
+    captured = {}
+
+    async def _mock_workflow(*_args, **kwargs):
+        captured.update(kwargs)
+        return flexmock(result=_output(jira_issue="RHEL-99999", package="bind"))
+
+    @contextlib.asynccontextmanager
+    async def _mock_mcp_tools(*_args, **_kwargs):
+        yield []
+
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").replace_with(_disabled_config)
+    flexmock(agent_tasks).should_receive("get_jira_issue_metadata").replace_with(_mock_jira_metadata)
+    flexmock(agent_tasks).should_receive("set_jira_labels").replace_with(_async_noop)
+    flexmock(agent_tasks).should_receive("post_user_ack_once").replace_with(_async_noop)
+    flexmock(r_agent).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
+    flexmock(r_agent).should_receive("run_workflow").once().replace_with(_mock_workflow)
+
+    await _run_process_task(_make_reproducer_payload(user_triggered=True, run_when_disabled=True))
+
+    assert captured["reproducer_config"] is config
+
+
+@pytest.mark.asyncio
+async def test_process_task_skips_malformed_config_even_when_requested(_mock_env_vars):
+    """A malformed ymir.yaml stops a requested run too; the error comment tells the maintainer."""
+
+    @contextlib.asynccontextmanager
+    async def _mock_mcp_tools(*_args, **_kwargs):
+        yield []
+
+    async def _invalid_config(*_args, **_kwargs):
+        raise InvalidReproducerConfigError("ymir.yaml reproducer section for bind is malformed")
+
+    async def _mock_jira_metadata(*_args, **_kwargs):
+        return [], "New"
+
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").replace_with(_invalid_config)
+    flexmock(agent_tasks).should_receive("get_jira_issue_metadata").replace_with(_mock_jira_metadata)
+    flexmock(agent_tasks).should_receive("comment_in_jira").replace_with(_async_noop).once()
+    flexmock(r_agent).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
+    flexmock(r_agent).should_receive("run_workflow").never()
+    flexmock(r_agent).should_receive("try_acquire_reproducer_lock").never()
+
+    await _run_process_task(_make_reproducer_payload(user_triggered=True, run_when_disabled=True))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_when_disabled", [True, False], ids=["requested", "automated"])
+async def test_process_task_config_fetch_failure(_mock_env_vars, monkeypatch, run_when_disabled):
+    """A requested run retries later instead of using the defaults; an automated one is skipped as before."""
+    monkeypatch.setenv("REPRODUCER_RETRY_DELAY_SECONDS", "12")
+    scheduled = []
+
+    @contextlib.asynccontextmanager
+    async def _mock_mcp_tools(*_args, **_kwargs):
+        yield []
+
+    async def _failing_rules(*_args, **_kwargs):
+        raise RuntimeError("gateway timeout")
+
+    async def _mock_jira_metadata(*_args, **_kwargs):
+        return [], "New"
+
+    async def _capture_schedule(_redis, queue, payload, delay_seconds):
+        scheduled.append((queue, delay_seconds))
+
+    flexmock(agent_tasks).should_receive("run_tool").replace_with(_failing_rules)
+    flexmock(agent_tasks).should_receive("get_jira_issue_metadata").replace_with(_mock_jira_metadata)
+    flexmock(r_agent).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
+    flexmock(r_agent).should_receive("schedule_task").replace_with(_capture_schedule)
+    flexmock(r_agent).should_receive("run_workflow").never()
+    flexmock(r_agent).should_receive("try_acquire_reproducer_lock").never()
+
+    await _run_process_task(
+        _make_reproducer_payload(user_triggered=run_when_disabled, run_when_disabled=run_when_disabled)
+    )
+
+    expected = [(RedisQueues.REPRODUCER_DELAYED_QUEUE.value, 12)] if run_when_disabled else []
+    assert scheduled == expected, scheduled
 
 
 @pytest.mark.asyncio

@@ -1945,6 +1945,10 @@ class InvalidReproducerConfigError(Exception):
     """Raised when ymir.yaml exists but the reproducer section cannot be parsed."""
 
 
+class ReproducerConfigUnavailableError(Exception):
+    """Raised when ymir.yaml could not be read and the caller can't fall back to the defaults."""
+
+
 async def fetch_consolidation_config(
     package: str,
     available_tools: list,
@@ -2038,6 +2042,8 @@ async def try_submit_consolidation_job(
 async def fetch_reproducer_config(
     package: str,
     available_tools: list,
+    *,
+    raise_on_fetch_error: bool = False,
 ) -> PackageReproducerConfig:
     """Fetch the reproducer config from the per-package rules repo.
 
@@ -2049,10 +2055,14 @@ async def fetch_reproducer_config(
     Raises:
         InvalidReproducerConfigError: When the file exists but the
             ``reproducer`` section does not conform to the expected schema.
+        ReproducerConfigUnavailableError: When the file could not be read
+            and ``raise_on_fetch_error`` is set.
 
     Args:
         package: RPM package name.
         available_tools: MCP gateway tools (must include ``get_maintainer_rules``).
+        raise_on_fetch_error: Raise instead of returning the default config
+            when the read fails; for runs that don't stop on a disabled config.
 
     Returns:
         Parsed reproducer config.
@@ -2065,6 +2075,8 @@ async def fetch_reproducer_config(
             available_tools=available_tools,
         )
     except Exception as e:
+        if raise_on_fetch_error:
+            raise ReproducerConfigUnavailableError(f"Failed to fetch ymir.yaml for {package}: {e}") from e
         logger.warning("Failed to fetch ymir.yaml for %s: %s", package, e)
         return PackageReproducerConfig()
 

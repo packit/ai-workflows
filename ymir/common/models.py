@@ -1891,6 +1891,11 @@ class ReproducerInputSchema(BaseModel):
         description="When Ymir posted the issue's newest triage result in Jira (ISO 8601), "
         "usable or not; a fix MR opened before it is superseded",
     )
+    run_when_disabled: bool = Field(
+        default=False,
+        description="Set by ymir_todo_reproducer: a maintainer asked for this run, so it runs "
+        "even when the package's ymir.yaml doesn't enable the reproducer",
+    )
 
 
 class ReproducerOutputSchema(BaseModel):

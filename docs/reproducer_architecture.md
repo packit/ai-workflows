@@ -87,6 +87,12 @@ the `reproducer` section of `ymir.yaml` from
 | `reproducer.enabled: false` | Skip silently (no workflow, no terminal reproducer label) |
 | Malformed `reproducer` section | Skip; at queue time post a Jira error comment asking maintainers to fix `ymir.yaml` |
 
+A `ymir_todo_reproducer` run ignores `enabled`: a maintainer asked for it, so
+it runs with the package's config even when the file is missing or says
+`enabled: false`. A malformed section still stops it with the error comment,
+and a file that can't be read (GitLab or gateway error) re-queues the task
+with the usual retry delay instead of running with the default settings.
+
 Package rules may also customize selected FMF metadata while retaining the
 default reproducer template:
 
@@ -172,8 +178,10 @@ already-triaged issue, without the full re-triage `ymir_todo` does.
    issue (which triage never runs the reproducer for either), is skipped and
    the label removed. `fix_version` comes from `fixVersions`, `target_branch`
    is derived from it, and `cve_id` comes from the summary. `triage_summary`
-   comes from the triage result, see below. To retry an errored run with its
-   original task, use `make -C openshift requeue-error`.
+   comes from the triage result, see below. The task carries
+   `run_when_disabled`, so the worker runs it even for a package whose
+   `ymir.yaml` doesn't enable the reproducer. To retry an errored run with
+   its original task, use `make -C openshift requeue-error`.
 3. An authorized `ymir_todo` or `ymir_todo_triage` runs first and leaves
    `ymir_todo_reproducer` on the issue. If triage queues the reproducer
    itself, it removes the label; otherwise the label fires once triage and
@@ -546,7 +554,7 @@ See also [jira_label_workflow_routing.md](../jira_label_workflow_routing.md).
 |-----------|-----------|
 | No duplicate triage→reproducer for ineligible resolutions | `_REPRODUCER_ELIGIBLE_RESOLUTIONS` gate |
 | No enqueue without package | `_build_reproducer_input` returns `None` |
-| No run for disabled packages | `fetch_reproducer_config` + `enabled: true` |
+| No run for disabled packages, unless a maintainer asks | `fetch_reproducer_config` + `enabled: true`, or `run_when_disabled` from `ymir_todo_reproducer` |
 | One full reproducer run at a time per package+lock_id | Redis lock at `process_task` start; release in `finally` |
 | Waiters do not spin on lock busy | Blocked list; promoted on release or stale sweep |
 | Abandoned locks do not block forever | 6h stale sweep with compare-and-delete |

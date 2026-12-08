@@ -1195,6 +1195,8 @@ class JiraIssueFetcher:
             triage_summary=triage_context,
             read_triage_from_fix_mr=True,
             triage_result_created=triage_result_created,
+            # The label is the maintainer's request, so ymir.yaml's opt-in doesn't apply.
+            run_when_disabled=True,
         )
 
     def _latest_triage_context(self, issue_key: str) -> tuple[str | None, str | None]:

@@ -1,12 +1,15 @@
 """Pod configuration and Temporal activity names for triage."""
 
+import asyncio
 import logging
 from datetime import timedelta
 
+from aiohttp import ClientError
 from temporalio import activity
 from temporalio.exceptions import TemporalError
 
 from ymir.agents.temporal_worker_pods import (
+    ContainerCommandError,
     OpenShiftPodProvisioner,
     PodmanPodProvisioner,
     PodProvisioner,
@@ -16,6 +19,7 @@ from ymir.agents.temporal_worker_pods import (
     _pod_capacity_unavailable,
 )
 from ymir.agents.triage.admission import (
+    CREATE_ATTEMPT_TIMEOUT_SECONDS,
     AdmissionAttempt,
     AdmissionDecision,
     AdmissionResult,
@@ -77,17 +81,32 @@ class TriagePodActivities(WorkerPodActivities):
 
     async def _create_admitted_pod(self, pod: WorkerPod, attempt_id: str) -> None:
         created = False
+        release_claim = True
+        openshift = isinstance(self.provisioner, OpenShiftPodProvisioner)
         try:
             if isinstance(self.provisioner, PodmanPodProvisioner):
                 await self.provisioner.create(pod, wait_for_capacity=False)
+            elif openshift:
+                # Bound the inspect/count/create sequence below the admission
+                # claim's lifetime. Readiness is polled after releasing it.
+                async with asyncio.timeout(CREATE_ATTEMPT_TIMEOUT_SECONDS):
+                    await self.provisioner.create(pod)
             else:
                 await self.provisioner.create(pod)
             created = True
+        except (TimeoutError, ClientError, ContainerCommandError, asyncio.CancelledError):
+            # OpenShift could still be processing a create whose response was
+            # lost. Give it the rest of the claim lifetime before another count.
+            release_claim = not openshift
+            raise
         finally:
-            try:
-                await self.admission.finish(AdmissionResult(pod.name, attempt_id, created))
-            except TemporalError:
-                logger.warning("Could not release the triage creation claim for %s", pod.name, exc_info=True)
+            if release_claim:
+                try:
+                    await self.admission.finish(AdmissionResult(pod.name, attempt_id, created))
+                except TemporalError:
+                    logger.warning(
+                        "Could not release the triage creation claim for %s", pod.name, exc_info=True
+                    )
 
     @activity.defn(name="watch_triage_pod")
     async def watch_pod(self, pod: WorkerPod) -> None:

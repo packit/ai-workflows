@@ -18,9 +18,6 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError, FailureError
 
-from ymir.common.base_utils import redis_client
-from ymir.common.issue_lock import issue_lock
-
 PODMAN_LIMIT = 3
 WORKSPACE = "/git-repos"
 READY_FILE = f"{WORKSPACE}/.temporal-worker-ready"
@@ -535,20 +532,6 @@ class OpenShiftPodProvisioner:
             raise ApplicationError(f"Pod name {pod.name} belongs to another execution", non_retryable=True)
         return state
 
-    async def create(self, pod: WorkerPod) -> None:
-        if self.max_active_pods is None:
-            await self._create_if_missing(pod)
-            return
-        async with (
-            redis_client(os.environ["REDIS_URL"], socket_timeout=10) as redis,
-            issue_lock(
-                redis, self.namespace, prefix=f"ymir:temporal:{self.config.workflow}:admission:"
-            ) as token,
-        ):
-            if not token:
-                raise _pod_capacity_unavailable("Waiting to check execution pod capacity")
-            await self._create_if_missing(pod)
-
     async def _active_pod_count(self) -> int:
         selector = f"app=ymir-temporal-{self.config.workflow}"
         if self.api:
@@ -560,21 +543,23 @@ class OpenShiftPodProvisioner:
             pod.get("status", {}).get("phase") not in {"Succeeded", "Failed"} for pod in state["items"]
         )
 
-    async def _create_if_missing(self, pod: WorkerPod) -> None:
-        if not await self._inspect(pod):
-            if self.max_active_pods is not None and await self._active_pod_count() >= self.max_active_pods:
-                raise _pod_capacity_unavailable(f"All {self.max_active_pods} execution pod slots are in use")
-            try:
-                manifest = self.manifest(pod)
-                if self.api:
-                    await self.api.request("POST", body=manifest)
-                else:
-                    await self._run("create", "-f", "-", data=json.dumps(manifest))
-            except ContainerCommandError as error:
-                if not await self._inspect(pod):
-                    if "exceeded quota:" in str(error):
-                        raise _pod_capacity_unavailable("Waiting for OpenShift pod quota") from error
-                    raise
+    async def create(self, pod: WorkerPod) -> None:
+        """Create under the caller's Temporal admission claim when a cap is configured."""
+        if await self._inspect(pod):
+            return
+        if self.max_active_pods is not None and await self._active_pod_count() >= self.max_active_pods:
+            raise _pod_capacity_unavailable(f"All {self.max_active_pods} execution pod slots are in use")
+        try:
+            manifest = self.manifest(pod)
+            if self.api:
+                await self.api.request("POST", body=manifest)
+            else:
+                await self._run("create", "-f", "-", data=json.dumps(manifest))
+        except ContainerCommandError as error:
+            if not await self._inspect(pod):
+                if "exceeded quota:" in str(error):
+                    raise _pod_capacity_unavailable("Waiting for OpenShift pod quota") from error
+                raise
 
     async def ready(self, pod: WorkerPod) -> bool:
         state = await self._inspect(pod)

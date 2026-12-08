@@ -2,7 +2,7 @@
 
 import asyncio
 import os
-from contextlib import asynccontextmanager
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -12,6 +12,7 @@ from flexmock import flexmock
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError
 
 from ymir.agents import temporal_worker_pods
 from ymir.agents.temporal_worker_pods import (
@@ -23,7 +24,7 @@ from ymir.agents.temporal_worker_pods import (
     WorkerPodConfig,
 )
 from ymir.agents.triage import ingress as ingress
-from ymir.agents.triage import service
+from ymir.agents.triage import provisioning, service
 from ymir.agents.triage.client import TriageIntent, submit_triage_intent, triage_issue_workflow_id
 from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD, OpenShiftTriagePodProvisioner
 from ymir.agents.triage.publication import PublicationInputs
@@ -305,6 +306,98 @@ async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not ADDRESS, reason="Set TEMPORAL_TEST_ADDRESS to a local Temporal server")
+async def test_control_queue_serializes_pod_admission_without_redis(monkeypatch):
+    monkeypatch.setenv("CHAT_MODEL", "test")
+    monkeypatch.delenv("CHAT_MODEL_TRIAGE", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setattr(temporal_worker_pods, "CAPACITY_RETRY_DELAY", timedelta(seconds=1))
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    second_entered = asyncio.Event()
+    started = []
+
+    async def read_publication_inputs(request):
+        return PublicationInputs([], "New", request.dry_run)
+
+    flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_publication_inputs).twice()
+
+    class Backend:
+        async def create(self, pod):
+            started.append(pod.jira_issue)
+            if len(started) == 1:
+                first_entered.set()
+                await release_first.wait()
+            else:
+                second_entered.set()
+
+        async def ready(self, pod):
+            raise ApplicationError("End test after creation", non_retryable=True)
+
+        async def delete(self, pod):
+            pass
+
+    client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
+    token = uuid4().hex
+    queue = f"triage-control-test-{token}"
+    issues = [f"RHEL-{int(token, 16)}", f"RHEL-{int(token, 16) + 1}"]
+    intents = [TriageIntent(issue, token, "discovery", dry_run=True) for issue in issues]
+    backend = Backend()
+    async with create_triage_control_worker(client, queue, backend):
+        handles = [client.get_workflow_handle(triage_issue_workflow_id(issue)) for issue in issues]
+        try:
+            assert await submit_triage_intent(client, intents[0], task_queue=queue) == "accepted"
+            await asyncio.wait_for(first_entered.wait(), timeout=15)
+            assert await submit_triage_intent(client, intents[1], task_queue=queue) == "accepted"
+
+            async def wait_for_retry():
+                while True:
+                    description = await handles[1].describe()
+                    if any(
+                        pending.last_failure.application_failure_info.type == "WorkerPodCapacityUnavailable"
+                        for pending in description.raw_description.pending_activities
+                    ):
+                        return
+                    await asyncio.sleep(0.1)
+
+            await asyncio.wait_for(wait_for_retry(), timeout=15)
+            assert not second_entered.is_set()
+            assert started == [issues[0]]
+            release_first.set()
+            await asyncio.wait_for(second_entered.wait(), timeout=15)
+            assert started == issues
+            for handle in handles:
+                with pytest.raises(WorkflowFailureError):
+                    await asyncio.wait_for(handle.result(), timeout=20)
+        finally:
+            release_first.set()
+            for handle in handles:
+                with suppress(RPCError):
+                    await handle.terminate()
+            with suppress(RPCError):
+                await client.get_workflow_handle(f"triage-pod-admission/{queue}").terminate()
+
+
+@pytest.mark.asyncio
+async def test_openshift_create_timeout_leaves_claim_to_expire(monkeypatch):
+    backend = OpenShiftTriagePodProvisioner(
+        "testing", POD_TEMPLATE, "temporal:7233", "testing", TRIAGE_WORKER_POD
+    )
+
+    async def create(_pod):
+        await asyncio.Event().wait()
+
+    flexmock(backend).should_receive("create").replace_with(create).once()
+    admission = flexmock()
+    admission.should_receive("finish").never()
+    monkeypatch.setattr(provisioning, "CREATE_ATTEMPT_TIMEOUT_SECONDS", 0.01)
+    activities = provisioning.TriagePodActivities(backend, admission)
+
+    with pytest.raises(TimeoutError):
+        await activities._create_admitted_pod(WorkerPod("ymir-triage-fixture", "RHEL-1", True), "attempt")
+
+
+@pytest.mark.asyncio
 async def test_in_cluster_provisioner_deletes_only_the_observed_pod_uid():
     calls = []
     pod = WorkerPod("ymir-triage-fixture", "RHEL-987654", True)
@@ -357,23 +450,11 @@ async def test_openshift_provisioner_waits_for_a_live_pod_slot(monkeypatch, conf
                 del self.pods[name]
             return self.pods.get(name)
 
-    @asynccontextmanager
-    async def redis_client(*args, **kwargs):
-        yield object()
-
-    @asynccontextmanager
-    async def issue_lock(redis, namespace, *, prefix):
-        assert namespace == "testing" and prefix == "ymir:temporal:triage:admission:"
-        yield "held"
-
-    monkeypatch.setenv("REDIS_URL", "redis://fixture")
+    monkeypatch.delenv("REDIS_URL", raising=False)
     if configured_limit is None:
         monkeypatch.delenv("YMIR_TRIAGE_MAX_ACTIVE_PODS", raising=False)
     else:
         monkeypatch.setenv("YMIR_TRIAGE_MAX_ACTIVE_PODS", configured_limit)
-    flexmock(temporal_worker_pods).should_receive("redis_client").replace_with(redis_client)
-    flexmock(temporal_worker_pods).should_receive("issue_lock").replace_with(issue_lock)
-
     api = API()
     first, replacement = [
         OpenShiftPodProvisioner(

@@ -565,6 +565,10 @@ Temporal mTLS client key.
 The OpenShift controller admits up to six active triage pods in its namespace
 by default. Set `YMIR_TRIAGE_MAX_ACTIVE_PODS` to a positive integer in the
 `temporal-triage-env` ConfigMap and restart the controller to change the cap.
+Pod admission runs on the triage control queue in both OpenShift and local
+Compose. Each OpenShift namespace uses one control queue so that one Temporal
+workflow serializes all triage pod creation there. Before creating a pod, the
+provisioner counts nonterminal pods through the OpenShift API.
 Production and staging also share the cluster's quota for pods with an active
 deadline. The shared Temporal admission workflow gives waiting requests from
 an authorized `ymir_todo` label first access to a free pod slot. Requests in

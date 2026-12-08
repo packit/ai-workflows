@@ -15,6 +15,9 @@ _RPC_TIMEOUT = timedelta(seconds=20)
 # Capacity attempts normally retry every 15 seconds. Expire waiters after
 # missed retries so a terminated workflow cannot block the rest of the queue.
 _WAITER_TTL_NS = 180_000_000_000
+# Leave time for acquire and finish within the claim and for finish within
+# the provisioning activity's heartbeat timeout.
+CREATE_ATTEMPT_TIMEOUT_SECONDS = 50
 _CLAIM_TTL_NS = 120_000_000_000
 _CREATED_TTL_NS = 18_000_000_000_000
 

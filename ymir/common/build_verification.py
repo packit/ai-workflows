@@ -1,9 +1,18 @@
-"""Verify whether an existing package build used a fixed dependency."""
+"""Verify whether an existing package build used a fixed dependency.
+
+For consumers whose only exposure to the vulnerable code is a dynamically
+linked shared library (delivery mode ``runtime_shared_library``), the verdict
+is ``not_directly_vulnerable``: the fix reaches the consumer at runtime
+through the dependency's rebuilt shared object, so ``installed_pkgs.log``
+(buildroot evidence) is deliberately bypassed — it says nothing about runtime
+linkage.
+"""
 
 import asyncio
 import logging
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 
 import httpx
@@ -31,6 +40,8 @@ from ymir.common.installed_packages import (
     get_installable_rpm_names,
     inspect_dependency_use,
 )
+from ymir.common.link_mode import LinkMode, classify_dependency_consumption
+from ymir.common.models import DeliveryMode
 from ymir.common.utils import run_tool
 from ymir.common.version_utils import get_fix_version_variants
 
@@ -54,6 +65,7 @@ class StreamStatus(StrEnum):
 class VerificationVerdict(StrEnum):
     ALREADY_FIXED = "already_fixed"
     REBUILD_NEEDED = "rebuild_needed"
+    NOT_DIRECTLY_VULNERABLE = "not_directly_vulnerable"
     CLARIFICATION = "clarification"
 
 
@@ -72,6 +84,7 @@ class VerificationReason(StrEnum):
     UNRESOLVED_SUBPACKAGE_NEEDS_VERIFICATION = "unresolved_subpackage_needs_verification"
     SUBPACKAGE_MATCH_NEEDS_VERIFICATION = "subpackage_match_needs_verification"
     ARCHITECTURE_DEPENDENCY_CONFLICT = "architecture_dependency_conflict"
+    VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY = "vulnerable_code_in_dynamic_dependency"
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +105,7 @@ class VerificationDetails:
     tags: tuple[str, ...] = ()
     rpm_names: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
+    linked_sonames: tuple[str, ...] = ()
     branch: str | None = None
 
 
@@ -102,6 +116,7 @@ class VerificationReport:
     selected: BuildReference | None = None
     dependency_evidence: DependencyEvidence | None = None
     reason: VerificationReason | None = None
+    linked_sonames: tuple[str, ...] = ()
 
     def describe(self, max_chars: int | None = None) -> str:
         """Render immutable evidence while retaining key facts under a size cap."""
@@ -115,6 +130,8 @@ class VerificationReport:
         observed = "Observed dependency: " + (", ".join(str(nevr) for nevr in used) or "not established")
         problems = [ref.detail for ref in self.references if ref.detail]
         fixed_lines = [selected, required, observed]
+        if self.linked_sonames:
+            fixed_lines.append("Linked libraries: " + ", ".join(self.linked_sonames))
         if self.reason:
             fixed_lines.append(f"Reason: {self.reason.value}")
         if problems:
@@ -182,6 +199,11 @@ class VerificationRequest:
     available_tools: tuple[Tool, ...]
     jira_issue: str | None = None
     downstream_component: str | None = None
+    # Source-aware delivery verdict from the applicability agent (if available).
+    delivery: DeliveryMode = DeliveryMode.UNKNOWN
+    # Needed for the deterministic fallback classification inside the verifier.
+    dependency_component: str | None = None
+    spec_path: Path | None = None
 
 
 def _parse_reference(issue: object, state: Literal["closed", "active"]) -> BuildReference:
@@ -348,6 +370,7 @@ def _outcome(
         selected=selected,
         dependency_evidence=dependency_evidence,
         reason=reason,
+        linked_sonames=details.linked_sonames if details is not None else (),
     )
     return VerificationOutcome(
         verdict=verdict,
@@ -519,6 +542,37 @@ async def _verify_package_built_with_fixed_dependency(
 ) -> VerificationOutcome:
     """Return a typed verdict based on Jira, Brew stream membership and build logs."""
     references = await _discover_references(request)
+
+    # 1a. Applicability already established a dynamic consumer: the fix
+    # reaches the package through the dependency's shared object, so no
+    # rebuild is needed regardless of build references.
+    if request.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY:
+        return _outcome(
+            request,
+            references,
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+        )
+
+    # 1b. No applicability verdict: spec-only fallback (no consumer build
+    # needed — the spec's explicit Requires sonames carry the signal).
+    if request.delivery == DeliveryMode.UNKNOWN and request.dependency_component and request.spec_path:
+        evidence = await asyncio.to_thread(
+            classify_dependency_consumption,
+            spec_path=request.spec_path,
+            dependency_component=request.dependency_component,
+            dependency_build=request.fixed_dependency,
+            consumer_build=None,
+        )
+        if evidence.mode == LinkMode.DYNAMIC:
+            return _outcome(
+                request,
+                references,
+                VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+                reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+                details=VerificationDetails(linked_sonames=evidence.dynamic_sonames),
+            )
+
     if not references:
         return _outcome(request, references, VerificationVerdict.REBUILD_NEEDED)
     try:
@@ -547,6 +601,33 @@ async def _verify_package_built_with_fixed_dependency(
     if isinstance(selected_or_outcome, VerificationOutcome):
         return selected_or_outcome
     selected = selected_or_outcome
+
+    # 2. Re-run the deterministic classifier with the selected consumer build
+    # so its auto-generated RPM Requires sonames are included (the spec may
+    # not declare them explicitly). LinkMode.STATIC / VENDORED / UNKNOWN fall
+    # through to the normal path below.
+    if (
+        request.delivery == DeliveryMode.UNKNOWN
+        and request.dependency_component
+        and request.spec_path
+        and selected.build
+    ):
+        evidence = await asyncio.to_thread(
+            classify_dependency_consumption,
+            spec_path=request.spec_path,
+            dependency_component=request.dependency_component,
+            dependency_build=request.fixed_dependency,
+            consumer_build=selected.build,
+        )
+        if evidence.mode == LinkMode.DYNAMIC:
+            return _outcome(
+                request,
+                references,
+                VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+                selected=selected,
+                reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+                details=VerificationDetails(linked_sonames=evidence.dynamic_sonames),
+            )
     active_problems = tuple(
         ref
         for ref in references

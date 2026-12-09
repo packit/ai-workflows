@@ -2214,7 +2214,12 @@ async def run_workflow(
                 is_dependency_fix
                 and getattr(prior, "package", None)
                 and state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
-                and not state.applicability_header_exposure
+                # Only an explicitly assessed absence of header/ABI exposure
+                # (False, not the None default of an omitted field) and a
+                # recorded delivery evidence line justify closing the ticket
+                # without the deterministic verifier.
+                and state.applicability_header_exposure is False
+                and state.applicability_delivery_evidence
             ):
                 logger.info(
                     f"{state.jira_issue}: {package} consumes {dep_component} as a runtime "
@@ -2279,6 +2284,7 @@ async def run_workflow(
             data = state.triage_result.data
             dep_issue_key = getattr(data, "dependency_issue", None)
             dep_component = getattr(data, "dependency_component", None)
+            package = getattr(data, "package", None)
 
             if not dep_issue_key or not dep_component or not state.target_branch:
                 logger.info("Missing dependency info or target branch — skipping buildroot check")
@@ -2314,8 +2320,64 @@ async def run_workflow(
                 ) from error
             fixed_in_build = dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
             if not fixed_in_build:
-                logger.warning(f"Dependency {dep_issue_key} has no Fixed in Build — skipping buildroot check")
-                return "consolidate_rebuild_siblings"
+                # A confirmed runtime-shared-library consumer does not depend
+                # on the dependency's fixed build: the fix reaches it whenever
+                # the dependency ships, so resolve immediately.
+                if (
+                    state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+                    and state.applicability_header_exposure is False
+                ):
+                    logger.info(
+                        f"{state.jira_issue}: {package} consumes {dep_component} as a runtime "
+                        "shared library — resolving as not-directly-vulnerable"
+                    )
+                    state.triage_result = OutputSchema(
+                        resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
+                        confidence=state.triage_result.confidence,
+                        data=NotDirectlyVulnerableData(
+                            package=getattr(data, "package", None),
+                            jira_issue=state.jira_issue,
+                            dependency_component=dep_component,
+                            cve_id=getattr(data, "cve_id", None),
+                            fix_version=getattr(data, "fix_version", None),
+                            dependency_issue=dep_issue_key,
+                            linked_sonames=list(getattr(data, "linked_sonames", []) or []),
+                            justification=(
+                                f"The vulnerable code is in {dep_component}, which "
+                                f"{getattr(data, 'package', None)} consumes as a dynamically "
+                                "linked shared library. Updating the dependency fixes this "
+                                "package at runtime; no rebuild is required."
+                            ),
+                            evidence=state.applicability_delivery_evidence,
+                        ),
+                    )
+                    return comment_result()
+                # Otherwise the rebuild cannot pick up the fix yet: postpone
+                # (the pre-dynamic-analysis behavior) instead of queueing a
+                # rebuild against an unfixed buildroot.
+                logger.info(
+                    f"Dependency {dep_issue_key} has no Fixed in Build — postponing rebuild "
+                    "until the dependency ships"
+                )
+                state.triage_result = OutputSchema(
+                    resolution=Resolution.POSTPONED_DEPENDENCY,
+                    confidence=state.triage_result.confidence,
+                    data=PostponedData(
+                        summary=(
+                            f"Rebuild of {package} is waiting for {dep_component} to ship a "
+                            f"fixed build (tracked in {dep_issue_key})."
+                        ),
+                        pending_issues=[dep_issue_key],
+                        jira_issue=state.jira_issue,
+                        blocker_references=[dep_issue_key],
+                        package=package,
+                        fix_version=getattr(data, "fix_version", None),
+                        cve_id=getattr(data, "cve_id", None),
+                        dependency_issue=dep_issue_key,
+                        dependency_component=dep_component,
+                    ),
+                )
+                return comment_result()
 
             try:
                 fixed_dep_build = await resolve_brew_build(fixed_in_build)
@@ -2387,7 +2449,6 @@ async def run_workflow(
                 return comment_result()
             # fix_version is already normalized by run_triage_analysis (e.g. rhel-9.8 → rhel-9.8.z)
             fix_version = getattr(data, "fix_version", None) or ""
-            package = getattr(data, "package", None)
 
             # The applicability agent's delivery verdict wins when available;
             # header/ABI exposure forces the compiled-in path regardless of how
@@ -2399,6 +2460,29 @@ async def run_workflow(
                 delivery = state.applicability_delivery
                 if state.applicability_header_exposure:
                     delivery = DeliveryMode.COMPILED_IN
+
+            if delivery == DeliveryMode.BUNDLED_PREBUILT:
+                # A re-shipped pre-built artifact is not refreshed by a rebuild
+                # against the system dependency: the shipped artifact itself
+                # must be updated, which a rebuild cannot do.
+                logger.info(
+                    f"{state.jira_issue}: {package} re-ships a pre-built {dep_component} "
+                    "artifact — requesting clarification instead of rebuilding"
+                )
+                _request_clarification(
+                    state,
+                    (
+                        f"The applicability analysis found that {package} re-ships a pre-built "
+                        f"{dep_component} artifact. A rebuild would not update the bundled "
+                        "artifact, so the rebuild resolution cannot fix the vulnerability."
+                    ),
+                    (
+                        "Please re-triage with the appropriate resolution: either a backport "
+                        "that updates the bundled artifact, or not-affected if the vulnerable "
+                        "code is not reachable in the shipped artifact."
+                    ),
+                )
+                return comment_result()
             spec_path = _find_distgit_spec(state.applicability_local_clone, package)
 
             # Check if package was already built with the fixed dependency by inspecting installed_pkgs.log

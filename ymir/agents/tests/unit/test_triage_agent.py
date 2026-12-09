@@ -3838,6 +3838,64 @@ async def test_applicability_header_exposure_keeps_rebuild(monkeypatch, tmp_path
 
 
 @pytest.mark.asyncio
+async def test_applicability_shortcut_requires_delivery_evidence(monkeypatch, tmp_path):
+    """Without recorded delivery evidence the verdict falls through to the verifier."""
+    agent = _fake_applicability_agent(_applicability_response_json(delivery_evidence=None))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_requires_explicit_header_assessment(monkeypatch, tmp_path):
+    """An omitted header/ABI exposure (None) must not read as "verified absent"."""
+    agent = _fake_applicability_agent(_applicability_response_json(header_or_abi_exposure=None))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_header_exposure is None
+
+
+@pytest.mark.asyncio
 async def test_applicability_dynamic_postponed_dependency_resolves_immediately(monkeypatch, tmp_path):
     """A dynamic consumer does not wait for the dependency build to ship."""
     agent = _fake_applicability_agent(_applicability_response_json())
@@ -3907,6 +3965,8 @@ async def _run_rebuild_verification_step(
     *,
     applicability_delivery=None,
     applicability_header_exposure=False,
+    applicability_delivery_evidence=None,
+    fixed_in_build="dep-1-1.el9",
     verdict,
     buildroot_in_buildroot=True,
 ):
@@ -3917,7 +3977,7 @@ async def _run_rebuild_verification_step(
         yield []
 
     async def details(*args, **kwargs):
-        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: "dep-1-1.el9"}}
+        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build}}
 
     captured = {}
 
@@ -3932,6 +3992,7 @@ async def _run_rebuild_verification_step(
         state.target_branch = "rhel-9.8"
         state.applicability_delivery = applicability_delivery
         state.applicability_header_exposure = applicability_header_exposure
+        state.applicability_delivery_evidence = applicability_delivery_evidence
         state.triage_result = TriageOutputSchema(
             resolution=Resolution.REBUILD,
             data=RebuildData(
@@ -4068,3 +4129,78 @@ async def test_rebuild_verification_static_dependency_keeps_rebuild(monkeypatch,
     assert captured["next_step"] == "consolidate_rebuild_siblings"
     assert state.triage_result.resolution == Resolution.REBUILD
     assert isinstance(state.triage_result.data, RebuildData)
+
+
+@pytest.mark.asyncio
+async def test_rebuild_postponed_when_dependency_has_no_fixed_build(monkeypatch, tmp_path):
+    """An unshipped dependency fix postpones the rebuild instead of queueing it.
+
+    A rebuild against an unfixed buildroot cannot pick up the fix, so the
+    pre-dynamic-analysis behavior (postponed_dependency) is restored whenever
+    the delivery mode was not confirmed as runtime_shared_library.
+    """
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        fixed_in_build=None,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    data = state.triage_result.data
+    assert isinstance(data, PostponedData)
+    assert data.pending_issues == ["RHEL-DEP"]
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.dependency_component == "dep"
+    assert data.package == "pkg"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_consumer_resolves_without_fixed_build(monkeypatch, tmp_path):
+    """A confirmed runtime-shared-library consumer needs no dependency build."""
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_delivery_evidence="spec Requires: libdep.so.3",
+        fixed_in_build=None,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.dependency_nevr is None  # no fixed build exists yet
+    assert data.evidence == "spec Requires: libdep.so.3"
+
+
+@pytest.mark.asyncio
+async def test_rebuild_bundled_prebuilt_requests_clarification(monkeypatch, tmp_path):
+    """A re-shipped pre-built artifact cannot be fixed by a rebuild."""
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run for a bundled pre-built artifact")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.BUNDLED_PREBUILT,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED

@@ -23,6 +23,8 @@ from ymir.common.installed_packages import (
     InstalledLog,
     InstalledLogSet,
 )
+from ymir.common.link_mode import LinkMode, LinkModeEvidence
+from ymir.common.models import DeliveryMode
 
 
 def _build(nvr: str, build_id: int) -> BrewBuild:
@@ -603,3 +605,230 @@ async def test_dependency_evidence_decision_matrix(evidence, expected_verdict, e
 
     assert outcome.verdict == expected_verdict
     assert outcome.reason == expected_reason
+
+
+@pytest.mark.asyncio
+async def test_dynamic_delivery_returns_not_directly_vulnerable():
+    """An applicability-established dynamic consumer needs no buildroot evidence."""
+    fixed = _build("dep-2-1.el9", 100)
+    reference = BuildReference("RHEL-2", "closed", "pkg-3-1.el9", build=_build("pkg-3-1.el9", 20))
+
+    async def discover(_request):
+        return (reference,)
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("get_stream_builds").never()
+    flexmock(verification).should_receive("classify_dependency_consumption").never()
+    flexmock(verification).should_receive("_build_architectures").never()
+    flexmock(verification).should_receive("fetch_installed_package_logs").never()
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        dependency_component="dep",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE
+    assert outcome.reason == verification.VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY
+    assert outcome.report.references == (reference,)
+
+
+@pytest.mark.asyncio
+async def test_dynamic_delivery_bypasses_installed_pkgs_log_without_references():
+    """Even with no build references at all, a dynamic consumer is not rebuilt."""
+    fixed = _build("dep-2-1.el9", 100)
+
+    async def discover(_request):
+        return ()
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("get_stream_builds").never()
+    flexmock(verification).should_receive("_build_architectures").never()
+    flexmock(verification).should_receive("fetch_installed_package_logs").never()
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        dependency_component="dep",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE
+
+
+@pytest.mark.asyncio
+async def test_unknown_delivery_with_dynamic_spec_returns_not_directly_vulnerable(tmp_path):
+    """Spec-only fallback: a dynamic soname match resolves without a consumer build."""
+    fixed = _build("dep-2-1.el9", 100)
+
+    async def discover(_request):
+        return ()
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("classify_dependency_consumption").once().replace_with(
+        lambda **kwargs: LinkModeEvidence(LinkMode.DYNAMIC, dynamic_sonames=("libdep.so.3()(64bit)",))
+    )
+    flexmock(verification).should_receive("get_stream_builds").never()
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.UNKNOWN,
+        dependency_component="dep",
+        spec_path=tmp_path / "pkg.spec",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE
+    assert outcome.reason == verification.VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY
+    assert outcome.details.linked_sonames == ("libdep.so.3()(64bit)",)
+    assert "libdep.so.3()(64bit)" in outcome.report.describe()
+
+
+@pytest.mark.asyncio
+async def test_unknown_delivery_dynamic_match_with_selected_consumer_build(tmp_path):
+    """The classifier re-runs with the selected build's auto-generated Requires."""
+    fixed = _build("dep-2-1.el9", 100)
+    reference = BuildReference("RHEL-2", "closed", "pkg-3-1.el9", build=_build("pkg-3-1.el9", 20))
+
+    async def discover(_request):
+        return (reference,)
+
+    async def stream(_package, _fix_version, _candidate_build_ids=()):
+        return _stream(20)
+
+    def classify(**kwargs):
+        if kwargs.get("consumer_build") is None:
+            return LinkModeEvidence(LinkMode.UNKNOWN)
+        return LinkModeEvidence(LinkMode.DYNAMIC, dynamic_sonames=("libdep.so.3()(64bit)",))
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("get_stream_builds").once().replace_with(stream)
+    flexmock(verification).should_receive("classify_dependency_consumption").twice().replace_with(classify)
+    flexmock(verification).should_receive("_build_architectures").never()
+    flexmock(verification).should_receive("fetch_installed_package_logs").never()
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.UNKNOWN,
+        dependency_component="dep",
+        spec_path=tmp_path / "pkg.spec",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE
+    assert outcome.selected_issue_key == "RHEL-2"
+    assert outcome.details.linked_sonames == ("libdep.so.3()(64bit)",)
+
+
+@pytest.mark.asyncio
+async def test_compiled_in_delivery_keeps_existing_verdicts(tmp_path):
+    """A compiled-in consumer goes through the normal buildroot verification."""
+    fixed = _build("dep-2-1.el9", 100)
+    reference = BuildReference("RHEL-2", "closed", "pkg-3-1.el9", build=_build("pkg-3-1.el9", 20))
+    evidence = DependencyEvidence(
+        architectures=(ArchitectureDependencyEvidence("x86_64", None, ()),),
+        missing_architectures=frozenset(),
+        installable_rpm_count=1,
+    )
+
+    async def discover(_request):
+        return (reference,)
+
+    async def stream(_package, _fix_version, _candidate_build_ids=()):
+        return _stream(20)
+
+    async def architectures(_build):
+        return frozenset({"x86_64"})
+
+    async def logs(_nevr, _architectures):
+        return InstalledLogSet((InstalledLog("x86_64", "url", "log"),), frozenset())
+
+    async def rpm_names(_build):
+        return InstallableRpmSet(frozenset({"dep"}))
+
+    async def inspect(_logs, _component, _rpms, _required_nevr):
+        return evidence
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("get_stream_builds").once().replace_with(stream)
+    flexmock(verification).should_receive("classify_dependency_consumption").never()
+    flexmock(verification).should_receive("_build_architectures").once().replace_with(architectures)
+    flexmock(verification).should_receive("fetch_installed_package_logs").once().replace_with(logs)
+    flexmock(verification).should_receive("get_installable_rpm_names").once().replace_with(rpm_names)
+    flexmock(verification).should_receive("inspect_dependency_use").once().replace_with(inspect)
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.COMPILED_IN,
+        dependency_component="dep",
+        spec_path=tmp_path / "pkg.spec",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.REBUILD_NEEDED
+
+
+@pytest.mark.asyncio
+async def test_unknown_delivery_without_spec_keeps_existing_verdicts():
+    """Without a spec there is no deterministic fallback: the normal flow runs."""
+    fixed = _build("dep-2-1.el9", 100)
+    reference = BuildReference("RHEL-2", "closed", "pkg-3-1.el9", build=_build("pkg-3-1.el9", 20))
+    evidence = DependencyEvidence(
+        architectures=(ArchitectureDependencyEvidence("x86_64", None, ()),),
+        missing_architectures=frozenset(),
+        installable_rpm_count=1,
+    )
+
+    async def discover(_request):
+        return (reference,)
+
+    async def stream(_package, _fix_version, _candidate_build_ids=()):
+        return _stream(20)
+
+    async def architectures(_build):
+        return frozenset({"x86_64"})
+
+    async def logs(_nevr, _architectures):
+        return InstalledLogSet((InstalledLog("x86_64", "url", "log"),), frozenset())
+
+    async def rpm_names(_build):
+        return InstallableRpmSet(frozenset({"dep"}))
+
+    async def inspect(_logs, _component, _rpms, _required_nevr):
+        return evidence
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("get_stream_builds").once().replace_with(stream)
+    flexmock(verification).should_receive("classify_dependency_consumption").never()
+    flexmock(verification).should_receive("_build_architectures").once().replace_with(architectures)
+    flexmock(verification).should_receive("fetch_installed_package_logs").once().replace_with(logs)
+    flexmock(verification).should_receive("get_installable_rpm_names").once().replace_with(rpm_names)
+    flexmock(verification).should_receive("inspect_dependency_use").once().replace_with(inspect)
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.UNKNOWN,
+        dependency_component="dep",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.REBUILD_NEEDED

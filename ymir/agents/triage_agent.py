@@ -49,6 +49,7 @@ from ymir.agents.utils import (
     run_tool,
 )
 from ymir.common.base_utils import (
+    find_spec,
     fix_await,
     install_shutdown_handler,
     redis_client,
@@ -94,6 +95,7 @@ from ymir.common.models import (
     ClarificationNeededData,
     ConfidenceAssessment,
     CVEEligibilityResult,
+    DeliveryMode,
     ErrorData,
     ErrorListEntry,
     IssueStatus,
@@ -174,6 +176,7 @@ def _should_update_jira(
         return True
     return resolution in (
         Resolution.NOT_AFFECTED,
+        Resolution.NOT_DIRECTLY_VULNERABLE,
         Resolution.ALREADY_FIXED,
         Resolution.OPEN_ENDED_ANALYSIS,
         Resolution.CLARIFICATION_NEEDED,
@@ -219,6 +222,7 @@ _RESOLUTION_TO_LABEL: dict[Resolution, JiraLabels] = {
     Resolution.OPEN_ENDED_ANALYSIS: JiraLabels.TRIAGED,
     Resolution.NOT_AFFECTED: JiraLabels.TRIAGED_NOT_AFFECTED,
     Resolution.ALREADY_FIXED: JiraLabels.TRIAGED_ALREADY_FIXED,
+    Resolution.NOT_DIRECTLY_VULNERABLE: JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE,
     Resolution.ERROR: JiraLabels.TRIAGE_ERRORED,
     Resolution.POSTPONED_DEPENDENCY: JiraLabels.YMIR_POSTPONED_DEPENDENCY,
     Resolution.POSTPONED_NO_PATCH: JiraLabels.YMIR_POSTPONED_NO_PATCH,
@@ -419,6 +423,16 @@ async def run_sibling_discovery(state, gateway_tools, user_triggered: bool, dry_
         user_triggered=user_triggered,
         downstream_component=state.raw_downstream_component,
     )
+
+
+def _find_distgit_spec(local_clone: Path | None, package: str | None) -> Path | None:
+    """Return the clone's spec path for the link-mode classifier, or None."""
+    if local_clone is None or not package:
+        return None
+    try:
+        return local_clone / find_spec(local_clone, package)
+    except (FileNotFoundError, OSError):
+        return None
 
 
 _REPRODUCER_ELIGIBLE_RESOLUTIONS = frozenset(
@@ -781,6 +795,23 @@ class TriageState(BaseModel):
             "confirmed affected; surfaced in the Jira comment."
         ),
     )
+    applicability_delivery: DeliveryMode | None = Field(
+        default=None,
+        description=(
+            "Delivery mode the applicability agent classified for a dependency fix "
+            "(how the package consumes the vulnerable dependency). None means the "
+            "applicability agent did not run or returned no verdict."
+        ),
+    )
+    applicability_header_exposure: bool = Field(
+        default=False,
+        description="True when the applicability agent found header/inline/ABI exposure "
+        "that requires rebuilding the consumer despite dynamic linkage.",
+    )
+    applicability_delivery_evidence: str | None = Field(
+        default=None,
+        description="Source-level evidence behind the applicability delivery classification.",
+    )
     rebase_waiting_for_siblings: bool = Field(
         default=False,
         description=(
@@ -1055,6 +1086,12 @@ def validate_triage_output(
             "action: rebase with existing_build_nvr/existing_build_issue_key only when the "
             "issue satisfies the rebase criteria; rebuild for dependency fixes; or backport/"
             "clarification-needed for targeted patches."
+        )
+    if resolution == Resolution.NOT_DIRECTLY_VULNERABLE:
+        raise ValueError(
+            "not-directly-vulnerable is set by the workflow after verifying how the "
+            "dependency is consumed, not by triage. For a dependency fix, return rebuild "
+            "(the workflow verifies dynamic linkage) or clarification-needed."
         )
 
     data = payload.get("data")
@@ -1705,6 +1742,7 @@ async def run_workflow(
             if state.triage_result.resolution in [
                 Resolution.OPEN_ENDED_ANALYSIS,
                 Resolution.NOT_AFFECTED,
+                Resolution.NOT_DIRECTLY_VULNERABLE,
             ]:
                 return "comment_in_jira"
             if state.triage_result.resolution in POSTPONED_RESOLUTIONS:
@@ -2111,6 +2149,9 @@ async def run_workflow(
                 )
                 applicability = AssessedApplicabilityResult.model_validate_json(response.last_message.text)
                 state.triage_result.confidence = applicability.confidence
+                state.applicability_delivery = applicability.delivery
+                state.applicability_header_exposure = applicability.header_or_abi_exposure
+                state.applicability_delivery_evidence = applicability.delivery_evidence
 
                 if not applicability.is_affected:
                     logger.info(
@@ -2155,6 +2196,46 @@ async def run_workflow(
                 state.applicability_check_skipped = True
                 if _clarify_existing_rebase_if_applicability_unavailable(state):
                     return "comment_in_jira"
+
+            # A consumer whose only exposure is a dynamically linked dependency
+            # is not directly vulnerable: the fix reaches it at runtime through
+            # the dependency's rebuilt shared object, so resolve immediately
+            # (independent of the dependency's build availability) instead of
+            # queueing a rebuild or postponing. The state fields are only set
+            # when the applicability agent actually returned a verdict.
+            prior = state.triage_result.data
+            is_dependency_fix = bool(dep_component) and state.triage_result.resolution in (
+                Resolution.REBUILD,
+                *POSTPONED_RESOLUTIONS,
+                Resolution.CLARIFICATION_NEEDED,
+            )
+            if (
+                is_dependency_fix
+                and getattr(prior, "package", None)
+                and state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+                and not state.applicability_header_exposure
+            ):
+                logger.info(
+                    f"{state.jira_issue}: {package} consumes {dep_component} as a runtime "
+                    "shared library — resolving as not-directly-vulnerable"
+                )
+                state.triage_result = OutputSchema(
+                    resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
+                    confidence=state.triage_result.confidence,
+                    data=NotDirectlyVulnerableData(
+                        package=getattr(prior, "package", None),
+                        jira_issue=state.jira_issue,
+                        dependency_component=dep_component,
+                        cve_id=getattr(prior, "cve_id", None),
+                        fix_version=getattr(prior, "fix_version", None),
+                        dependency_issue=dep_issue_key,
+                        dependency_nevr=None,  # resolved later by verify_rebuild_buildroot, if reached
+                        linked_sonames=list(getattr(prior, "linked_sonames", []) or []),
+                        justification=applicability.explanation,
+                        evidence=state.applicability_delivery_evidence,
+                    ),
+                )
+                return "comment_in_jira"
 
             if state.triage_result.resolution == Resolution.REBUILD:
                 return "verify_rebuild_buildroot"
@@ -2307,6 +2388,18 @@ async def run_workflow(
             fix_version = getattr(data, "fix_version", None) or ""
             package = getattr(data, "package", None)
 
+            # The applicability agent's delivery verdict wins when available;
+            # header/ABI exposure forces the compiled-in path regardless of how
+            # the library is linked. Without a verdict the verifier computes the
+            # structural link mode itself from the spec and the selected
+            # consumer build's RPM Requires.
+            delivery = DeliveryMode.UNKNOWN
+            if state.applicability_delivery is not None:
+                delivery = state.applicability_delivery
+                if state.applicability_header_exposure:
+                    delivery = DeliveryMode.COMPILED_IN
+            spec_path = _find_distgit_spec(state.applicability_local_clone, package)
+
             # Check if package was already built with the fixed dependency by inspecting installed_pkgs.log
             if package and fix_version:
                 try:
@@ -2318,8 +2411,51 @@ async def run_workflow(
                             available_tools=tuple(gateway_tools),
                             jira_issue=state.jira_issue,
                             downstream_component=state.raw_downstream_component,
+                            delivery=delivery,
+                            dependency_component=dep_component,
+                            spec_path=spec_path,
                         )
                     )
+                    if outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE:
+                        # The consumer only links the dependency's shared object:
+                        # the fix reaches it at runtime, so no rebuild is needed.
+                        logger.info(
+                            f"{package} only dynamically links {dep_component} "
+                            f"({fixed_in_build}) — resolving as NOT_DIRECTLY_VULNERABLE"
+                        )
+                        sonames_text = ", ".join(outcome.details.linked_sonames)
+                        state.triage_result = OutputSchema(
+                            resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
+                            confidence=state.triage_result.confidence,
+                            data=NotDirectlyVulnerableData(
+                                package=package,
+                                jira_issue=state.jira_issue,
+                                dependency_component=dep_component,
+                                cve_id=getattr(data, "cve_id", None),
+                                fix_version=fix_version or None,
+                                dependency_issue=dep_issue_key,
+                                dependency_nevr=fixed_in_build,
+                                linked_sonames=list(outcome.details.linked_sonames),
+                                justification=(
+                                    f"The vulnerable code is in {dep_component}, which {package} "
+                                    f"consumes as a dynamically linked shared library"
+                                    + (f" ({sonames_text})" if sonames_text else "")
+                                    + f". Updating {dep_component} fixes {package} at runtime "
+                                    "through the shared object; no rebuild or change of the "
+                                    "package is required."
+                                ),
+                                evidence="; ".join(
+                                    bit
+                                    for bit in (
+                                        state.applicability_delivery_evidence,
+                                        outcome.report.describe() if outcome.report else None,
+                                    )
+                                    if bit
+                                )
+                                or None,
+                            ),
+                        )
+                        return comment_result()
                     already_fixed = outcome.verdict == VerificationVerdict.ALREADY_FIXED
                     needs_clarification = outcome.verdict == VerificationVerdict.CLARIFICATION
                     pkg_issue_key = outcome.selected_issue_key

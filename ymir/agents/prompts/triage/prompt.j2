@@ -344,10 +344,18 @@ You must decide between one of the following actions. Follow these guidelines to
      package actually recompiles that dependency from source during its own build. Before
      choosing "rebuild", verify HOW the dependency is delivered and consumed (inspect the spec
      %prep/%build sections and the Source/Patch lines):
-     - **Recompiled from source at build time → "rebuild" is valid.** This is the case when the
-       dependency is a buildroot toolchain/library the package compiles or links against
-       (e.g., golang, rust, openssl) or a *source* vendor tarball that is compiled during %build.
+     - **Statically linked / vendored / compiled from source into the package → "rebuild" is valid.** This is the case when the
+       dependency is a buildroot toolchain/library the package statically links, vendors or
+       compiles into its own artifacts (e.g., golang, rust, openssl via BuildRequires
+       <dep>-static, .a archives, vendor tarballs compiled in %build, or Provides:
+       bundled(<dep>)).
        Bumping the Release and rebuilding against the updated dependency picks up the fix.
+     - **Dynamically linked against a system shared library provided by the dependency**
+       (Requires: lib<dep>.so.N, ELF DT_NEEDED) and the vulnerable code is in that shared
+       object → the package is NOT directly vulnerable; the dependency's update fixes it at
+       runtime. Return rebuild with dependency_issue and dependency_component (the workflow
+       verifies the linkage and may resolve it as not-directly-vulnerable). Do NOT return
+       postponed_dependency for this case.
      - **Shipped as a pre-built/pre-compiled bundled artifact → do NOT use "rebuild".** This is
        the case when the vulnerable dependency is delivered as an already-built blob that %build
        merely unpacks and installs without recompiling it from the patched source — e.g. a
@@ -360,7 +368,10 @@ You must decide between one of the following actions. Follow these guidelines to
        * If the vulnerable dependency is not reachable in the shipped artifact (e.g. a
          dev/test-only dependency excluded from the production bundle), choose "not-affected".
      When you cannot determine whether the artifact is recompiled or pre-built, prefer "backport"
-     over "rebuild" and let the post-triage applicability check confirm.
+     over "rebuild" and let the post-triage applicability check confirm. When you cannot
+     determine how the dependency is consumed at all, use "clarification-needed".
+     If the fix touches installed headers/inline code/generated code, or changes the
+     soname/ABI, the consumer still needs a rebuild.
    * If the patch IS for the package's own code and passes all validations in step 2.3, your
      decision is backport. You must justify why the patch is correct and how it addresses the issue.
    {% endif %}
@@ -387,11 +398,14 @@ You must decide between one of the following actions. Follow these guidelines to
 
 3. **Rebuild**
    Use when the package needs rebuilding against an updated dependency with NO source code
-   changes, AND that dependency is recompiled into the package at build time (see step 2.4).
+   changes, AND that dependency is statically linked, vendored, compiled-in, or exposed
+   through installed headers/inline code/ABI changes (see step 2.4).
    This covers explicit rebuild requests AND vendored/bundled dependency CVEs where the
    dependency is compiled from source during the build (common for Go/Rust toolchain and
    linked C libraries). It does NOT cover dependencies shipped as pre-built bundled artifacts
    (e.g. a prebuilt webpack/JS bundle) — those are handled in step 2.4 as backport/not-affected.
+   It also does NOT cover a dependency consumed only as a runtime shared library — return
+   rebuild with the dependency fields anyway and let the workflow verify the linkage.
 
    3.1. Confirm no source code changes are needed for the package itself, AND confirm the
         updated dependency is actually recompiled into the package at build time rather than
@@ -428,12 +442,17 @@ You must decide between one of the following actions. Follow these guidelines to
      Set dependency_issue to the issue key AND dependency_component to the component name
      (e.g., "golang", "openssl") from the dependency issue's component field
    * If the dependency issue exists but has no `Fixed in Build` yet
-     and is still open → resolution is "postponed_dependency"
-     Set summary to explain that rebuild is waiting for the dependency to ship,
-     and set pending_issues to the dependency issue key.
-     Set blocker_references to a JSON array containing the dependency issue key, e.g. ["RHEL-67890"].
-     Also set package, fix_version, cve_id, dependency_issue, and dependency_component
-     (same values as you would for a rebuild resolution).
+     and is still open → the readiness depends on HOW the package consumes the dependency:
+     - Dynamically linked (system shared library, see step 2.4): still return "rebuild"
+       with the dependency fields — the workflow verifies the linkage and may resolve it
+       as not-directly-vulnerable without waiting for the dependency to ship. Do NOT use
+       "postponed_dependency" for a dynamic dependency.
+     - Statically linked / vendored / compiled-in: resolution is "postponed_dependency".
+       Set summary to explain that rebuild is waiting for the dependency to ship,
+       and set pending_issues to the dependency issue key.
+       Set blocker_references to a JSON array containing the dependency issue key, e.g. ["RHEL-67890"].
+       Also set package, fix_version, cve_id, dependency_issue, and dependency_component
+       (same values as you would for a rebuild resolution).
    * **Fallback — no matching CVE tracker found**: If no dependency CVE tracker
      exists for this version stream, search for a rebase/update ticket on the
      dependency component that may include the CVE fix (e.g. a golang rebase

@@ -65,6 +65,7 @@ def build_rebuild_siblings_jql(
         excluded_labels=[
             JiraLabels.TRIAGED_NOT_AFFECTED.value,
             JiraLabels.TRIAGED_ALREADY_FIXED.value,
+            JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE.value,
             JiraLabels.TRIAGED_BACKPORT.value,
             JiraLabels.TRIAGED_REBASE.value,
             *JiraLabels.deferred_triage_labels(),

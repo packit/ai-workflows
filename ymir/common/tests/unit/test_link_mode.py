@@ -2,6 +2,7 @@
 
 from textwrap import dedent
 
+import pytest
 from flexmock import flexmock
 from specfile.utils import NEVR
 
@@ -16,6 +17,14 @@ from ymir.common.link_mode import (
     parse_spec_signals,
 )
 from ymir.common.models import DeliveryMode
+
+
+@pytest.fixture(autouse=True)
+def _clear_dep_name_cache():
+    """Brew dependency lookups are memoized by build ID; keep tests isolated."""
+    link_mode._cached_build_dep_names.cache_clear()
+    yield
+    link_mode._cached_build_dep_names.cache_clear()
 
 
 def _build(nvr: str, build_id: int) -> BrewBuild:
@@ -52,6 +61,25 @@ BASE_SPEC = """
     Source0:        consumer-1.0.tar.gz
 
     BuildRequires:  openssl-devel
+    Requires:       libssl.so.3()(64bit)
+
+    %description
+    Consumer package.
+
+    %files
+"""
+
+BASE_SPEC_STATIC_AND_SHARED = """
+    Name:           consumer
+    Version:        1.0
+    Release:        1%{?dist}
+    Summary:        Consumer package
+    License:        MIT
+
+    Source0:        consumer-1.0.tar.gz
+
+    BuildRequires:  openssl-devel
+    BuildRequires:  openssl-static
     Requires:       libssl.so.3()(64bit)
 
     %description
@@ -159,6 +187,82 @@ def test_static_buildrequires_is_static(tmp_path):
     )
     assert evidence.mode == LinkMode.STATIC
     assert evidence.delivery == DeliveryMode.COMPILED_IN
+
+
+def test_static_buildrequires_wins_over_soname_match(tmp_path):
+    """A mixed-link package (one artifact static, another dynamic) must rebuild.
+
+    A dynamic verdict would skip the rebuild needed to refresh the
+    compiled-in copy, so the -static marker takes precedence.
+    """
+    spec = _write_spec(tmp_path, BASE_SPEC_STATIC_AND_SHARED)
+
+    _mock_brew_sonames(
+        provided={"libssl.so.3()(64bit)"},
+        required={"libssl.so.3()(64bit)"},
+    )
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="openssl",
+        dependency_build=_build("openssl-3.2.2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.STATIC
+
+
+def test_soname_match_without_parseable_spec_is_unknown(tmp_path):
+    """Without a spec the static/vendored markers cannot be checked.
+
+    Even a consumer build whose RPM Requires match the dependency's sonames
+    must not yield a dynamic verdict: the package may also compile the
+    dependency in, and there is no spec to rule that out.
+    """
+    _mock_brew_sonames(
+        provided={"libssl.so.3()(64bit)"},
+        required={"libssl.so.3()(64bit)"},
+    )
+    evidence = classify_dependency_consumption(
+        spec_path=None,
+        dependency_component="openssl",
+        dependency_build=_build("openssl-3.2.2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+
+
+def test_inactive_conditional_tags_are_ignored(tmp_path):
+    """Sonames inside a false %if branch are not part of the built package."""
+    spec = _write_spec(
+        tmp_path,
+        """
+        Name:           consumer
+        Version:        1.0
+        Release:        1%{?dist}
+        Summary:        Consumer package
+        License:        MIT
+        Source0:        consumer-1.0.tar.gz
+
+        BuildRequires:  openssl-devel
+
+        %ifarch i686
+        Requires:       libssl.so.3()(64bit)
+        %endif
+
+        %if 0
+        Requires:       libcrypto.so.3()(64bit)
+        %endif
+
+        %description
+        Consumer package.
+
+        %files
+        """,
+    )
+
+    signals = parse_spec_signals(spec, "openssl")
+
+    assert signals is not None
+    assert signals.declared_sonames == frozenset()
 
 
 def test_dynamic_soname_intersection(tmp_path):
@@ -388,6 +492,22 @@ def test_brew_soname_helpers_tolerate_build_without_id():
     build = BrewBuild({"name": "dep", "epoch": 0, "version": "1", "release": "1.el9"})
     assert build.build_id is None
     assert get_build_provided_sonames(build) == frozenset()
+
+
+def test_brew_dep_names_are_memoized_per_build():
+    """The same build is not scanned twice (builds are immutable in Brew)."""
+    build = _build("consumer-1.0-1.el9", 8)
+    session = flexmock()
+    session.should_receive("listRPMs").and_return([{"id": 21}]).once()
+
+    def get_rpms_deps(rpm_id, depType=None):
+        return [{"name": "libssl.so.3()(64bit)", "version": "", "flags": 0, "type": 0}]
+
+    session.should_receive("getRPMDeps").replace_with(get_rpms_deps).once()
+    flexmock(link_mode.koji).should_receive("ClientSession").and_return(session)
+
+    assert get_build_required_sonames(build) == frozenset({"libssl.so.3()(64bit)"})
+    assert get_build_required_sonames(build) == frozenset({"libssl.so.3()(64bit)"})
 
 
 def test_link_mode_delivery_mapping():

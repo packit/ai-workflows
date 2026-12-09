@@ -803,10 +803,11 @@ class TriageState(BaseModel):
             "applicability agent did not run or returned no verdict."
         ),
     )
-    applicability_header_exposure: bool = Field(
-        default=False,
+    applicability_header_exposure: bool | None = Field(
+        default=None,
         description="True when the applicability agent found header/inline/ABI exposure "
-        "that requires rebuilding the consumer despite dynamic linkage.",
+        "that requires rebuilding the consumer despite dynamic linkage. "
+        "False only when explicitly assessed as absent; None when not assessed.",
     )
     applicability_delivery_evidence: str | None = Field(
         default=None,

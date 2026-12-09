@@ -5,9 +5,9 @@ RPM dependency metadata: a consumer that requires a soname the fixed
 dependency provides is a dynamic (runtime shared library) consumer, so the
 fix reaches it through the rebuilt shared object and no rebuild is needed.
 
-Everything here is conservative: bundled/vendored markers are checked before
-soname matching, and missing evidence yields `UNKNOWN` (→ clarify), never a
-silent "not directly vulnerable".
+Everything here is conservative: bundled/vendored/static markers are checked
+before soname matching, and missing evidence (including an unparseable spec)
+yields `UNKNOWN` (→ clarify), never a silent "not directly vulnerable".
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 
 import koji
@@ -92,6 +93,11 @@ def parse_spec_signals(spec_path: Path, dependency_component: str) -> SpecSignal
                     if section.normalized_name != "package":
                         continue  # preamble and every %package subpackage
                     for tag in Tags.parse(section, context=spec):
+                        # A tag inside a false conditional branch (e.g. %if 0)
+                        # is not part of the package as built: its sonames and
+                        # markers must not drive the verdict.
+                        if not tag.valid:
+                            continue
                         name = tag.name.capitalize()  # Requires, Provides, Buildrequires
                         raw = tag.value or ""
                         try:
@@ -125,18 +131,19 @@ def _koji_session() -> koji.ClientSession:
     return koji.ClientSession(BREWHUB_URL, opts={"timeout": _BREW_LOOKUP_TIMEOUT_SECONDS})
 
 
-def _build_dep_names(build: BrewBuild | None, dep_type: int) -> frozenset[str]:
-    """Return dependency names of one type from a build's binary RPMs.
+@lru_cache(maxsize=128)
+def _cached_build_dep_names(build_id: int, dep_type: int) -> frozenset[str]:
+    """Fetch dependency names for one build, memoized by build ID.
 
-    ``getRPM`` does not expose dependencies; ``getRPMDeps`` does. Use
-    ``dep_type=koji.DEP_REQUIRE`` for requires and ``koji.DEP_PROVIDE`` for
-    provides.
+    Brew builds are immutable, so caching by build ID is safe forever; a
+    verification run may inspect the same fixed dependency build more than
+    once (spec-only pass and selected-build pass), and large builds issue
+    one ``getRPMDeps`` call per RPM. Failed lookups raise and are not
+    cached, so transient errors are retried on the next attempt.
     """
-    if build is None or build.build_id is None:
-        return frozenset()
     session = _koji_session()
     names: set[str] = set()
-    for rpm in session.listRPMs(buildID=build.build_id) or []:
+    for rpm in session.listRPMs(buildID=build_id) or []:
         rpm_id = rpm.get("id")
         if rpm_id is None:
             continue
@@ -146,6 +153,18 @@ def _build_dep_names(build: BrewBuild | None, dep_type: int) -> frozenset[str]:
             if isinstance(name, str):
                 names.add(name)
     return frozenset(names)
+
+
+def _build_dep_names(build: BrewBuild | None, dep_type: int) -> frozenset[str]:
+    """Return dependency names of one type from a build's binary RPMs.
+
+    ``getRPM`` does not expose dependencies; ``getRPMDeps`` does. Use
+    ``dep_type=koji.DEP_REQUIRE`` for requires and ``koji.DEP_PROVIDE`` for
+    provides.
+    """
+    if build is None or build.build_id is None:
+        return frozenset()
+    return _cached_build_dep_names(build.build_id, dep_type)
 
 
 def get_build_required_sonames(build: BrewBuild | None) -> frozenset[str]:
@@ -174,13 +193,27 @@ def classify_dependency_consumption(
             return LinkModeEvidence(LinkMode.VENDORED, reasons=("spec declares Provides: bundled(...)",))
         if signals.vendored_tarball:
             return LinkModeEvidence(LinkMode.VENDORED, reasons=("spec ships a vendor tarball",))
+        # A -static BuildRequires must win over any soname match: a package
+        # can build one artifact against <dep>-static and another against the
+        # shared library, and a dynamic verdict would skip the rebuild needed
+        # to refresh the compiled-in copy.
+        if signals.static_buildreq:
+            return LinkModeEvidence(LinkMode.STATIC, reasons=("spec BuildRequires the -static subpackage",))
+
+    # Without a parseable spec the static/vendored markers cannot be checked,
+    # so a soname match alone must not yield a dynamic verdict.
+    if signals is None:
+        return LinkModeEvidence(
+            LinkMode.UNKNOWN,
+            reasons=("spec unavailable or unparseable; compiled-in use cannot be ruled out",),
+        )
 
     provided = get_build_provided_sonames(dependency_build)
 
     # Preferred: the built consumer's auto-generated Requires sonames.
     required = get_build_required_sonames(consumer_build)
     # Fallback when there is no consumer build yet: spec-declared Requires sonames.
-    if not required and signals:
+    if not required:
         required = signals.declared_sonames
 
     linked = tuple(sorted(provided & required))
@@ -188,14 +221,11 @@ def classify_dependency_consumption(
         reasons.append(f"consumer requires sonames provided by the fixed dependency: {', '.join(linked)}")
         return LinkModeEvidence(LinkMode.DYNAMIC, dynamic_sonames=linked, reasons=tuple(reasons))
 
-    if signals:
-        if signals.static_buildreq:
-            return LinkModeEvidence(LinkMode.STATIC, reasons=("spec BuildRequires the -static subpackage",))
-        if signals.devel_buildreq and not provided:
-            # devel-only dependency with no runtime shared library: likely compiled in
-            return LinkModeEvidence(
-                LinkMode.UNKNOWN, reasons=("devel-only dependency; shared library not identified",)
-            )
+    if signals.devel_buildreq and not provided:
+        # devel-only dependency with no runtime shared library: likely compiled in
+        return LinkModeEvidence(
+            LinkMode.UNKNOWN, reasons=("devel-only dependency; shared library not identified",)
+        )
 
     return LinkModeEvidence(
         LinkMode.UNKNOWN, reasons=("no dynamic soname match and no static/vendored markers",)

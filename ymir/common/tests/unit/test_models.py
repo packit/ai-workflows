@@ -1075,6 +1075,7 @@ def test_not_directly_vulnerable_formatting():
         dependency_nevr="openssl-3.2.2-1.el9",
         linked_sonames=["libssl.so.3()(64bit)"],
         justification="The vulnerable code is in the shared library, not in foo.",
+        evidence="RPM Requires: libssl.so.3 matches openssl-libs Provides.",
     )
     result = TriageOutputSchema(
         resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
@@ -1087,6 +1088,9 @@ def test_not_directly_vulnerable_formatting():
     assert "*Recommendation: Won't Do / Not a foo vulnerability*" in comment
     assert "*Vulnerability Component*: openssl (openssl-3.2.2-1.el9, RHEL-67890)" in comment
     assert "*Linked Library*: libssl.so.3()(64bit)" in comment
+    # The evidence behind the verdict must reach the reviewer, not just the
+    # summary justification.
+    assert "*Evidence*: RPM Requires: libssl.so.3 matches openssl-libs Provides." in comment
     assert "No rebuild of foo is required; the fix ships with openssl." in comment
     assert "The vulnerable code is in the shared library, not in foo." in comment
     assert "*Confidence*: high" in comment
@@ -1113,7 +1117,9 @@ def test_applicability_result_delivery_defaults():
     result = ApplicabilityResult(is_affected=True, explanation="Affected.")
 
     assert result.delivery == DeliveryMode.UNKNOWN
-    assert result.header_or_abi_exposure is False
+    # None means "not assessed": an omitted exposure must never be mistaken
+    # for an explicitly verified absence.
+    assert result.header_or_abi_exposure is None
     assert result.delivery_evidence is None
 
 

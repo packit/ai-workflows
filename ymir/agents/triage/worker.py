@@ -16,7 +16,7 @@ from ymir.agents.temporal_worker import serve_worker_pod
 from ymir.agents.temporal_worker_pods import PodProvisioner
 from ymir.agents.triage import analysis
 from ymir.agents.triage.admission import TriagePodAdmissionClient, TriagePodAdmissionWorkflow
-from ymir.agents.triage.coordination_findings import load_reusable_findings
+from ymir.agents.triage.coordination_findings import load_coordination_snapshot
 from ymir.agents.triage.ingress import INGRESS_ACTIVITIES, TriageIngressWorkflow
 from ymir.agents.triage.package_coordination import (
     PackageStreamActivities,
@@ -42,8 +42,9 @@ def _control_activities(client: Client, queue: str):
     return [
         *INGRESS_ACTIVITIES,
         plan_batch,
-        load_reusable_findings,
+        load_coordination_snapshot,
         coordination.submit_package_coordination,
+        coordination.submit_sibling_triages,
         coordination.release_batch_item,
     ]
 

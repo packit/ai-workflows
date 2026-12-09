@@ -162,6 +162,19 @@ class TriageIntentOutcome:
     preview: TriagePublicationResult | None = None
 
 
+async def _notify_sibling_finished(intent: TriageIntent, item: CoordinatedTriage | None) -> None:
+    if not intent.coordination_workflow_id:
+        return
+    try:
+        handle = workflow.get_external_workflow_handle(
+            intent.coordination_workflow_id, run_id=intent.coordination_run_id
+        )
+        await handle.signal("sibling_finished", args=[intent.issue.strip().upper(), item])
+    except FailureError:
+        # The coordinating run may have finished or been terminated already.
+        workflow.logger.info("Could not notify package-stream coordinator for %s", intent.issue)
+
+
 @workflow.defn
 class TriageIngressWorkflow:
     @workflow.init
@@ -177,7 +190,7 @@ class TriageIngressWorkflow:
 
     @workflow.update
     def enqueue(self, intent: TriageIntent) -> str:
-        if intent.triggered_by == "discovery" and self.pending:
+        if intent.triggered_by == "discovery" and self.pending and not intent.coordination_workflow_id:
             return "coalesced"
         self.bucket = intent.bucket
         self.pending.append(intent)
@@ -233,6 +246,10 @@ class TriageIngressWorkflow:
             raise ApplicationError("Expected a request ID of 1 to 200 characters", non_retryable=True)
         if intent.triggered_by not in {"user", "discovery", "retry"}:
             raise ApplicationError("Unknown triage trigger", non_retryable=True)
+        if bool(intent.coordination_workflow_id) != bool(intent.coordination_run_id) or (
+            intent.coordination_workflow_id and intent.triggered_by != "discovery"
+        ):
+            raise ApplicationError("A sponsored discovery requires both coordinator IDs", non_retryable=True)
         if self.bucket is not None and self.bucket != intent.bucket:
             raise ApplicationError("The active triage run belongs to a different bucket", non_retryable=True)
 
@@ -253,6 +270,7 @@ class TriageIngressWorkflow:
             intent = self.pending[0]
             request = None
             result = None
+            sibling_item = None
             try:
                 request = await _run_activity(prepare_triage_intent, intent)
                 await claim_triage_request(request)
@@ -284,11 +302,15 @@ class TriageIngressWorkflow:
                             raise ApplicationError(
                                 "Cannot identify the Jira package-stream", non_retryable=True
                             )
-                        await _run_activity(
-                            PackageStreamActivities.submit_package_coordination,
-                            CoordinatedTriage(key, request, state, result.coordinated_handoffs),
-                            operation_id=request.operation_id("package-stream"),
-                        )
+                        item = CoordinatedTriage(key, request, state, result.coordinated_handoffs)
+                        if key.workflow_id == intent.coordination_workflow_id:
+                            sibling_item = item
+                        else:
+                            await _run_activity(
+                                PackageStreamActivities.submit_package_coordination,
+                                item,
+                                operation_id=request.operation_id("package-stream"),
+                            )
                 self._complete_request(intent, "skipped" if skipped else "completed", skipped, result)
                 outcomes.append(
                     TriageIntentOutcome(
@@ -332,7 +354,10 @@ class TriageIngressWorkflow:
                     for item in self.pending:
                         self._complete_admission(item, "unstarted", "An earlier pod could not be cleaned up.")
                         self._complete_request(item, "unstarted", "An earlier pod could not be cleaned up.")
+                        await _notify_sibling_finished(item, None)
+                    await _notify_sibling_finished(intent, None)
                     break
+            await _notify_sibling_finished(intent, sibling_item)
             self.pending.popleft()
 
         await workflow.wait_condition(workflow.all_handlers_finished)

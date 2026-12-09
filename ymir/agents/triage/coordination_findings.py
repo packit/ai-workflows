@@ -1,11 +1,7 @@
 """Read reusable package-stream findings from Jira without changing issues."""
 
-from __future__ import annotations
-
-import base64
 import json
 import re
-import zlib
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -13,19 +9,22 @@ from pydantic import ValidationError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from ymir.agents.triage.agent import TriageState
-from ymir.agents.triage.analysis import TriageAnalysisRequest
+from ymir.agents.triage.agent import TriageState, _build_reproducer_input
+from ymir.agents.triage.analysis import TriageAnalysisRequest, TriageAnalysisResult
 from ymir.agents.triage.client import TriageBucket
 from ymir.agents.triage.publication import (
     CoordinatedTriage,
     PackageStream,
     RedisHandoff,
     TriagePublicationRequest,
+    _downstream_handoff,
+    _reproducer_handoff,
     package_stream,
     stream_rank,
 )
-from ymir.common.constants import JiraLabels
+from ymir.common.constants import JiraLabels, is_sustaining_issue
 from ymir.common.jira_api import jira_api_get, jira_api_post
+from ymir.common.models import Resolution
 from ymir.common.version_utils import get_fix_version_variants
 
 _SECURITY_LABEL = "SecurityTracking"
@@ -75,6 +74,18 @@ class JiraMember:
         )
 
 
+@dataclass
+class SiblingCandidate:
+    issue: str
+    bucket: TriageBucket
+
+
+@dataclass
+class CoordinationSnapshot:
+    findings: list[CoordinatedTriage]
+    candidates: list[SiblingCandidate]
+
+
 async def _search_members(jql: str) -> list[JiraMember]:
     members = {}
     token = None
@@ -94,7 +105,7 @@ async def _search_members(jql: str) -> list[JiraMember]:
     raise ApplicationError("Incomplete Jira package-stream discovery", type="IncompleteTriageDiscovery")
 
 
-async def _triage_findings(issue: str, account: str, not_before: float | None = None) -> list[dict]:
+async def _triage_finding_records(issue: str, account: str) -> list[tuple[dict, str | None]]:
     start = 0
     records = []
     for _ in range(30):
@@ -121,24 +132,79 @@ async def _triage_findings(issue: str, account: str, not_before: float | None = 
         start += len(comments)
         if start >= page["total"]:
             records.reverse()
-            if not_before is not None and records:
-                try:
-                    created = datetime.fromisoformat(records[0][1].replace("Z", "+00:00"))
-                    if created.tzinfo is None or created.timestamp() < not_before:
-                        return []
-                except (AttributeError, TypeError, ValueError, OverflowError):
-                    return []
-            return [record for record, _ in records]
+            return records
         if not comments:
             break
     raise ValueError(f"Incomplete Jira comments for {issue}")
 
 
+def _fresh_records(records: list[tuple[dict, str | None]], not_before: float | None) -> list[dict]:
+    if not_before is not None and records:
+        try:
+            created = datetime.fromisoformat(records[0][1].replace("Z", "+00:00"))
+            if created.tzinfo is None or created.timestamp() < not_before:
+                return []
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return []
+    return [record for record, _ in records]
+
+
+async def _triage_findings(issue: str, account: str, not_before: float | None = None) -> list[dict]:
+    return _fresh_records(await _triage_finding_records(issue, account), not_before)
+
+
+def _restore_coordination(record: dict) -> tuple[TriagePublicationRequest, TriageState, list[RedisHandoff]]:
+    coordination = record["coordination"]
+    state = TriageState.model_validate(
+        {
+            **coordination["state"],
+            "jira_issue": record["issue"],
+            "triage_result": record["finding"],
+            "target_branch": record["target_branch"],
+            "dist_git_namespace": record["dist_git_namespace"],
+            "triage_only": record["triage_only"],
+            "applicability_check_skipped": record["applicability_check_skipped"],
+        }
+    )
+    output = state.triage_result
+    if output is None or output.resolution not in (Resolution.REBASE, Resolution.REBUILD):
+        raise ValueError("Expected a coordinated rebase or rebuild finding")
+    purposes = record["planned_follow_up"]
+    if purposes not in ([output.resolution.value], [output.resolution.value, "reproducer"]):
+        raise ValueError("Unexpected coordinated follow-up plan")
+    user_triggered = coordination["user_triggered"]
+    if not isinstance(user_triggered, bool) or record["follow_up_requested"] is not True:
+        raise ValueError("Invalid coordinated triage request")
+    request = TriagePublicationRequest(
+        TriageAnalysisRequest(
+            jira_issue=state.jira_issue,
+            model_settings={},
+            request_limit=0,
+            user_triggered=user_triggered,
+            follow_up_requested=True,
+            config_override=coordination.get("config_override"),
+            bucket=TriageBucket(record["bucket"]),
+        ),
+        record["request_id"],
+        dry_run=False,
+        enqueue_reproducer="reproducer" in purposes,
+    )
+    handoff = _downstream_handoff(request, TriageAnalysisResult(state, follow_up_requested=True))
+    if handoff is None:
+        raise ValueError("Missing coordinated fix handoff")
+    handoffs = [handoff]
+    if "reproducer" in purposes:
+        if (reproducer := _build_reproducer_input(state)) is None:
+            raise ValueError("Missing coordinated reproducer input")
+        handoffs.append(_reproducer_handoff(request, reproducer))
+    return request, state, handoffs
+
+
 @activity.defn
-async def load_reusable_findings(
+async def load_coordination_snapshot(
     key: PackageStream, issue: str, not_before: float | None = None
-) -> list[CoordinatedTriage]:
-    """Load the latest eligible bot finding for each discovered sibling once."""
+) -> CoordinationSnapshot:
+    """Snapshot reusable findings and untriaged discovery candidates for a stream."""
     versions = ", ".join(
         _jira_literal(v)
         for v in dict.fromkeys([*get_fix_version_variants(key.version), key.version + ".0.z"])
@@ -155,47 +221,47 @@ async def load_reusable_findings(
         f"AND labels = {_jira_literal(_SECURITY_LABEL)} AND status in ({statuses})"
     )
     account = (await jira_api_get("myself"))["accountId"]
-    handed_off = _TRIAGED
     reusable = []
+    candidates = []
     for member in members:
         if (
             member.issue == issue
             or member.status not in _SIBLING_STATUSES
             or _SECURITY_LABEL not in member.labels
             or not any(stream_rank(version) == stream_rank(key.version) for version in member.versions)
-            or handed_off.intersection(member.labels)
-            or any(label.endswith("_in_progress") for label in member.labels)
+            or _TRIAGED.intersection(member.labels)
+            or any(
+                label.endswith("_in_progress") and label != JiraLabels.TRIAGE_IN_PROGRESS.value
+                for label in member.labels
+            )
         ):
             continue
-        findings = await _triage_findings(member.issue, account, not_before)
+        triaging = JiraLabels.TRIAGE_IN_PROGRESS.value in member.labels
+        records = [] if triaging else await _triage_finding_records(member.issue, account)
+        if (
+            not any(
+                label.startswith("ymir_") and label != JiraLabels.TRIAGE_IN_PROGRESS.value
+                for label in member.labels
+            )
+            and not records
+        ):
+            bucket = TriageBucket.SUSTAINING if is_sustaining_issue(member.labels) else TriageBucket.STANDARD
+            candidates.append(SiblingCandidate(member.issue, bucket))
+        findings = _fresh_records(records, not_before)
         if not findings:
             continue
         finding = findings[0]
         try:
             if finding.get("coordination_workflow_id") != key.workflow_id:
                 continue
-            data = json.loads(
-                zlib.decompress(base64.b64decode(finding["coordination_data_zlib"], validate=True))
-            )
-            raw_request = dict(data["request"])
-            analysis = dict(raw_request.pop("analysis"))
-            analysis["bucket"] = TriageBucket(analysis.get("bucket", TriageBucket.STANDARD))
-            request = TriagePublicationRequest(analysis=TriageAnalysisRequest(**analysis), **raw_request)
-            state = TriageState.model_validate(data["state"])
-            handoffs = [RedisHandoff(**item) for item in data["handoffs"]]
-            if (
-                request.analysis.jira_issue != member.issue
-                or state.jira_issue != member.issue
-                or request.request_id != finding.get("request_id")
-                or package_stream(state) != key
-                or not handoffs
-            ):
+            request, state, handoffs = _restore_coordination(finding)
+            if state.jira_issue != member.issue or package_stream(state) != key:
                 continue
             reusable.append(CoordinatedTriage(key, request, state, handoffs))
-        except (KeyError, TypeError, ValueError, ValidationError, zlib.error):
-            # An older or malformed finding cannot safely reconstruct a handoff.
+        except (KeyError, TypeError, ValueError, ValidationError):
+            # Skip records that cannot reconstruct a handoff.
             continue
-    return reusable
+    return CoordinationSnapshot(reusable, candidates)
 
 
 async def has_pending_finding(issue: str, labels: list[str]) -> bool:
@@ -204,4 +270,8 @@ async def has_pending_finding(issue: str, labels: list[str]) -> bool:
         return False
     account = (await jira_api_get("myself"))["accountId"]
     records = await _triage_findings(issue, account)
-    return bool(records and records[0].get("coordination_workflow_id"))
+    return bool(
+        records
+        and records[0].get("coordination_workflow_id")
+        and isinstance(records[0].get("coordination"), dict)
+    )

@@ -628,13 +628,18 @@ still have an `error_list` entry can be retried by error ID.
 
 #### Coordinate a package stream in Temporal
 
-The shared controller coordinates downstream fix handoffs in a 20-minute
-Temporal batch for each exact package stream. At the start, the batch seeds its
-findings once from eligible Jira findings. It accepts completed findings until
-the cutoff; the first finding for each issue is frozen for that batch. A later
-finding can start a new batch. Coordination uses no Jira coordination labels
-or Valkey ownership index. Normal terminal labels and Valkey enqueue receipts
-remain in use.
+The shared controller coordinates downstream fix handoffs in one Temporal batch
+per exact package stream. It reads Jira once to freeze existing findings and
+identify untriaged siblings, then submits those siblings through regular triage
+ingress. The batch proceeds as soon as those triages finish, or after at most
+20 minutes with the findings available at that point. If there are no pending
+siblings, it proceeds immediately. Results that finish after the deadline are
+available in Jira for a future batch.
+Coordinated triage comments include a structured finding that the controller
+uses to reconstruct downstream tasks for that future batch.
+
+Coordination uses no Jira coordination labels or Valkey ownership index.
+Normal terminal labels and Valkey enqueue receipts remain in use.
 
 Use Temporal history and the `status` query to inspect a batch. Compatible
 rebases with the same target version and rebuilds with the same dependency and

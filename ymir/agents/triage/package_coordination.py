@@ -1,5 +1,6 @@
 """Collect and release one batch of completed triage findings per package stream."""
 
+import asyncio
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -11,16 +12,17 @@ from aiohttp import ClientResponseError
 from opentelemetry import baggage
 from opentelemetry import context as otel_context
 from temporalio import activity, workflow
-from temporalio.client import WithStartWorkflowOperation, WorkflowUpdateStage
+from temporalio.client import WithStartWorkflowOperation, WorkflowUpdateFailedError, WorkflowUpdateStage
 from temporalio.common import WorkflowIDConflictPolicy
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, is_cancelled_exception
 from temporalio.service import RPCError, RPCStatusCode
 
 from ymir.agents.triage.agent import TriageState, read_rebuild_buildroot
 from ymir.agents.triage.analysis import TriageAnalysisResult, _gateway
-from ymir.agents.triage.client import TriageBucket
-from ymir.agents.triage.coordination_findings import load_reusable_findings
+from ymir.agents.triage.client import TriageBucket, TriageIntent, submit_triage_intent
+from ymir.agents.triage.coordination_findings import SiblingCandidate, load_coordination_snapshot
 from ymir.agents.triage.publication import (
+    WRITE_RETRY,
     CoordinatedTriage,
     PackageStream,
     RedisHandoff,
@@ -188,6 +190,7 @@ class PackageStreamWorkflow:
     def __init__(self, state: PackageStreamRun):
         self.state = state
         self.pending: dict[str, CoordinatedTriage] = {}
+        self.awaiting_siblings: set[str] = set()
         self.deadline: float | None = None
         self.sealed = False
 
@@ -200,11 +203,60 @@ class PackageStreamWorkflow:
         if self.deadline is None:
             self.deadline = workflow.time() + SIBLING_WINDOW.total_seconds()
         self.pending.setdefault(item.issue, item)
+        self.awaiting_siblings.discard(item.issue)
         return "accepted"
+
+    @workflow.signal
+    def sibling_finished(self, issue: str, finding: CoordinatedTriage | None) -> None:
+        if issue not in self.awaiting_siblings or self.sealed or workflow.time() >= self.deadline:
+            return
+        if finding is not None and finding.issue == issue and finding.key == self.state.key:
+            self.pending.setdefault(issue, finding)
+        self.awaiting_siblings.discard(issue)
 
     @workflow.query
     def status(self) -> dict:
-        return {"pending": sorted(self.pending), "deadline": self.deadline, "sealed": self.sealed}
+        return {
+            "pending": sorted(self.pending),
+            "awaiting_siblings": sorted(self.awaiting_siblings),
+            "deadline": self.deadline,
+            "sealed": self.sealed,
+        }
+
+    async def _wait_for_siblings(self, candidates: list[SiblingCandidate], deadline: float) -> None:
+        remaining = deadline - workflow.time()
+        if not candidates or remaining <= 0:
+            return
+        self.awaiting_siblings.update(item.issue for item in candidates)
+        info = workflow.info()
+        submit = workflow.start_activity_method(
+            PackageStreamActivities.submit_sibling_triages,
+            args=[self.state.startup_id, info.workflow_id, info.run_id, candidates],
+            schedule_to_close_timeout=timedelta(seconds=remaining),
+            start_to_close_timeout=timedelta(seconds=min(remaining, 60)),
+            retry_policy=WRITE_RETRY,
+        )
+        try:
+            await workflow.wait_condition(
+                lambda: not self.awaiting_siblings or submit.done(), timeout=remaining
+            )
+            if not self.awaiting_siblings:
+                return
+            try:
+                self.awaiting_siblings.difference_update(await submit)
+            except ActivityError as error:
+                if is_cancelled_exception(error):
+                    raise
+                # Some submissions may have been accepted before the activity failed.
+                workflow.logger.warning("Could not confirm all sibling submissions: %s", error)
+            remaining = deadline - workflow.time()
+            if self.awaiting_siblings and remaining > 0:
+                await workflow.wait_condition(lambda: not self.awaiting_siblings, timeout=remaining)
+        except TimeoutError:
+            workflow.logger.info("Sibling triage deadline reached for %s", sorted(self.awaiting_siblings))
+        finally:
+            if not submit.done():
+                submit.cancel()
 
     @workflow.run
     async def run(self, state: PackageStreamRun) -> None:
@@ -212,15 +264,23 @@ class PackageStreamWorkflow:
             raise ApplicationError("Expected the canonical package-stream workflow ID", non_retryable=True)
         await workflow.wait_condition(lambda: self.deadline is not None)
         first = next(iter(self.pending.values()))
-        siblings = await _run_activity(
-            load_reusable_findings,
+        snapshot = await _run_activity(
+            load_coordination_snapshot,
             state.key,
             first.issue,
             None if first.request.analysis.user_triggered else state.started_at,
         )
         # Snapshot findings take precedence over arrivals during the Jira read.
-        self.pending.update({item.issue: item for item in siblings if item.issue != first.issue})
-        await workflow.sleep(max(0.0, self.deadline - workflow.time()))
+        self.pending.update({item.issue: item for item in snapshot.findings if item.issue != first.issue})
+        buckets = {item.request.analysis.bucket for item in self.pending.values()}
+        await self._wait_for_siblings(
+            [
+                item
+                for item in snapshot.candidates
+                if item.issue not in self.pending and item.bucket in buckets
+            ],
+            self.deadline,
+        )
         self.sealed = True
         items = await _run_activity(plan_batch, list(self.pending.values()))
         ready = {item.issue: PlannedRelease(item.handoffs.copy()) for item in items}
@@ -283,6 +343,41 @@ class PackageStreamActivities:
                     if error.status != RPCStatusCode.NOT_FOUND:
                         raise
             raise ApplicationError("Previous package coordination batch is closing")
+
+    @activity.defn
+    async def submit_sibling_triages(
+        self, startup_id: str, workflow_id: str, run_id: str, candidates: list[SiblingCandidate]
+    ) -> list[str]:
+        """Submit through regular triage ingress and let that workflow report completion."""
+        if startup_id != self.startup_id:
+            raise ApplicationError(
+                "Batch abandoned after coordination controller restart", non_retryable=True
+            )
+
+        async def submit(candidate: SiblingCandidate) -> str | None:
+            intent = TriageIntent(
+                candidate.issue,
+                f"sibling:{run_id}",
+                "discovery",
+                dry_run=False,
+                bucket=candidate.bucket,
+                coordination_workflow_id=workflow_id,
+                coordination_run_id=run_id,
+            )
+            try:
+                with _independent_trace():
+                    await submit_triage_intent(self.client, intent, task_queue=self.queue)
+            except WorkflowUpdateFailedError as error:
+                activity.logger.info("Sibling triage was rejected for %s: %s", candidate.issue, error)
+                return candidate.issue
+            return None
+
+        # Complete the other submissions even if one RPC needs an activity retry.
+        results = await asyncio.gather(*(submit(item) for item in candidates), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return [result for result in results if isinstance(result, str)]
 
     @activity.defn
     async def release_batch_item(

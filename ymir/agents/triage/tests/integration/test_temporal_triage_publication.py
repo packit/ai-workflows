@@ -284,7 +284,8 @@ async def test_publication_recovers_accepted_writes(monkeypatch, tmp_path):
                 assert labels == {"fixture-label"}
                 finding = comments[first_request.operation_id("finding")]
                 assert '"coordination_workflow_id":' in finding
-                assert '"coordination_data_zlib":' in finding
+                assert '"coordination":' in finding
+                assert '"coordination_data_zlib":' not in finding
                 assert not popped
                 allow_coordination.set()
                 await asyncio.wait_for(coordination_runs[first.request_id].result(), timeout=20)

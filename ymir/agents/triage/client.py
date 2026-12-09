@@ -39,6 +39,8 @@ class TriageIntent:
     retry_comment: str | None = None
     config_override: dict[str, Any] | None = None
     bucket: TriageBucket = TriageBucket.STANDARD
+    coordination_workflow_id: str | None = None
+    coordination_run_id: str | None = None
 
     @property
     def update_id(self) -> str:

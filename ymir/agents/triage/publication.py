@@ -1,11 +1,9 @@
 """Execute and publish a triage request admitted by the issue workflow."""
 
-import base64
 import json
 import os
-import zlib
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
 from hashlib import sha256
@@ -44,6 +42,7 @@ from ymir.common.models import (
     IssueStatus,
     RebaseData,
     RebuildData,
+    ReproducerInputSchema,
     Resolution,
     Task,
 )
@@ -328,23 +327,36 @@ async def publish_triage_finding(
             "follow_up_requested": result.follow_up_requested,
             "manual_branch_needed": state.hold_for_manual_branch_creation,
             "applicability_check_skipped": state.applicability_check_skipped,
-            "finding": output.model_dump(mode="json", exclude={"data": {"triage_summary"}}),
+            "finding": (
+                output.model_dump(mode="json", exclude_defaults=True)
+                if coordination_workflow_id
+                else output.model_dump(mode="json", exclude={"data": {"triage_summary"}})
+            ),
             "planned_follow_up": [item.purpose for item in handoffs],
             **(
                 {
                     "coordination_workflow_id": coordination_workflow_id,
-                    "coordination_data_zlib": base64.b64encode(
-                        zlib.compress(
-                            json.dumps(
-                                {
-                                    "request": asdict(request),
-                                    "state": state.model_dump(mode="json"),
-                                    "handoffs": [asdict(item) for item in handoffs],
-                                },
-                                sort_keys=True,
-                            ).encode()
-                        )
-                    ).decode(),
+                    "coordination": {
+                        "user_triggered": request.analysis.user_triggered,
+                        **(
+                            {"config_override": request.analysis.config_override}
+                            if request.analysis.config_override is not None
+                            else {}
+                        ),
+                        # The top-level record already carries these state fields.
+                        "state": state.model_dump(
+                            mode="json",
+                            exclude_defaults=True,
+                            exclude={
+                                "jira_issue",
+                                "target_branch",
+                                "dist_git_namespace",
+                                "triage_only",
+                                "applicability_check_skipped",
+                                "triage_result",
+                            },
+                        ),
+                    },
                 }
                 if coordination_workflow_id
                 else {}
@@ -431,6 +443,15 @@ def _task_handoff(
     # when serialized again on a replacement worker.
     payload = json.dumps(task.model_dump(mode="json"), sort_keys=True)
     return RedisHandoff(queue, operation_id, payload, purpose)
+
+
+def _reproducer_handoff(request: TriagePublicationRequest, reproducer: ReproducerInputSchema) -> RedisHandoff:
+    return _task_handoff(
+        request,
+        RedisQueues.get_reproducer_queue(request.analysis.user_triggered),
+        reproducer.model_dump(mode="json"),
+        "reproducer",
+    )
 
 
 def _downstream_handoff(
@@ -649,14 +670,7 @@ async def _run_request(
             reproducer_enabled, request, reproducer.package, reproducer.fix_version, reproducer.target_branch
         )
     ):
-        handoffs.append(
-            _task_handoff(
-                request,
-                RedisQueues.get_reproducer_queue(analysis.user_triggered),
-                reproducer.model_dump(mode="json"),
-                "reproducer",
-            )
-        )
+        handoffs.append(_reproducer_handoff(request, reproducer))
 
     held = bool(
         not inputs.dry_run

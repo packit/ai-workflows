@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from flexmock import flexmock
 from pydantic_ai.durable_exec.temporal import PydanticAIPlugin
-from temporalio import activity
+from temporalio import activity, workflow
 from temporalio.client import Client, WorkflowFailureError
 from temporalio.worker import Worker
 from temporalio.worker.workflow_sandbox import SandboxedWorkflowRunner, SandboxRestrictions
@@ -27,6 +27,7 @@ from ymir.agents.triage.package_coordination import (
 from ymir.agents.triage.publication import (
     CoordinatedTriage,
     TriagePublicationRequest,
+    TriagePublicationResult,
     TriageRequestReceiptWorkflow,
     _downstream_handoff,
     package_stream,
@@ -185,6 +186,10 @@ async def test_batch_releases_after_sibling_admission_finishes_or_times_out(
     async def begin(request: TriagePublicationRequest, intent: TriageIntent, skipped: bool) -> None:
         assert skipped
 
+    @activity.defn(name="load_sponsored_sibling_finding")
+    async def load_sponsored(issue: str, workflow_id: str, bucket: TriageBucket) -> CoordinatedTriage | None:
+        return None
+
     @activity.defn(name="plan_batch")
     async def plan(items: list[CoordinatedTriage]) -> list[CoordinatedTriage]:
         return items
@@ -197,7 +202,16 @@ async def test_batch_releases_after_sibling_admission_finishes_or_times_out(
         client,
         task_queue=queue,
         workflows=[PackageStreamWorkflow, ingress.TriageIngressWorkflow, TriageRequestReceiptWorkflow],
-        activities=[seed, controller.submit_sibling_triages, prepare, check, begin, plan, release],
+        activities=[
+            seed,
+            controller.submit_sibling_triages,
+            prepare,
+            check,
+            begin,
+            load_sponsored,
+            plan,
+            release,
+        ],
         workflow_runner=SandboxedWorkflowRunner(
             restrictions=SandboxRestrictions.default.with_passthrough_modules(
                 coordination.__name__, ingress.__name__, publication.__name__
@@ -216,6 +230,122 @@ async def test_batch_releases_after_sibling_admission_finishes_or_times_out(
         await asyncio.wait_for(ingress_handle.result(), timeout=10)
 
     assert dispatched == [first.issue]
+
+
+@pytest.mark.asyncio
+async def test_replacement_batch_recovers_finding_from_running_sponsored_sibling(monkeypatch):
+    monkeypatch.setattr(coordination, "SIBLING_WINDOW", timedelta(seconds=3))
+    queue = f"batch-{uuid4().hex}"
+    sibling = f"RHEL-{uuid4().int}"
+    client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
+    controller = PackageStreamActivities(client, queue)
+    first = finding("RHEL-1", queue)
+    replacement = finding("RHEL-2", queue, manual=True)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    replacement_enrolled = asyncio.Event()
+    published = {}
+    releases = []
+    checks = []
+    loads = []
+
+    @activity.defn(name="load_coordination_snapshot")
+    async def seed(key, issue: str, not_before: float | None) -> CoordinationSnapshot:
+        return CoordinationSnapshot([], [SiblingCandidate(sibling, TriageBucket.STANDARD)])
+
+    @activity.defn(name="prepare_triage_intent")
+    async def prepare(intent: TriageIntent) -> TriagePublicationRequest:
+        return TriagePublicationRequest(
+            TriageAnalysisRequest(intent.issue, {}, 1), intent.request_id, dry_run=False
+        )
+
+    @activity.defn(name="check_triage_intent")
+    async def check(request: TriagePublicationRequest, intent: TriageIntent) -> str | None:
+        checks.append(intent.request_id)
+        return "Issue already has a pending package-stream finding." if published else None
+
+    @activity.defn(name="begin_triage_intent")
+    async def begin(request: TriagePublicationRequest, intent: TriageIntent, skipped: bool) -> None:
+        pass
+
+    @activity.defn(name="fixture_execute_triage")
+    async def execute_activity(request: TriagePublicationRequest) -> TriagePublicationResult:
+        started.set()
+        await finish.wait()
+        item = finding(sibling, queue)
+        published[sibling] = item
+        return TriagePublicationResult(
+            TriageAnalysisResult(item.state, True), [], False, coordinated_handoffs=item.handoffs
+        )
+
+    async def execute(request: TriagePublicationRequest, execution_id: str, *, priority: bool = False):
+        return await workflow.execute_activity(
+            "fixture_execute_triage",
+            request,
+            result_type=TriagePublicationResult,
+            start_to_close_timeout=timedelta(seconds=20),
+        )
+
+    flexmock(ingress).should_receive("execute_triage_request").replace_with(execute).once()
+
+    @activity.defn(name="load_sponsored_sibling_finding")
+    async def load_sponsored(issue: str, workflow_id: str, bucket: TriageBucket) -> CoordinatedTriage | None:
+        loads.append((issue, workflow_id, bucket))
+        return published.get(issue)
+
+    @activity.defn(name="plan_batch")
+    async def plan(items: list[CoordinatedTriage]) -> list[CoordinatedTriage]:
+        return items
+
+    @activity.defn(name="release_batch_item")
+    async def release(startup_id: str, item: CoordinatedTriage, batch: PlannedRelease) -> None:
+        releases.append((item, batch))
+
+    @activity.defn(name="submit_sibling_triages")
+    async def submit(
+        startup_id: str, workflow_id: str, run_id: str, candidates: list[SiblingCandidate]
+    ) -> list[str]:
+        result = await controller.submit_sibling_triages(startup_id, workflow_id, run_id, candidates)
+        if releases:
+            replacement_enrolled.set()
+        return result
+
+    async with Worker(
+        client,
+        task_queue=queue,
+        workflows=[PackageStreamWorkflow, ingress.TriageIngressWorkflow, TriageRequestReceiptWorkflow],
+        activities=[seed, submit, prepare, check, begin, execute_activity, load_sponsored, plan, release],
+        workflow_runner=SandboxedWorkflowRunner(
+            restrictions=SandboxRestrictions.default.with_passthrough_modules(
+                coordination.__name__, ingress.__name__, publication.__name__
+            )
+        ),
+    ):
+        await controller.submit_package_coordination(first)
+        first_handle = client.get_workflow_handle(first.key.workflow_id)
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await asyncio.wait_for(first_handle.result(), timeout=10)
+        assert [item.issue for item, _ in releases] == [first.issue]
+
+        monkeypatch.setattr(coordination, "SIBLING_WINDOW", timedelta(minutes=20))
+        await controller.submit_package_coordination(replacement)
+        replacement_handle = client.get_workflow_handle(replacement.key.workflow_id)
+        await asyncio.wait_for(replacement_enrolled.wait(), timeout=10)
+        assert (await replacement_handle.query(PackageStreamWorkflow.status))["awaiting_siblings"] == [
+            sibling
+        ]
+        finish.set()
+        await asyncio.wait_for(replacement_handle.result(), timeout=10)
+        await asyncio.wait_for(
+            client.get_workflow_handle(triage_issue_workflow_id(sibling)).result(), timeout=10
+        )
+
+    assert len(checks) == 2
+    assert loads == [(sibling, first.key.workflow_id, TriageBucket.STANDARD)]
+    assert len(releases) == 2
+    item, batch = releases[1]
+    assert item.issue == replacement.issue
+    assert [work.issue for work in batch.siblings] == [sibling]
 
 
 @pytest.mark.asyncio

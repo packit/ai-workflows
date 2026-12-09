@@ -111,8 +111,17 @@ async def test_reuses_only_latest_safe_matching_finding():
     async def search(_jql):
         return members
 
-    async def get(_path):
-        return {"accountId": "bot"}
+    latest_fields = {
+        "labels": ["SecurityTracking", "sustaining", JiraLabels.APPLICABILITY_CONFIDENCE_HIGH.value],
+        "status": {"name": "New"},
+        "fixVersions": [{"name": "rhel-9.8.z"}],
+    }
+
+    async def get(path, params=None):
+        if path == "myself":
+            return {"accountId": "bot"}
+        assert path == "issue/RHEL-2"
+        return {"fields": latest_fields}
 
     async def read(issue, _account):
         assert issue == "RHEL-2"
@@ -126,6 +135,18 @@ async def test_reuses_only_latest_safe_matching_finding():
     assert result[0].request == request
     assert result[0].handoffs == [handoff]
     assert result[0].state == state
+
+    async def recover(workflow_id=key.workflow_id, bucket=TriageBucket.SUSTAINING):
+        return await findings.load_sponsored_sibling_finding(state.jira_issue, workflow_id, bucket)
+
+    assert await recover() == result[0]
+    assert await recover(workflow_id="another-stream") is None
+    assert await recover(bucket=TriageBucket.STANDARD) is None
+    latest_fields["fixVersions"] = [{"name": "rhel-9.7.z"}]
+    assert await recover() is None
+    latest_fields["fixVersions"] = [{"name": "rhel-9.8.z"}]
+    latest_fields["labels"].append(JiraLabels.TRIAGED_REBASE.value)
+    assert await recover() is None
 
 
 @pytest.mark.asyncio

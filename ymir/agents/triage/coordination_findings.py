@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
+from aiohttp import ClientResponseError
 from pydantic import ValidationError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -200,6 +201,52 @@ def _restore_coordination(record: dict) -> tuple[TriagePublicationRequest, Triag
     return request, state, handoffs
 
 
+def _matching_finding(record: dict, member: JiraMember, workflow_id: str) -> CoordinatedTriage | None:
+    if record.get("coordination_workflow_id") != workflow_id:
+        return None
+    try:
+        request, state, handoffs = _restore_coordination(record)
+        key = package_stream(state)
+        if key is not None and key.workflow_id == workflow_id and state.jira_issue == member.issue:
+            return CoordinatedTriage(key, request, state, handoffs)
+    except (KeyError, TypeError, ValueError, ValidationError):
+        # Skip records that cannot reconstruct a handoff.
+        pass
+    return None
+
+
+@activity.defn
+async def load_sponsored_sibling_finding(
+    issue: str, workflow_id: str, bucket: TriageBucket
+) -> CoordinatedTriage | None:
+    """Recover a finding that finished after the sponsoring batch's snapshot."""
+    try:
+        fields = (await jira_api_get(f"issue/{issue}", params={"fields": ",".join(_JIRA_FIELDS)}))["fields"]
+    except ClientResponseError as error:
+        if error.status not in {403, 404, 410}:
+            raise
+        return None
+    member = JiraMember.from_fields(issue, fields)
+    if (
+        member.status not in _SIBLING_STATUSES
+        or _SECURITY_LABEL not in member.labels
+        or is_sustaining_issue(member.labels) != (bucket == TriageBucket.SUSTAINING)
+        or _TRIAGED.intersection(member.labels)
+        or any(label.endswith("_in_progress") for label in member.labels)
+    ):
+        return None
+    account = (await jira_api_get("myself"))["accountId"]
+    records = await _triage_findings(issue, account)
+    if (
+        records
+        and (finding := _matching_finding(records[0], member, workflow_id))
+        and finding.request.analysis.bucket == bucket
+        and any(stream_rank(version) == stream_rank(finding.key.version) for version in member.versions)
+    ):
+        return finding
+    return None
+
+
 @activity.defn
 async def load_coordination_snapshot(
     key: PackageStream, issue: str, not_before: float | None = None
@@ -248,19 +295,8 @@ async def load_coordination_snapshot(
             bucket = TriageBucket.SUSTAINING if is_sustaining_issue(member.labels) else TriageBucket.STANDARD
             candidates.append(SiblingCandidate(member.issue, bucket))
         findings = _fresh_records(records, not_before)
-        if not findings:
-            continue
-        finding = findings[0]
-        try:
-            if finding.get("coordination_workflow_id") != key.workflow_id:
-                continue
-            request, state, handoffs = _restore_coordination(finding)
-            if state.jira_issue != member.issue or package_stream(state) != key:
-                continue
-            reusable.append(CoordinatedTriage(key, request, state, handoffs))
-        except (KeyError, TypeError, ValueError, ValidationError):
-            # Skip records that cannot reconstruct a handoff.
-            continue
+        if findings and (finding := _matching_finding(findings[0], member, key.workflow_id)):
+            reusable.append(finding)
     return CoordinationSnapshot(reusable, candidates)
 
 

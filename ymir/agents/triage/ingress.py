@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from temporalio import activity, workflow
-from temporalio.exceptions import ApplicationError, FailureError
+from temporalio.exceptions import ActivityError, ApplicationError, FailureError, is_cancelled_exception
 
 from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import TriageBucket, TriageIntent, triage_issue_workflow_id
-from ymir.agents.triage.coordination_findings import has_pending_finding
+from ymir.agents.triage.coordination_findings import has_pending_finding, load_sponsored_sibling_finding
 from ymir.agents.triage.package_coordination import PackageStreamActivities
 from ymir.agents.triage.publication import (
     POD_CLEANUP_FAILED,
@@ -36,6 +36,8 @@ from ymir.common.models import IssueStatus
 from ymir.jira_issue_fetcher.jira_issue_fetcher import JiraIssueFetcher
 
 BUCKET_MISMATCH = "The requested triage bucket does not match the Jira sustaining label."
+ALREADY_IN_YMIR_WORKFLOW = "Issue has entered a Ymir workflow since discovery."
+PENDING_PACKAGE_FINDING = "Issue already has a pending package-stream finding."
 _PRESERVED_AT_TRIAGE_START = {
     JiraLabels.TRIAGE_ONLY.value,
     JiraLabels.TODO.value,
@@ -83,9 +85,9 @@ async def check_triage_intent(request: TriagePublicationRequest, intent: TriageI
         return f"Issue is already {inputs.status}. Skipping processing."
     if intent.triggered_by == "discovery":
         if any(label.startswith("ymir_") for label in inputs.labels):
-            return "Issue has entered a Ymir workflow since discovery."
+            return ALREADY_IN_YMIR_WORKFLOW
         if not request.dry_run and await has_pending_finding(request.analysis.jira_issue, inputs.labels):
-            return "Issue already has a pending package-stream finding."
+            return PENDING_PACKAGE_FINDING
     if intent.retry_label and intent.retry_label not in inputs.labels:
         return "Issue no longer has the retry or stale work label."
     return None
@@ -285,6 +287,21 @@ class TriageIngressWorkflow:
                         )
                     await _run_activity(begin_triage_intent, request, intent, skipped is not None)
                 self._complete_admission(intent, "skipped" if skipped else "admitted", skipped)
+                if intent.coordination_workflow_id and skipped in (
+                    ALREADY_IN_YMIR_WORKFLOW,
+                    PENDING_PACKAGE_FINDING,
+                ):
+                    try:
+                        sibling_item = await _run_activity(
+                            load_sponsored_sibling_finding,
+                            request.analysis.jira_issue,
+                            intent.coordination_workflow_id,
+                            intent.bucket,
+                        )
+                    except ActivityError as error:
+                        if is_cancelled_exception(error):
+                            raise
+                        workflow.logger.warning("Could not recover a sibling finding for %s", intent.issue)
                 if skipped is None:
                     pod_identity = f"{info.first_execution_run_id}:{intent.update_id}"
                     pod_id = sha256(pod_identity.encode()).hexdigest()[:36]
@@ -379,4 +396,5 @@ INGRESS_ACTIVITIES = [
     begin_triage_intent,
     record_triage_failure,
     apply_triage_labels,
+    load_sponsored_sibling_finding,
 ]

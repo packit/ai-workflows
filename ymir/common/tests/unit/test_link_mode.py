@@ -423,6 +423,12 @@ def test_subpackage_provides_and_buildrequires_are_seen(tmp_path):
         %description
         Consumer package.
 
+        %description libs
+        Libraries.
+
+        %description tools
+        Tools.
+
         %files libs
         %files tools
         """,

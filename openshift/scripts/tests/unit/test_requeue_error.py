@@ -237,3 +237,10 @@ def test_labels_to_clear_returns_empty_for_unknown_queue() -> None:
 def test_requeue_triage_clears_already_fixed(queue):
     assert "ymir_triaged_already_fixed" in _labels_to_clear(queue)
     assert "ymir_triaged_already_fixed" not in _labels_to_clear("backport_queue_c9s")
+
+
+@pytest.mark.parametrize("queue", ["triage_queue", "triage_queue_todo"])
+def test_requeue_triage_clears_not_directly_vulnerable(queue):
+    """A requeued triage must clear the terminal label or the worker skips it."""
+    assert "ymir_triaged_not_directly_vulnerable" in _labels_to_clear(queue)
+    assert "ymir_triaged_not_directly_vulnerable" not in _labels_to_clear("rebuild_queue_c9s")

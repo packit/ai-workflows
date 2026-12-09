@@ -697,6 +697,40 @@ async def test_check_zstream_clones_closed_done():
 
 
 @pytest.mark.asyncio
+async def test_check_zstream_pending_triage_excludes_all_terminal_labels():
+    """Every terminal triage label must keep a clone out of the pending list.
+
+    Regression test: a clone resolved as not-directly-vulnerable stays open
+    (no Jira resolution transition), so its terminal label is the only signal
+    that triage finished — it must not block the Y-stream ticket.
+    """
+    captured = {}
+
+    async def run(input):
+        captured["jql"] = input["jql"]
+        return JSONToolOutput(result=[])
+
+    flexmock(jira_tools.SearchJiraIssuesTool).should_receive("run").replace_with(run).once()
+    flexmock(jira_tools).should_receive("_get_applicable_zstream_variants").and_return(
+        _create_async_return(["rhel-9.6.z"])
+    )
+    flexmock(jira_tools).should_receive("load_rhel_config").and_return(_create_async_return(RHEL_CONFIG))
+
+    result = await jira_tools._check_zstream_pending_triage(
+        "CVE-2025-12345", "curl", "RHEL-999", "9", "CVE-2025-12345 buffer overflow in curl [rhel-9.8]"
+    )
+
+    assert result == []
+    for label in (
+        "ymir_triaged_not_affected",
+        "ymir_triaged_already_fixed",
+        "ymir_triaged_not_directly_vulnerable",
+        "ymir_triaged_rebuild",
+    ):
+        assert f'labels != "{label}"' in captured["jql"]
+
+
+@pytest.mark.asyncio
 async def test_check_zstream_clones_collects_only_current_zstream_candidates():
     search_result = [
         {

@@ -432,6 +432,7 @@ class JiraLabels(Enum):
 
     TRIAGED_NOT_AFFECTED = "ymir_triaged_not_affected"
     TRIAGED_ALREADY_FIXED = "ymir_triaged_already_fixed"
+    TRIAGED_NOT_DIRECTLY_VULNERABLE = "ymir_triaged_not_directly_vulnerable"
 
     RETRY_NEEDED = "ymir_retry_needed"
 

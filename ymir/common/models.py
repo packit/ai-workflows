@@ -288,6 +288,15 @@ class RebuildOutputSchema(BaseModel):
 # ============================================================================
 
 
+class DeliveryMode(StrEnum):
+    """How a package consumes a dependency that carries vulnerable code."""
+
+    RUNTIME_SHARED_LIBRARY = "runtime_shared_library"
+    COMPILED_IN = "compiled_in"
+    BUNDLED_PREBUILT = "bundled_prebuilt"
+    UNKNOWN = "unknown"
+
+
 class Resolution(Enum):
     """Triage resolution types."""
 
@@ -298,6 +307,10 @@ class Resolution(Enum):
     OPEN_ENDED_ANALYSIS = "open-ended-analysis"
     NOT_AFFECTED = "not-affected"
     ALREADY_FIXED = "already-fixed"  # Build already contains fix, needs errata processing
+    # Vulnerable code is in a dynamically linked dependency, not in this package.
+    # Internal verified outcome set by the workflow (like already-fixed), never
+    # emitted directly by the LLM.
+    NOT_DIRECTLY_VULNERABLE = "not-directly-vulnerable"
     ERROR = "error"
     # Postponement resolutions, broken down by the reason for postponing.
     # The reason is carried by the resolution itself (there is no separate
@@ -578,6 +591,44 @@ class NotAffectedData(BaseModel):
     )
 
 
+class NotDirectlyVulnerableData(BaseModel):
+    """Data for not-directly-vulnerable (vulnerable code is in a dynamically linked dependency)."""
+
+    package: str = Field(description="Package name")
+    jira_issue: str = Field(description="Jira issue identifier")
+    dependency_component: str = Field(
+        description="Dependency component that carries the vulnerable code (e.g. 'openssl')"
+    )
+    cve_id: str | None = Field(
+        default=None,
+        description="CVE identifier(s); include ALL CVE IDs when the issue covers multiple CVEs",
+    )
+    fix_version: str | None = Field(default=None, description="Fix version in Jira (e.g., 'rhel-9.8')")
+    dependency_issue: str | None = Field(
+        default=None, description="Jira issue of the dependency that carries the fix"
+    )
+    dependency_nevr: str | None = Field(
+        default=None, description="Fixed build of the dependency, when known (e.g. 'openssl-3.2.2-1.el9')"
+    )
+    delivery: DeliveryMode = Field(
+        default=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        description="How the package consumes the dependency",
+    )
+    linked_sonames: list[str] = Field(
+        default_factory=list,
+        description="Shared-library sonames the package links (e.g. 'libssl.so.3()(64bit)')",
+    )
+    justification: str | None = Field(
+        default=None,
+        description="Reviewer-facing rationale: why this package is not directly vulnerable. "
+        "Do NOT include investigation narrative here.",
+    )
+    evidence: str | None = Field(
+        default=None,
+        description="How the delivery mode was determined (spec/RPM/applicability evidence).",
+    )
+
+
 class ConfidenceAssessment(BaseModel):
     """Applicability evidence strength, not severity or exploit probability."""
 
@@ -635,6 +686,19 @@ class ApplicabilityResult(BaseModel):
     explanation: str = Field(description="Detailed reasoning for the determination")
     confidence: ConfidenceAssessment | None = Field(
         default=None, description="Applicability evidence strength"
+    )
+    delivery: DeliveryMode = Field(
+        default=DeliveryMode.UNKNOWN,
+        description="How the package consumes the dependency carrying the vulnerable code",
+    )
+    header_or_abi_exposure: bool = Field(
+        default=False,
+        description="True if the fix touches installed headers/inline code, generated code, "
+        "or an ABI/soname change that requires rebuilding the consumer",
+    )
+    delivery_evidence: str | None = Field(
+        default=None,
+        description="Source-level evidence for the delivery classification",
     )
 
 
@@ -697,6 +761,7 @@ _RESOLUTION_DATA_MAP: dict[Resolution, type[BaseModel]] = {
     Resolution.OPEN_ENDED_ANALYSIS: OpenEndedAnalysisData,
     Resolution.ALREADY_FIXED: AlreadyFixedData,
     Resolution.NOT_AFFECTED: NotAffectedData,
+    Resolution.NOT_DIRECTLY_VULNERABLE: NotDirectlyVulnerableData,
     Resolution.ERROR: ErrorData,
     Resolution.POSTPONED_DEPENDENCY: PostponedData,
     Resolution.POSTPONED_Y_STREAM: PostponedData,
@@ -722,6 +787,7 @@ class TriageOutputSchema(BaseModel):
         | PostponedData
         | AlreadyFixedData
         | NotAffectedData
+        | NotDirectlyVulnerableData
         | ErrorData
     ) = Field(description="Associated data")
     confidence: ConfidenceAssessment | None = Field(
@@ -909,6 +975,26 @@ class TriageOutputSchema(BaseModel):
                 return (
                     f"*Recommendation: Not a Bug / {category}*\n\n"
                     f"{self.data.explanation}{vex_guide}{confidence_text}{TRIAGE_DISCLAIMER}"
+                )
+
+            case NotDirectlyVulnerableData():
+                dep = self.data.dependency_component
+                ref = ""
+                if self.data.dependency_issue or self.data.dependency_nevr:
+                    ref_bits = [b for b in (self.data.dependency_nevr, self.data.dependency_issue) if b]
+                    ref = f" ({', '.join(ref_bits)})"
+                sonames = (
+                    f"\n*Linked Library*: {', '.join(self.data.linked_sonames)}"
+                    if self.data.linked_sonames
+                    else ""
+                )
+                justification = f"\n\n{self.data.justification}" if self.data.justification else ""
+                return (
+                    f"*Recommendation: Won't Do / Not a {self.data.package} vulnerability*\n\n"
+                    f"*Vulnerability Component*: {dep}{ref}"
+                    f"{sonames}{justification}\n\n"
+                    f"No rebuild of {self.data.package} is required; the fix ships with {dep}."
+                    f"{confidence_text}{TRIAGE_DISCLAIMER}"
                 )
 
             case AlreadyFixedData():

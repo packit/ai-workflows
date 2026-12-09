@@ -4159,6 +4159,10 @@ async def test_rebuild_postponed_when_dependency_has_no_fixed_build(monkeypatch,
     assert data.dependency_issue == "RHEL-DEP"
     assert data.dependency_component == "dep"
     assert data.package == "pkg"
+    # The dependency sweep parses the selected target branch out of the
+    # summary ("to land in <branch> buildroot"); shipping the postponement
+    # without it makes the sweep fall back to CentOS Stream.
+    assert "to land in rhel-9.8 buildroot" in data.summary
 
 
 @pytest.mark.asyncio

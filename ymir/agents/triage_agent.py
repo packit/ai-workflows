@@ -2363,9 +2363,14 @@ async def run_workflow(
                     resolution=Resolution.POSTPONED_DEPENDENCY,
                     confidence=state.triage_result.confidence,
                     data=PostponedData(
+                        # The dependency sweep recovers the selected target
+                        # branch from this summary ("to land in <branch>
+                        # buildroot"); without it, it falls back to CentOS
+                        # Stream and can wait on a buildroot the rebuild does
+                        # not need.
                         summary=(
-                            f"Rebuild of {package} is waiting for {dep_component} to ship a "
-                            f"fixed build (tracked in {dep_issue_key})."
+                            f"Rebuild of {package} is waiting for {dep_component} "
+                            f"(tracked in {dep_issue_key}) to land in {state.target_branch} buildroot"
                         ),
                         pending_issues=[dep_issue_key],
                         jira_issue=state.jira_issue,

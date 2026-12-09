@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -26,7 +27,7 @@ from ymir.agents.utils import check_subprocess, mcp_tools, run_subprocess, run_t
 from ymir.common.base_utils import find_spec, is_cs_branch, is_modular_branch, resolve_dist_git_namespace
 from ymir.common.brew import get_latest_candidate_build, get_latest_z_pending_build
 from ymir.common.config import load_rhel_config
-from ymir.common.constants import JiraLabels
+from ymir.common.constants import GITLAB_MR_PAGE_SIZE, JiraLabels
 from ymir.common.merge_queue import (  # noqa: F401 — re-exported for agents and tests
     _CONSOLIDATION_HASH_KEY,
     SubmitResult,
@@ -693,6 +694,7 @@ async def commit_and_push(
     available_tools: list[Tool],
     commit_only: bool = False,
     allow_empty: bool = False,
+    lease_sha: str | None = None,
 ) -> bool:
     """
     Commits the changes to the local clone.
@@ -704,7 +706,7 @@ async def commit_and_push(
     await commit_changes(local_clone, commit_message, allow_empty)
     if commit_only:
         return False
-    await push_changes(local_clone, fork_url, update_branch, available_tools)
+    await push_changes(local_clone, fork_url, update_branch, available_tools, lease_sha=lease_sha)
     return True
 
 
@@ -738,14 +740,21 @@ async def push_changes(
     fork_url: str,
     update_branch: str,
     available_tools: list[Tool],
+    lease_sha: str | None = None,
 ) -> None:
-    """Push an already-created update commit to the package fork."""
+    """Push an already-created update commit to the package fork.
+
+    Pass *lease_sha* to replace the unconditional force push with
+    ``--force-with-lease`` against the recorded remote head, so a remote
+    update made after the recorded SHA is not silently lost.
+    """
     await run_tool(
         "push_to_remote_repository",
         repository=fork_url,
         clone_path=str(local_clone),
         branch=update_branch,
         force=True,
+        lease_sha=lease_sha,
         available_tools=available_tools,
     )
 
@@ -877,6 +886,7 @@ async def commit_push_and_open_mr(
     allow_empty: bool = False,
     labels: list[str] | None = None,
     package: str | None = None,
+    lease_sha: str | None = None,
 ) -> tuple[str | None, bool]:
     """
     Commits the changes to the local clone and opens a merge request.
@@ -893,6 +903,7 @@ async def commit_push_and_open_mr(
         available_tools,
         commit_only,
         allow_empty,
+        lease_sha=lease_sha,
     ):
         return None, False
     return await open_update_merge_request(
@@ -946,6 +957,177 @@ async def open_update_merge_request(
     if mr.url and mr.is_new_mr and package:
         await request_mr_reviews(package, dist_git_branch, mr.url, available_tools)
     return mr.url, mr.is_new_mr
+
+
+async def find_open_rebuild_mrs(
+    package: str,
+    dist_git_branch: str,
+    available_tools: list[Tool],
+    dist_git_namespace: str | None = None,
+    fork_project_id: int | None = None,
+) -> list[dict[str, str]]:
+    """Return the open rebuild MRs for a package/branch that live in our fork.
+
+    A rebuild triggered by a newly filed Jira issue should extend an
+    already-open rebuild MR instead of opening a duplicate. MRs already
+    picked up by the MR consolidation agent are skipped, and so are MRs
+    originating in other forks: when *fork_project_id* (the numeric GitLab
+    project ID of the shared fork) is given, only MRs whose source project
+    matches it are returned.
+
+    Returns a list of dicts with ``url``, ``source_branch``, ``title``,
+    ``description`` and ``sha`` (oldest first), or an empty list when the
+    lookup succeeded but no reusable MR was found. Raises when the lookup
+    itself fails or an MR's source project cannot be verified, letting
+    callers distinguish "nothing to reuse" from "the check could not run"
+    (transient failures are retried at the Redis queue level). When more
+    than one MR is returned, the caller should ask for clarification
+    instead of silently picking one.
+    """
+    namespace = resolve_dist_git_namespace(dist_git_branch, dist_git_namespace)
+    project_path = f"redhat/{namespace}/rpms/{package}"
+    mrs = []
+    page = 1
+    while True:
+        result = await run_tool(
+            "list_project_merge_requests",
+            project=project_path,
+            state="opened",
+            target_branch=dist_git_branch,
+            labels=["ymir_rebuild"],
+            order_by="created_at",
+            sort="asc",
+            page=page,
+            available_tools=available_tools,
+        )
+        batch = json.loads(result) if isinstance(result, str) else result
+        mrs.extend(batch or [])
+        # The tool returns up to 100 MRs per page; a short page is the last.
+        if not batch or len(batch) < GITLAB_MR_PAGE_SIZE:
+            break
+        page += 1
+
+    reusable = []
+    for mr in mrs:
+        if JiraLabels.MR_CONSOLIDATED.value in (mr.get("labels") or []):
+            continue
+        if not mr.get("source_branch"):
+            continue
+        if fork_project_id is not None:
+            source_project_id = mr.get("source_project_id")
+            if source_project_id is None:
+                # Ownership cannot be verified (e.g. a listing that does not
+                # report it) — fail safe instead of selecting or silently
+                # skipping a possibly foreign MR.
+                raise ValueError(f"MR {mr.get('url', '')} listing did not report its source project")
+            if source_project_id != fork_project_id:
+                # The MR originates in another fork; only our shared fork's
+                # MRs can be fetched and extended.
+                continue
+        reusable.append(
+            {
+                "url": mr.get("url", ""),
+                "source_branch": mr["source_branch"],
+                "title": mr.get("title", ""),
+                "description": mr.get("description", ""),
+                "sha": mr.get("sha"),
+            }
+        )
+    return reusable
+
+
+async def resolve_gitlab_project_id(repository_url: str, available_tools: list[Tool]) -> int:
+    """Return the numeric GitLab project ID for a repository URL."""
+    result = await run_tool(
+        "get_gitlab_project_id",
+        repository=repository_url,
+        available_tools=available_tools,
+    )
+    project = json.loads(result) if isinstance(result, str) else result
+    return int(project["id"])
+
+
+async def rebuild_mr_branch_commits(
+    local_clone: Path,
+    dist_git_branch: str,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Return an MR branch's merge-base with the dist-git branch and its commits.
+
+    The merge-base is the point where the update branch forked from the
+    dist-git branch; every commit after it was pushed to the MR. Each commit
+    is returned as ``(sha, full message)`` in chronological order.
+    """
+    base, _ = await check_subprocess(["git", "merge-base", "HEAD", dist_git_branch], cwd=local_clone)
+    log, _ = await check_subprocess(
+        ["git", "log", "--reverse", "--format=%H%x1f%B%x1e", f"{base.strip()}..HEAD"],
+        cwd=local_clone,
+    )
+    commits = []
+    for record in log.split("\x1e"):
+        if not record.strip():
+            continue
+        sha, message = record.strip("\n").split("\x1f", 1)
+        commits.append((sha.strip(), message))
+    return base.strip(), commits
+
+
+async def reset_branch_to(local_clone: Path, commit: str) -> None:
+    """Hard-reset the current branch to *commit*.
+
+    Used to rebuild an MR branch from its merge-base so a reused rebuild MR
+    ends up with a single consolidated commit instead of layered rebuilds.
+    """
+    await check_subprocess(["git", "reset", "--hard", commit], cwd=local_clone)
+
+
+async def head_sha(local_clone: Path) -> str:
+    """Return the full SHA of the clone's current HEAD."""
+    sha, _ = await check_subprocess(["git", "rev-parse", "HEAD"], cwd=local_clone)
+    return sha.strip()
+
+
+async def checkout_existing_mr_branch(
+    local_clone: Path,
+    fork_url: str,
+    source_branch: str,
+    available_tools: list[Tool],
+) -> None:
+    """Fetch an existing MR branch from the fork and check it out locally.
+
+    The fetch updates (or creates) the local branch so the reuse step can
+    inspect its commits and rewrite it as a single consolidated rebuild
+    before pushing back to the same branch.
+
+    Git refuses to fetch into — or delete — the currently checked-out
+    branch, and a rerun of the issue that owns the MR has its update branch
+    checked out (the update branch *is* the MR's source branch), so detach
+    first. The local branch is also deleted before the fetch: it was
+    created at the current dist-git tip, and when dist-git has advanced
+    past the MR's merge-base the fetch would be a non-fast-forward update
+    that git rejects. Deleting it turns the fetch into a fresh create.
+    """
+    await check_subprocess(["git", "checkout", "--detach"], cwd=local_clone)
+    show_ref_exit, _, show_ref_err = await run_subprocess(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{source_branch}"],
+        cwd=local_clone,
+    )
+    if show_ref_exit not in (0, 1):
+        # Exit code 1 means the ref is absent; anything else is a real
+        # failure (e.g. not a git repository) that must not be mistaken
+        # for "branch does not exist".
+        raise RuntimeError(
+            f"git show-ref failed with exit code {show_ref_exit}: {(show_ref_err or '').strip()}"
+        )
+    if show_ref_exit == 0:
+        await check_subprocess(["git", "branch", "-D", source_branch], cwd=local_clone)
+    await run_tool(
+        "fetch_branch",
+        repository=fork_url,
+        branch=source_branch,
+        clone_path=str(local_clone),
+        available_tools=available_tools,
+    )
+    await check_subprocess(["git", "checkout", source_branch], cwd=local_clone)
 
 
 async def comment_in_jira(

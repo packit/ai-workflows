@@ -13,6 +13,7 @@ from ymir.common.base_utils import (
     is_modular_branch,
     resolve_dist_git_namespace,
     run_task_loop,
+    verify_no_sa_token,
 )
 
 _NO_DELAYED_RESULT = object()
@@ -568,3 +569,29 @@ class TestRunTaskLoopIdleSleep:
         # Just assert the loop did not busy-spin itself to completion errors;
         # the sleep kept it alive and idle until shutdown.
         assert not loop_task.cancelled()
+
+
+class TestVerifyNoSaToken:
+    def test_mounted_token_exits_with_actionable_error(self, tmp_path, capsys):
+        """An automounted ServiceAccount token aborts the agent at startup.
+
+        The guard is the runtime backstop for the agent pods' manifests
+        (automountServiceAccountToken: false), so when a token shows up
+        anyway the process must die loudly, pointing at the fix.
+        """
+        token_path = tmp_path / "token"
+        token_path.write_text("dummy-sa-token")
+
+        with pytest.raises(SystemExit) as excinfo:
+            verify_no_sa_token(token_path=token_path)
+
+        assert excinfo.value.code == 1
+        stderr = capsys.readouterr().err
+        assert str(token_path) in stderr
+        assert "untrusted content" in stderr
+        assert "automountServiceAccountToken" in stderr
+
+    def test_no_token_returns_quietly(self, tmp_path, capsys):
+        """Without a mounted token the guard is silent and returns None."""
+        assert verify_no_sa_token(token_path=tmp_path / "token") is None
+        assert capsys.readouterr().err == ""

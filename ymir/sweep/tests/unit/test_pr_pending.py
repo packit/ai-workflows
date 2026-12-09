@@ -1,6 +1,8 @@
 """Unit tests for ymir.sweep.pr_pending.PRPendingSweep."""
 
 import pytest
+import sentry_sdk
+from flexmock import flexmock
 
 from ymir.common.models import GitlabMergeRequestState
 from ymir.sweep.comment_parser import CommentData
@@ -224,10 +226,14 @@ async def test_error_when_gitlab_api_call_fails(monkeypatch):
     monkeypatch.setattr("ymir.sweep.pr_pending.gitlab_api_get", raise_error)
 
     issue = make_issue()
+    captured = []
+    flexmock(sentry_sdk).should_receive("capture_exception").replace_with(captured.append).once()
+
     result = await PRPendingSweep().is_unblocked(issue, _comment_data())
 
     assert result.action == "error"
     assert "Network timeout" in result.detail
+    assert str(captured[0]) == "Network timeout"
 
 
 # ---------------------------------------------------------------------------
@@ -287,10 +293,14 @@ async def test_error_when_github_api_call_fails(monkeypatch):
     )
 
     issue = make_issue()
+    captured = []
+    flexmock(sentry_sdk).should_receive("capture_exception").replace_with(captured.append).once()
+
     result = await PRPendingSweep().is_unblocked(issue, _comment_data(_GITHUB_PR_URL))
 
     assert result.action == "error"
     assert "Connection refused" in result.detail
+    assert str(captured[0]) == "Connection refused"
 
 
 # ---------------------------------------------------------------------------

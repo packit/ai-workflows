@@ -1,7 +1,7 @@
 import pytest
 
 from ymir.agents import constants
-from ymir.agents.constants import mr_description_footer, trace_viewer_issue_url
+from ymir.agents.constants import MrDescription, mr_description_footer, trace_viewer_issue_url
 
 
 def test_trace_viewer_issue_url_uses_configured_viewer(monkeypatch):
@@ -91,3 +91,118 @@ def test_mr_footer_places_run_trace_before_standard_footer(monkeypatch):
     assert mr_description_footer("bash", trace_url=url) == (
         f"## Execution traces\n\n- [View this run's trace]({url})\n\n" + mr_description_footer("bash")
     )
+
+
+def test_mr_description_parse_strips_footer_and_extracts_resolved_issues():
+    body = (
+        "Rebuild for RHEL-1 mentions RHEL-2 in prose.\n"
+        "Dependency issue: RHEL-9\n"
+        "### Resolved Jira Issues\n\n"
+        "- [RHEL-2](https://redhat.atlassian.net/browse/RHEL-2)\n"
+        "- [RHEL-1](https://redhat.atlassian.net/browse/RHEL-1)"
+    )
+    raw = body + "\n\n" + mr_description_footer("bash", "RHEL-1")
+
+    description = MrDescription.parse(raw)
+
+    assert description.body == body
+    # Only linked keys count as resolved; prose mentions and the plain
+    # dependency-issue line are ignored.
+    assert description.issues == ["RHEL-2", "RHEL-1"]
+
+
+def test_mr_description_parse_handles_empty_and_footerless_text():
+    assert MrDescription.parse("").body == ""
+    assert MrDescription.parse("").issues == []
+    assert MrDescription.parse(None).body == ""  # type: ignore[arg-type]
+    assert MrDescription.parse("just a body").body == "just a body"
+
+
+def test_mr_description_extend_appends_sections_and_unions_issues():
+    description = MrDescription.parse(
+        "First rebuild for RHEL-1.\n\n"
+        "Jira: [RHEL-1](https://redhat.atlassian.net/browse/RHEL-1)\n\n"
+        + mr_description_footer("bash", "RHEL-1")
+    )
+
+    description.extend("Second rebuild for RHEL-2.", ["RHEL-2", "RHEL-1"])
+
+    assert description.body == (
+        "First rebuild for RHEL-1.\n\n"
+        "Jira: [RHEL-1](https://redhat.atlassian.net/browse/RHEL-1)\n\n"
+        "---\n\nSecond rebuild for RHEL-2."
+    )
+    assert description.issues == ["RHEL-1", "RHEL-2"]
+
+
+def test_mr_description_extend_skips_blank_additions():
+    description = MrDescription(body="body", issues=["RHEL-1"])
+
+    description.extend("   \n", ["RHEL-2"])
+
+    assert description.body == "body"
+    assert description.issues == ["RHEL-1", "RHEL-2"]
+
+
+def test_mr_description_render_round_trips_through_parse(monkeypatch):
+    monkeypatch.delenv("TRACE_VIEWER_URL", raising=False)
+    description = MrDescription.parse(
+        "First rebuild for RHEL-1.\n\n"
+        "Jira: [RHEL-1](https://redhat.atlassian.net/browse/RHEL-1)\n\n"
+        + mr_description_footer("bash", "RHEL-1")
+    )
+    description.extend(
+        "Second rebuild for RHEL-2.\n\n"
+        "### Resolved Jira Issues\n\n- [RHEL-2](https://redhat.atlassian.net/browse/RHEL-2)",
+        ["RHEL-2"],
+    )
+
+    rendered = description.render("bash")
+
+    expected = (
+        "First rebuild for RHEL-1.\n\n"
+        "Jira: [RHEL-1](https://redhat.atlassian.net/browse/RHEL-1)\n\n"
+        "---\n\nSecond rebuild for RHEL-2.\n\n"
+        "### Resolved Jira Issues\n\n- [RHEL-2](https://redhat.atlassian.net/browse/RHEL-2)\n\n"
+        + mr_description_footer("bash", ["RHEL-1", "RHEL-2"])
+    )
+    assert rendered == expected
+    # The rendered description parses back to the same state.
+    reparsed = MrDescription.parse(rendered)
+    assert reparsed.body == description.body
+    assert reparsed.issues == description.issues
+
+
+@pytest.mark.parametrize(
+    "issues",
+    [["RHEL-1"], ["RHEL-1", "RHEL-2", "RHEL-1"]],
+    ids=["single-issue-form", "resolved-list-form"],
+)
+def test_mr_description_parse_reads_what_format_jira_links_emits(issues):
+    """Contract test: the parser must read exactly what the emitter writes.
+
+    If format_jira_links_for_mr or JIRA_BROWSE_URL changes shape, this fails
+    instead of MrDescription.parse silently returning no issues.
+    """
+    from ymir.agents.constants import MrDescription, format_jira_links_for_mr
+
+    section = format_jira_links_for_mr(list(dict.fromkeys(issues)))
+
+    assert MrDescription.parse(section).issues == list(dict.fromkeys(issues))
+
+
+def test_mr_description_parse_ignores_foreign_and_mismatched_links():
+    """Links to other trackers, or text/URL key mismatches, are not resolved issues."""
+    from ymir.agents.constants import MrDescription
+
+    description = (
+        "[RHEL-1](https://evil.example/other/RHEL-1)\n"
+        "[RHEL-2](https://issues.redhat.com/browse/RHEL-9)\n"
+        "### Resolved Jira Issues\n\n"
+        "- [RHEL-3](https://issues.redhat.com/browse/RHEL-3)\n"
+        "- [RHEL-1](https://issues.redhat.com/browse/RHEL-9)\n"
+    )
+
+    # RHEL-1 appears in the section but its link points elsewhere (path
+    # mismatch) so only the well-formed RHEL-3 entry counts.
+    assert MrDescription.parse(description).issues == ["RHEL-3"]

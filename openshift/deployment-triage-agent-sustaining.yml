@@ -21,6 +21,7 @@ spec:
         deployment: triage-agent-sustaining
         billing-bucket: sustaining
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - /usr/bin/python3

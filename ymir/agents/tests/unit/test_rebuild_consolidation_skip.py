@@ -29,6 +29,11 @@ async def _always_acquired_lock(*_args, **_kwargs):
     yield "test-lock-token"
 
 
+@asynccontextmanager
+async def _always_acquired_waiting_lock(*_args, **_kwargs):
+    yield True
+
+
 def _make_payload(*, is_modular: bool) -> bytes:
     metadata = {
         "triage_result": {"data": {"package": "postgis", "jira_issue": "RHEL-999"}},
@@ -80,6 +85,7 @@ async def _run_rebuild_task(monkeypatch, *, is_modular: bool):
     monkeypatch.setenv("MCP_GATEWAY_URL", "http://gateway.invalid/sse")
 
     flexmock(rebuild_agent).should_receive("issue_lock").replace_with(_always_acquired_lock)
+    flexmock(rebuild_agent).should_receive("waiting_issue_lock").replace_with(_always_acquired_waiting_lock)
 
     @asynccontextmanager
     async def gateway(*args, **kwargs):

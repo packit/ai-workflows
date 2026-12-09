@@ -38,6 +38,7 @@ from ymir.tools.privileged.gitlab import (
     GetMergeRequestCommitMessagesTool,
     GetMergeRequestDetailsTool,
     GetMergeRequestDiscussionsTool,
+    GetGitlabProjectIdTool,
     GetPatchFromUrlFullTool,
     GetPatchFromUrlTool,
     GetPipelineJobTraceTool,
@@ -614,6 +615,30 @@ async def test_list_project_merge_requests_requests_requested_page():
     assert params["page"] == "2"
     assert params["per_page"] == str(GITLAB_MR_PAGE_SIZE)
     assert output.result[0]["iid"] == 25
+
+
+@pytest.mark.asyncio
+async def test_get_gitlab_project_id_resolves_repository_url():
+    """The fork's numeric project ID is resolved from its URL in one request."""
+    captured_urls = []
+
+    @asynccontextmanager
+    async def fake_get(url, **_kwargs):
+        captured_urls.append(url)
+
+        async def json_response():
+            return {"id": 4242, "path_with_namespace": "redhat-ymir-agent/rpms/bash"}
+
+        yield flexmock(json=json_response, raise_for_status=lambda: None, status=200)
+
+    flexmock(aiohttp.ClientSession).should_receive("get").replace_with(fake_get)
+
+    output = await GetGitlabProjectIdTool().run(
+        input={"repository": "https://gitlab.com/redhat-ymir-agent/rpms/bash.git"}
+    )
+
+    assert captured_urls == ["https://gitlab.com/api/v4/projects/redhat-ymir-agent%2Frpms%2Fbash"]
+    assert output.result == {"id": 4242, "path": "redhat-ymir-agent/rpms/bash"}
 
 
 @pytest.mark.asyncio

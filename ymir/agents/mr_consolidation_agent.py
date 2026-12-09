@@ -63,6 +63,7 @@ from ymir.common.base_utils import (
     is_modular_branch,
     redis_client,
     run_task_loop,
+    verify_no_sa_token,
 )
 from ymir.common.constants import JiraLabels
 from ymir.common.logging_setup import configure_logging, current_jira_issue, get_trajectory_writeable
@@ -1919,6 +1920,8 @@ def _build_consolidated_description(
 
 async def main() -> None:
     """Entry point for the MR consolidation agent."""
+    verify_no_sa_token()
+
     init_sentry()
 
     configure_logging(level=logging.INFO, buffer_size=int(os.getenv("LOG_BUFFER_SIZE", 0)))

@@ -20,6 +20,7 @@ spec:
         app: rebuild-agent-c10s
         deployment: rebuild-agent-c10s
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - /usr/bin/python3

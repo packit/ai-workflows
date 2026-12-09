@@ -418,6 +418,51 @@ async def _fetch_authorized_comments_from_merge_request_url(
     return await asyncio.to_thread(get_authorized_comments)
 
 
+class GetGitlabProjectIdToolInput(BaseModel):
+    repository: str = Field(description="GitLab repository URL (e.g. https://gitlab.com/group/repo.git)")
+
+
+class GetGitlabProjectIdTool(
+    Tool[GetGitlabProjectIdToolInput, ToolRunOptions, JSONToolOutput[dict[str, Any]]]
+):
+    name = "get_gitlab_project_id"
+    timeout = 30
+    description = """
+    Returns the numeric GitLab project ID and path for a repository URL.
+    """
+    input_schema = GetGitlabProjectIdToolInput
+
+    def _create_emitter(self) -> Emitter:
+        return Emitter.root().child(
+            namespace=["tool", "gitlab", self.name],
+            creator=self,
+        )
+
+    async def _run(
+        self,
+        tool_input: GetGitlabProjectIdToolInput,
+        options: ToolRunOptions | None,
+        context: RunContext,
+    ) -> JSONToolOutput[dict[str, Any]]:
+        repository = tool_input.repository
+        path = urlparse(repository).path.strip("/").removesuffix(".git")
+        encoded = quote(path, safe="")
+        url = f"https://gitlab.com/api/v4/projects/{encoded}"
+        headers = gitlab_headers(f"https://gitlab.com/{path}")
+        with tool_error_context(
+            "Failed to resolve GitLab project",
+            repository=repository,
+        ):
+            async with (
+                aiohttp.ClientSession(timeout=AIOHTTP_TIMEOUT) as session,
+                aiohttp_get_with_retries(session, url, headers=headers) as response,
+            ):
+                response.raise_for_status()
+                project = await response.json()
+
+        return JSONToolOutput(result={"id": project["id"], "path": project["path_with_namespace"]})
+
+
 class ForkRepositoryToolInput(BaseModel):
     repository: str = Field(description="Repository URL")
 
@@ -755,6 +800,13 @@ class PushToRemoteRepositoryToolInput(BaseModel):
     clone_path: AbsolutePath = Field(description="Absolute path to local clone of the repository")
     branch: str = Field(description="Branch to push")
     force: bool = Field(default=False, description="Whether to overwrite the remote ref")
+    lease_sha: str | None = Field(
+        default=None,
+        description=(
+            "Expected remote head SHA; push with --force-with-lease=<branch>:<sha> "
+            "instead of an unconditional force push"
+        ),
+    )
 
 
 class PushToRemoteRepositoryTool(Tool[PushToRemoteRepositoryToolInput, ToolRunOptions, StringToolOutput]):
@@ -793,9 +845,12 @@ class PushToRemoteRepositoryTool(Tool[PushToRemoteRepositoryToolInput, ToolRunOp
             auth_args = _get_git_auth_args(repository)
             git_env = _get_mock_git_env()
 
-            command = ["git", *auth_args, "push", repository, branch]
-            if force:
+            command = ["git", *auth_args, "push"]
+            if tool_input.lease_sha:
+                command.append(f"--force-with-lease={branch}:{tool_input.lease_sha}")
+            elif force:
                 command.append("--force")
+            command.extend([repository, branch])
 
             await _run_git_cmd(
                 command,
@@ -2370,6 +2425,8 @@ class ListProjectMergeRequestsTool(
                     "description": mr.get("description", ""),
                     "state": mr["state"],
                     "source_branch": mr.get("source_branch", ""),
+                    "source_project_id": mr.get("source_project_id"),
+                    "sha": mr.get("sha"),
                     "target_branch": mr.get("target_branch", ""),
                     "author": mr.get("author", {}).get("username", ""),
                     "created_at": mr.get("created_at"),

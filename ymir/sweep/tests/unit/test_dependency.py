@@ -1,10 +1,11 @@
 """Unit tests for ymir.sweep.dependency.DependencySweep."""
 
+import aiohttp
 import pytest
-import requests
+import sentry_sdk
 from flexmock import flexmock
 
-from ymir.common.brew import BrewBuild
+from ymir.common.brew import BrewBuild, PermanentValidationError, TransientInfrastructureError
 from ymir.common.models import IssueStatus
 from ymir.sweep.dependency import DependencySweep, _resolve_target_branch, branch_from_fix_versions
 from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
@@ -208,17 +209,20 @@ async def test_error_when_blocker_not_jira_key(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_error_when_get_issue_raises_http_error(monkeypatch):
+async def test_error_when_get_issue_raises_aiohttp_error(monkeypatch):
     def raise_http(*a, **kw):
-        resp = flexmock(status_code=404)
-        raise requests.HTTPError("Not found", response=resp)
+        raise aiohttp.ClientConnectionError("Jira unreachable")
 
     monkeypatch.setattr("ymir.sweep.dependency.get_issue", raise_http)
 
     issue = _make_issue_with_comment()
+    captured = []
+    flexmock(sentry_sdk).should_receive("capture_exception").replace_with(captured.append).once()
+
     result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
 
     assert result.action == "error"
+    assert isinstance(captured[0], aiohttp.ClientConnectionError)
 
 
 @pytest.mark.asyncio
@@ -239,14 +243,37 @@ async def test_error_when_check_build_raises(monkeypatch):
     monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
     monkeypatch.setattr(
         "ymir.sweep.dependency.check_build_in_buildroot",
-        lambda *a, **kw: _async_raise(RuntimeError("Koji unreachable")),
+        lambda *a, **kw: _async_raise(TransientInfrastructureError("Koji unreachable")),
     )
+
+    issue = _make_issue_with_comment()
+    captured = []
+    flexmock(sentry_sdk).should_receive("capture_exception").replace_with(captured.append).once()
+
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "error"
+    assert "Koji unreachable" in result.detail
+    assert isinstance(captured[0], TransientInfrastructureError)
+
+
+@pytest.mark.asyncio
+async def test_permanent_validation_error_is_not_sent_to_sentry(monkeypatch):
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9")
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+    monkeypatch.setattr(
+        "ymir.sweep.dependency.check_build_in_buildroot",
+        lambda *a, **kw: _async_raise(PermanentValidationError("bad Brew metadata")),
+    )
+
+    flexmock(sentry_sdk).should_receive("capture_exception").never()
 
     issue = _make_issue_with_comment()
     result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
 
     assert result.action == "error"
-    assert "Koji unreachable" in result.detail
+    assert "bad Brew metadata" in result.detail
 
 
 @pytest.mark.asyncio

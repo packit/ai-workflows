@@ -17,6 +17,7 @@ spec:
         app: mr-consolidation-agent-c9s
         deployment: mr-consolidation-agent-c9s
     spec:
+      automountServiceAccountToken: false
       containers:
       - args:
         - python

@@ -53,6 +53,7 @@ from ymir.common.build_verification import (
 )
 from ymir.common.constants import FIXED_IN_BUILD_CUSTOM_FIELD, YMIR_COMMENT_MARKER, JiraLabels
 from ymir.common.models import (
+    POSTPONED_RESOLUTIONS,
     AlreadyFixedData,
     AssessedApplicabilityResult,
     AutoProcessingMode,
@@ -61,7 +62,9 @@ from ymir.common.models import (
     ConfidenceAssessment,
     ConsolidatedIssue,
     CVEEligibilityResult,
+    DeliveryMode,
     NotAffectedData,
+    NotDirectlyVulnerableData,
     PackageAutoProcessingConfig,
     PostponedData,
     RebaseData,
@@ -3649,3 +3652,419 @@ def test_validate_triage_output_rejects_dependency_flavored_already_fixed():
 
     with pytest.raises(ValueError, match="internal verified outcome"):
         validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
+
+
+# --- not-directly-vulnerable (dynamic dependency) tests ---
+
+
+def test_validate_triage_output_rejects_direct_not_directly_vulnerable():
+    """The resolution is internal: the LLM must not emit it directly."""
+    answer = {
+        "resolution": "not-directly-vulnerable",
+        "data": {
+            "package": "foo",
+            "jira_issue": "RHEL-1",
+            "dependency_component": "openssl",
+        },
+    }
+
+    with pytest.raises(ValueError, match="set by the workflow"):
+        validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
+
+
+def test_not_directly_vulnerable_maps_to_terminal_label():
+    assert (
+        t_agent._RESOLUTION_TO_LABEL[Resolution.NOT_DIRECTLY_VULNERABLE]
+        == JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE
+    )
+
+
+def test_not_directly_vulnerable_label_is_terminal():
+    """The terminal label must block duplicate re-triage like other outcomes."""
+    assert _terminal_ymir_labels([JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE.value]) == [
+        JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE.value
+    ]
+
+
+def test_not_directly_vulnerable_comment_is_always_posted():
+    """Without a comment the invisible no-rebuild result would never be seen."""
+    assert _should_update_jira(resolution=Resolution.NOT_DIRECTLY_VULNERABLE, user_triggered=False) is True
+
+
+def test_not_directly_vulnerable_is_not_dispatched_or_reproduced():
+    """No downstream queue and no reproducer exist for the resolution."""
+    assert Resolution.NOT_DIRECTLY_VULNERABLE not in t_agent._REPRODUCER_ELIGIBLE_RESOLUTIONS
+    assert Resolution.NOT_DIRECTLY_VULNERABLE not in POSTPONED_RESOLUTIONS
+    # The main dispatch tuple (REBASE/BACKPORT/REBUILD/CLARIFICATION/OPEN_ENDED)
+    # does not include the resolution, so no queue is selected for it.
+    assert Resolution.NOT_DIRECTLY_VULNERABLE not in (
+        Resolution.REBASE,
+        Resolution.BACKPORT,
+        Resolution.REBUILD,
+        Resolution.CLARIFICATION_NEEDED,
+        Resolution.OPEN_ENDED_ANALYSIS,
+    )
+
+
+def _applicability_response_json(**overrides):
+    payload = {
+        "is_affected": True,
+        "explanation": "The vulnerable code is in libdep's shared object, loaded at runtime.",
+        "confidence": {"level": "high", "reason": "DT_NEEDED evidence"},
+        "delivery": "runtime_shared_library",
+        "header_or_abi_exposure": False,
+        "delivery_evidence": "readelf -d shows libdep.so.3 in DT_NEEDED",
+    }
+    payload.update(overrides)
+    return json.dumps(payload)
+
+
+def _fake_applicability_agent(response_json):
+    async def agent_run(*_args, **_kwargs):
+        return flexmock(last_message=flexmock(text=response_json))
+
+    agent = flexmock()
+    agent.should_receive("run").replace_with(agent_run)
+    return agent
+
+
+def _failing_applicability_agent():
+    async def agent_run(*_args, **_kwargs):
+        raise RuntimeError("applicability agent failed")
+
+    agent = flexmock()
+    agent.should_receive("run").replace_with(agent_run)
+    return agent
+
+
+async def _run_applicability_step(monkeypatch, tmp_path, *, triage_result, agent, expected_step):
+    """Drive the nested check_cve_applicability handler through run_workflow."""
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    async def clone(**_kwargs):
+        return (tmp_path / "clone", tmp_path / "src", True, None)
+
+    async def run_applicability(workflow, state):
+        state.target_branch = "rhel-9.8"
+        state.target_branch_exists = True
+        state.triage_result = triage_result(jira_issue=state.jira_issue)
+        next_step = await workflow.steps["check_cve_applicability"].handler(state)
+        assert next_step == expected_step
+        return flexmock(state=state)
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(agent_tasks).should_receive("clone_and_prep_sources").replace_with(clone)
+    flexmock(t_agent).should_receive("create_applicability_agent").and_return(agent)
+    flexmock(t_agent).should_receive("run_tool").never()
+    monkeypatch.setattr(t_agent.Workflow, "run", run_applicability)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    return await run_workflow("RHEL-DYNAMIC", True, lambda *_: flexmock())
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_dependency_converts_rebuild(monkeypatch, tmp_path):
+    """A dynamic consumer resolves as not-directly-vulnerable, no rebuild queued."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.package == "pkg"
+    assert data.dependency_component == "dep"
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.cve_id == "CVE-2026-12345"
+    assert data.fix_version == "rhel-9.8.z"
+    assert data.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert "shared object" in data.justification
+    assert data.evidence == "readelf -d shows libdep.so.3 in DT_NEEDED"
+    # The applicability verdict was recorded on the state.
+    assert state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert state.applicability_header_exposure is False
+
+
+@pytest.mark.asyncio
+async def test_applicability_header_exposure_keeps_rebuild(monkeypatch, tmp_path):
+    """Header/ABI exposure requires a rebuild even for a dynamically linked library."""
+    agent = _fake_applicability_agent(_applicability_response_json(header_or_abi_exposure=True))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_header_exposure is True
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_postponed_dependency_resolves_immediately(monkeypatch, tmp_path):
+    """A dynamic consumer does not wait for the dependency build to ship."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.POSTPONED_DEPENDENCY,
+            data=PostponedData(
+                summary="Rebuild of pkg waiting for dep to ship",
+                pending_issues=["RHEL-DEP"],
+                jira_issue=jira_issue,
+                blocker_references=["RHEL-DEP"],
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    assert isinstance(state.triage_result.data, NotDirectlyVulnerableData)
+    assert state.triage_result.data.dependency_component == "dep"
+
+
+@pytest.mark.asyncio
+async def test_applicability_failure_keeps_rebuild_path(monkeypatch, tmp_path):
+    """Without an applicability verdict the resolution is not converted."""
+    agent = _failing_applicability_agent()
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_check_skipped is True
+    assert state.applicability_delivery is None
+
+
+async def _run_rebuild_verification_step(
+    monkeypatch,
+    tmp_path,
+    *,
+    applicability_delivery=None,
+    applicability_header_exposure=False,
+    verdict,
+    buildroot_in_buildroot=True,
+):
+    """Drive the nested verify_rebuild_buildroot handler through run_workflow."""
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    async def details(*args, **kwargs):
+        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: "dep-1-1.el9"}}
+
+    captured = {}
+
+    async def check(request):
+        captured["delivery"] = request.delivery
+        captured["dependency_component"] = request.dependency_component
+        captured["spec_path"] = request.spec_path
+        return verdict(request)
+
+    async def run_verification(workflow, state):
+        state.raw_downstream_component = None
+        state.target_branch = "rhel-9.8"
+        state.applicability_delivery = applicability_delivery
+        state.applicability_header_exposure = applicability_header_exposure
+        state.triage_result = TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=state.jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+        next_step = await workflow.steps["verify_rebuild_buildroot"].handler(state)
+        captured["next_step"] = next_step
+        return flexmock(state=state)
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    flexmock(t_agent).should_receive("verify_package_built_with_fixed_dependency").replace_with(check)
+
+    async def buildroot(*_args, **_kwargs):
+        return buildroot_in_buildroot
+
+    flexmock(t_agent).should_receive("check_build_in_buildroot").replace_with(buildroot)
+
+    async def resolve(_nvr):
+        return _brew_build("dep-1-1.el9")
+
+    monkeypatch.setattr(t_agent, "resolve_brew_build", resolve)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-REBUILD", True, lambda *_: flexmock())
+    return state, captured
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_dynamic_verdict_resolves_not_directly_vulnerable(monkeypatch, tmp_path):
+    """The verifier's dynamic verdict converts the rebuild without queueing it."""
+
+    def verdict(request):
+        return VerificationOutcome(
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            request.fixed_dependency,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+            details=VerificationDetails(linked_sonames=("libdep.so.3()(64bit)",)),
+            report=VerificationReport(references=(), fixed_dependency=request.fixed_dependency),
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch, tmp_path, verdict=verdict, buildroot_in_buildroot=False
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    # No applicability verdict: the request carries UNKNOWN and the verifier
+    # computed the structural link mode itself.
+    assert captured["delivery"] == DeliveryMode.UNKNOWN
+    assert captured["dependency_component"] == "dep"
+    assert captured["spec_path"] is None
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.package == "pkg"
+    assert data.dependency_component == "dep"
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.dependency_nevr == "dep-1-1.el9"
+    assert data.cve_id == "CVE-2026-12345"
+    assert data.linked_sonames == ["libdep.so.3()(64bit)"]
+    assert "dynamically linked" in data.justification
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_passes_applicability_delivery(monkeypatch, tmp_path):
+    """The applicability verdict is forwarded; header exposure forces compiled-in."""
+
+    def verdict(request):
+        assert request.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+        return VerificationOutcome(
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            request.fixed_dependency,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["delivery"] == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_header_exposure_forces_compiled_in(monkeypatch, tmp_path):
+    """Header/ABI exposure overrides a dynamic applicability verdict."""
+
+    def verdict(request):
+        assert request.delivery == DeliveryMode.COMPILED_IN
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_header_exposure=True,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+    )
+
+    assert captured["delivery"] == DeliveryMode.COMPILED_IN
+    assert captured["next_step"] == "consolidate_rebuild_siblings"
+    assert state.triage_result.resolution == Resolution.REBUILD
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_static_dependency_keeps_rebuild(monkeypatch, tmp_path):
+    """A compiled-in consumer keeps the rebuild resolution and queueing."""
+
+    def verdict(request):
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.COMPILED_IN,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+    )
+
+    assert captured["delivery"] == DeliveryMode.COMPILED_IN
+    assert captured["next_step"] == "consolidate_rebuild_siblings"
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert isinstance(state.triage_result.data, RebuildData)

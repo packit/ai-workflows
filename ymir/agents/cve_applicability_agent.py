@@ -74,6 +74,18 @@ def build_applicability_prompt(
             f"usage against the CVE's trigger conditions. A CLI label or absence of direct "
             f"imports alone is insufficient. If relevant paths or trigger conditions "
             f"remain unverified, classify as 'Inconclusive'.\n"
+            "\n"
+            "DELIVERY CLASSIFICATION (dependency fixes only):\n"
+            '1. delivery="runtime_shared_library" if the vulnerability is in a shared library\n'
+            "   the package loads at runtime (ELF DT_NEEDED / RPM Requires: lib<dep>.so.N),\n"
+            "   and the vulnerable code is NOT in installed headers, inline functions, or\n"
+            "   templates compiled into the package.\n"
+            '2. delivery="compiled_in" if the package statically links, vendors, or compiles\n'
+            "   the dependency's source into its own artifacts.\n"
+            '3. delivery="bundled_prebuilt" if the package re-ships a pre-built artifact.\n'
+            "4. header_or_abi_exposure=True if the fix modifies installed headers, inline\n"
+            "   code, or generated code, or changes the soname/ABI.\n"
+            '5. If you cannot determine, delivery="unknown".\n'
         )
 
     if patch_files:
@@ -162,6 +174,13 @@ def build_applicability_prompt(
            Remember: transitive dependencies and build-time usage
            also count. Vendoring or bundling establishes presence;
            determine whether the vulnerable operation can execute.
+           For a dependency fix, your output MUST also classify the
+           delivery mode ("delivery": runtime_shared_library,
+           compiled_in, bundled_prebuilt, or unknown) and set
+           "header_or_abi_exposure" (True only when the fix touches
+           installed headers/inline/generated code or changes the
+           soname/ABI). Provide "delivery_evidence" citing the
+           source/build evidence for that classification.
 
         Classify using Red Hat justification categories:
         - "Component not Present" — the affected component/subcomponent

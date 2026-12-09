@@ -695,6 +695,46 @@ async def test_unknown_delivery_with_dynamic_spec_returns_not_directly_vulnerabl
 
 
 @pytest.mark.asyncio
+async def test_spec_fallback_does_not_override_clarification(tmp_path):
+    """Invalid/in-progress build references clarify; the spec cannot bypass that.
+
+    The spec may be stale relative to the shipped build, so a clarification
+    from build selection must be returned before the spec-only fallback runs.
+    """
+    fixed = _build("dep-2-1.el9", 100)
+    # An accepted build plus a newer in-progress one → selection clarifies
+    # (FIX_IN_PROGRESS_IN_STREAM).
+    reference = BuildReference("RHEL-2", "closed", "pkg-3-1.el9", build=_build("pkg-3-1.el9", 20))
+
+    async def discover(_request):
+        return (
+            reference,
+            BuildReference("RHEL-3", "closed", "pkg-4-1.el9", build=_build("pkg-4-1.el9", 30)),
+        )
+
+    async def stream(_package, _fix_version, _candidate_build_ids=()):
+        return _stream(20)
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("get_stream_builds").once().replace_with(stream)
+    flexmock(verification).should_receive("classify_dependency_consumption").never()
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.UNKNOWN,
+        dependency_component="dep",
+        spec_path=tmp_path / "pkg.spec",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.CLARIFICATION
+    assert outcome.reason == verification.VerificationReason.FIX_IN_PROGRESS_IN_STREAM
+
+
+@pytest.mark.asyncio
 async def test_unknown_delivery_dynamic_match_with_selected_consumer_build(tmp_path):
     """The classifier re-runs with the selected build's auto-generated Requires."""
     fixed = _build("dep-2-1.el9", 100)
@@ -713,7 +753,9 @@ async def test_unknown_delivery_dynamic_match_with_selected_consumer_build(tmp_p
 
     flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
     flexmock(verification).should_receive("get_stream_builds").once().replace_with(stream)
-    flexmock(verification).should_receive("classify_dependency_consumption").twice().replace_with(classify)
+    # Exactly one classification: with a selected consumer build the spec-only
+    # pass is skipped — the build's RPM Requires take precedence.
+    flexmock(verification).should_receive("classify_dependency_consumption").once().replace_with(classify)
     flexmock(verification).should_receive("_build_architectures").never()
     flexmock(verification).should_receive("fetch_installed_package_logs").never()
 

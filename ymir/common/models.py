@@ -691,10 +691,11 @@ class ApplicabilityResult(BaseModel):
         default=DeliveryMode.UNKNOWN,
         description="How the package consumes the dependency carrying the vulnerable code",
     )
-    header_or_abi_exposure: bool = Field(
-        default=False,
+    header_or_abi_exposure: bool | None = Field(
+        default=None,
         description="True if the fix touches installed headers/inline code, generated code, "
-        "or an ABI/soname change that requires rebuilding the consumer",
+        "or an ABI/soname change that requires rebuilding the consumer. "
+        "False only when explicitly assessed as absent; None when not assessed.",
     )
     delivery_evidence: str | None = Field(
         default=None,
@@ -988,11 +989,14 @@ class TriageOutputSchema(BaseModel):
                     if self.data.linked_sonames
                     else ""
                 )
+                # The evidence (spec/RPM/applicability source reference) is what
+                # backs the verdict; reviewers must see it, not just the summary.
+                evidence = f"\n\n*Evidence*: {self.data.evidence}" if self.data.evidence else ""
                 justification = f"\n\n{self.data.justification}" if self.data.justification else ""
                 return (
                     f"*Recommendation: Won't Do / Not a {self.data.package} vulnerability*\n\n"
                     f"*Vulnerability Component*: {dep}{ref}"
-                    f"{sonames}{justification}\n\n"
+                    f"{sonames}{justification}{evidence}\n\n"
                     f"No rebuild of {self.data.package} is required; the fix ships with {dep}."
                     f"{confidence_text}{TRIAGE_DISCLAIMER}"
                 )

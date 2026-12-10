@@ -386,6 +386,58 @@ def test_versioned_capability_requirement_is_matched_exactly(tmp_path):
     assert evidence.mode == LinkMode.UNKNOWN
 
 
+def test_executing_macro_spec_is_never_parsed(tmp_path):
+    """A spec whose macro expansion would execute code is not parsed in-process.
+
+    The classifier runs in the agent worker (shared clone volume, credentials
+    mounted): RPM expands ``%(...)`` through a shell, ``%{lua:...}`` through
+    its Lua interpreter, and ``%{load:...}``/``%{expand:...}`` re-evaluate
+    macro bodies — all before %prep is ever considered. Such specs yield
+    UNKNOWN with an explanation instead of being handed to specfile.
+    """
+    unsafe_specs = {
+        "shell expansion": BASE_SPEC.replace("Summary:", "Summary: %(echo Consumer package)\n# shell", 1),
+        "lua": BASE_SPEC.replace("Summary:", "Summary: %{lua:print('x')}", 1),
+        "load": BASE_SPEC.replace("Summary:", "Summary: %{load:/etc/macros}", 1),
+        "expand": BASE_SPEC.replace("Summary:", "Summary: %{expand:%%{?x}}", 1),
+    }
+    _mock_brew_sonames(
+        provided={"libssl.so.3()(64bit)"},
+        required={"libssl.so.3()(64bit)"},
+    )
+    for label, content in unsafe_specs.items():
+        spec = _write_spec(tmp_path, content)
+        evidence = classify_dependency_consumption(
+            spec_path=spec,
+            dependency_component="openssl",
+            dependency_build=_build("openssl-3.2.2-1.el9", 1),
+            consumer_build=_build("consumer-1.0-1.el9", 2),
+        )
+        assert evidence.mode == LinkMode.UNKNOWN, label
+        assert "refusing in-process analysis" in evidence.reasons[0], label
+        # The refusal must happen before specfile is ever invoked: an attempt
+        # would fail on the released Summary anyway, assert via the reason.
+        assert "unparseable" not in evidence.reasons[0], label
+
+
+def test_safe_parametrized_macros_are_parsed(tmp_path):
+    """``%{?dist}`` and friends are safe to expand and must not trigger the guard."""
+    spec = _write_spec(tmp_path, BASE_SPEC)  # Release: 1%{?dist}
+    _mock_brew_sonames(
+        provided={"libssl.so.3()(64bit)"},
+        required={"libssl.so.3()(64bit)"},
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="openssl",
+        dependency_build=_build("openssl-3.2.2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+
+    assert evidence.mode == LinkMode.DYNAMIC
+
+
 def test_spec_declared_soname_fallback_without_consumer_build(tmp_path):
     """Without a consumer build, the spec's explicit Requires sonames are used."""
     spec = _write_spec(tmp_path, BASE_SPEC)

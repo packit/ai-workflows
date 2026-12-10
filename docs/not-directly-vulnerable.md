@@ -40,8 +40,12 @@ Key properties:
   that cannot pick up the fix yet. The dependency sweep lifts the wait using
   the target branch and the dependency component recorded in the postponement
   summary (the blocker's Jira components can name something else), and
-  re-triages the consumer when the blocker is closed without a fix — a
-  dropped fix can never lift the wait on its own.
+  re-triages the consumer when the blocker finished in either terminal status
+  (`Done`/`Closed`) without a fix — a dropped fix can never lift the wait on
+  its own. Triage, in turn, never re-creates that postponement: when the
+  finished blocker is still the selected dependency, it asks for a
+  replacement fix instead of restoring the wait (the verified runtime-only
+  resolution stands regardless).
 - Trigger labels (`ymir_todo`, `ymir_todo_triage`, `force_cve_triage`) do not
   override the delivery-mode decision.
 - An **explicitly requested** rebuild (the issue text asks for a rebuild of

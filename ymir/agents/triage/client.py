@@ -28,6 +28,39 @@ def triage_issue_workflow_id(issue: str) -> str:
 
 @dataclass
 class TriageIntent:
+    """Request triage of one Jira issue through Temporal ingress.
+
+    - `issue` is the Jira key used to select the issue's ingress workflow.
+    - `request_id` identifies one submission for this issue and mode. Reuse it
+      when resending the same request and choose a new one for a deliberate
+      rerun. The fetcher uses the Jira `updated` timestamp for discovery and
+      the label event ID for maintainer requests.
+    - `triggered_by` selects the admission path. Use `discovery` for automatic
+      pickup, `user` for a maintainer request, or `retry` for reprocessing.
+    - `dry_run` previews triage without writing to Jira or enqueuing downstream
+      tasks.
+    - `triage_only` publishes the triage finding without chaining downstream
+      fix work.
+    - `force_cve_triage` proceeds when a valid CVE eligibility decision would
+      otherwise defer or skip triage.
+    - `triggers` maps Jira trigger labels to their authorized changelog event
+      IDs. Ingress consumes a label only if it still matches that event. A
+      `ymir_todo` trigger also gives pod provisioning priority.
+    - `retry_label` requires the specified Jira label to still be present
+      before admitting a retry. Ingress clears it when the retry starts.
+    - `retry_comment` optionally explains the retry in Jira when ingress
+      consumes `retry_label`.
+    - `config_override` supplies per-request RHEL configuration for dry runs
+      on workers that explicitly allow test overrides.
+    - `bucket` selects standard or Sustaining Engineering processing and
+      must match the issue's Jira sustaining label.
+    - `coordination_workflow_id` identifies the package-stream coordinator
+      that requested a sibling triage.
+    - `coordination_run_id` identifies the exact batch run to notify when the
+      sibling finishes. Set both coordination IDs together on a discovery
+      request from the coordinator.
+    """
+
     issue: str
     request_id: str
     triggered_by: str
@@ -44,6 +77,7 @@ class TriageIntent:
 
     @property
     def update_id(self) -> str:
+        """Return the Temporal update ID with separate preview and publish scopes."""
         return f"{'preview' if self.dry_run else 'publish'}:{self.request_id}"
 
 

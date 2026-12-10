@@ -535,6 +535,7 @@ ymir triage RHEL-12345 --dry-run --compose-file /path/to/compose.yaml
 | `--compose-file PATH` | Path to compose.yaml for infrastructure containers (default: `compose.yaml`). |
 | `--work-dir PATH` | Directory for working files (git clones, triage results). A temporary directory is created if not specified. |
 | `--mock-jira PATH` | Path to mock Jira data directory. Sets `MOCK_JIRA=true` and configures the mock data path for the gateway container. |
+| `--rules-file PATH` | Local `AGENTS.md` used instead of the package's maintainer rules from the rules repository. See [Testing maintainer rules locally](#testing-maintainer-rules-locally). |
 
 `--dry-run` and `--force-cve-triage` override any existing `DRY_RUN` /
 `FORCE_CVE_TRIAGE` environment variables when set.
@@ -560,6 +561,23 @@ ymir triage RHEL-112546 --dry-run --mock-jira ../testing-jiras/jiras
 
 This sets `MOCK_JIRA=true` and `JIRA_MOCK_FILES_HOST` automatically for the
 mcp-gateway container. To switch back to real Jira, simply omit the flag.
+
+#### Testing maintainer rules locally
+
+To check how a package's maintainer rules affect triage before publishing them
+to `gitlab.com/redhat/centos-stream/rules/<package>`, pass the local file with
+`--rules-file`:
+
+```bash
+ymir triage RHEL-12345 --dry-run --rules-file ./AGENTS.md
+```
+
+The CLI copies the file into the work directory and sets `LOCAL_RULES_FILE` for
+the mcp-gateway container, so `get_maintainer_rules` returns the local file
+whenever an agent asks for a package's `AGENTS.md`. Shared rule sets
+(`shared-rules/...`) and any other files are still fetched from GitLab. The
+gateway logs a warning each time the local file is used. To go back to the
+published rules, omit the flag.
 
 **Monitoring:**
 - Trace viewer: http://localhost:8082/

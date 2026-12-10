@@ -629,10 +629,18 @@ async def _verify_package_built_with_fixed_dependency(
                     )
 
     # 1b. No consumer build could be inspected (no references at all, or none
-    # selectable): the spec's explicit Requires sonames carry the signal. This
-    # runs last so that a real build's RPM Requires always take precedence
-    # over possibly stale spec declarations.
-    if request.delivery == DeliveryMode.UNKNOWN and request.dependency_component and request.spec_path:
+    # selectable): the spec's explicit Requires sonames carry the signal.
+    # ``selected is None`` is what makes this true: once a build was selected,
+    # its RPM evidence (matched, absent or incompatible) is authoritative and
+    # the spec is never allowed to override what actually shipped. This runs
+    # last so that a real build's RPM Requires always take precedence over
+    # possibly stale spec declarations.
+    if (
+        selected is None
+        and request.delivery == DeliveryMode.UNKNOWN
+        and request.dependency_component
+        and request.spec_path
+    ):
         evidence = await asyncio.to_thread(
             classify_dependency_consumption,
             spec_path=request.spec_path,

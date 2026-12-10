@@ -438,6 +438,109 @@ def test_safe_parametrized_macros_are_parsed(tmp_path):
     assert evidence.mode == LinkMode.DYNAMIC
 
 
+def test_bare_match_cannot_mask_dropped_capability(tmp_path):
+    """A surviving bare soname must not hide a dropped versioned capability.
+
+    The consumer requires both the bare soname and a symbol-version
+    capability of it; the fixed build keeps the soname but drops the symbol
+    version. A nonempty intersection is not enough — the verdict must be
+    UNKNOWN so a human decides.
+    """
+    spec = _write_spec(tmp_path, BASE_SPEC)
+    _mock_brew_sonames(
+        provided_by_arch={"x86_64": {"libssl.so.3()(64bit)"}},
+        required_by_arch={"x86_64": {"libssl.so.3()(64bit)", "libssl.so.3(FOO_1.2)(64bit)"}},
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="dep",
+        dependency_build=_build("dep-2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+    assert any("no longer provides that capability" in reason for reason in evidence.reasons)
+
+
+def test_other_libraries_requirements_do_not_veto_a_match(tmp_path):
+    """A missing capability of an unrelated library must not block the verdict."""
+    spec = _write_spec(tmp_path, BASE_SPEC)
+    _mock_brew_sonames(
+        provided_by_arch={"x86_64": {"libssl.so.3()(64bit)"}},
+        required_by_arch={
+            "x86_64": {
+                "libssl.so.3()(64bit)",
+                # Required from a library the fixed dependency does not provide.
+                "libother.so.1(OTHER_2)(64bit)",
+            }
+        },
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="dep",
+        dependency_build=_build("dep-2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.DYNAMIC
+
+
+def test_spec_cannot_override_shipped_build_without_soname_requires(tmp_path):
+    """A selected build's RPMs are authoritative over spec declarations.
+
+    The consumer build requires no sonames of the dependency at all, while
+    the spec still declares a matching Requires: what shipped is a
+    (potentially stale) spec's claim to the contrary.
+    """
+    spec = _write_spec(tmp_path, BASE_SPEC)  # declares Requires: libssl.so.3()(64bit)
+    _mock_brew_sonames(
+        provided={"libssl.so.3()(64bit)"},
+        required_by_arch={},
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="openssl",
+        dependency_build=_build("openssl-3.2.2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+    assert any("selected build's RPMs require no sonames" in reason for reason in evidence.reasons)
+
+
+def test_spec_declared_dropped_capability_is_unknown(tmp_path):
+    """Spec-declared capability completeness applies without a consumer build too."""
+    spec = _write_spec(
+        tmp_path,
+        """
+        Name:           consumer
+        Version:        1.0
+        Release:        1%{?dist}
+        Summary:        Consumer package
+        License:        MIT
+        Source0:        consumer-1.0.tar.gz
+
+        Requires:       libssl.so.3()(64bit)
+        Requires:       libssl.so.3(FOO_1.2)(64bit)
+
+        %description
+        Consumer package.
+
+        %files
+        """,
+    )
+    _mock_brew_sonames(provided={"libssl.so.3()(64bit)"}, required=frozenset())
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="openssl",
+        dependency_build=_build("openssl-3.2.2-1.el9", 1),
+        consumer_build=None,
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+    assert any("no longer provides" in reason for reason in evidence.reasons)
+
+
 def test_spec_declared_soname_fallback_without_consumer_build(tmp_path):
     """Without a consumer build, the spec's explicit Requires sonames are used."""
     spec = _write_spec(tmp_path, BASE_SPEC)

@@ -3878,6 +3878,45 @@ async def test_applicability_shortcut_enrichment_is_best_effort(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+async def test_applicability_shortcut_ignores_malformed_fixed_in_build(monkeypatch, tmp_path):
+    """A malformed Fixed in Build value is treated as absent, never fatal.
+
+    Jira returns numbers or nested objects for malformed data; the comment
+    enrichment must degrade to an unnamed build rather than failing
+    validation of the terminal result before it is posted.
+    """
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    for bad_value in (12345, ["dep-2-1.el9"], {"nvr": "dep-2-1.el9"}, "   "):
+        state = await _run_applicability_step(
+            monkeypatch,
+            tmp_path,
+            triage_result=triage_result,
+            agent=agent,
+            expected_step="comment_in_jira",
+            dep_fixed_build=bad_value,
+        )
+
+        assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE, bad_value
+        data = state.triage_result.data
+        assert isinstance(data, NotDirectlyVulnerableData)
+        assert data.dependency_nevr is None, bad_value
+        assert "RHEL-DEP" in state.triage_result.format_for_comment()
+
+
+@pytest.mark.asyncio
 async def test_applicability_dynamic_dependency_with_requested_rebuild_clarifies(monkeypatch, tmp_path):
     """An explicitly requested rebuild is confirmed by a human, never silently closed."""
     agent = _fake_applicability_agent(_applicability_response_json())

@@ -458,6 +458,9 @@ You must decide between one of the following actions. Follow these guidelines to
        Set blocker_references to a JSON array containing the dependency issue key, e.g. ["RHEL-67890"].
        Also set package, fix_version, cve_id, dependency_issue, and dependency_component
        (same values as you would for a rebuild resolution).
+       Set rebuild_requested the same way as for the rebuild resolution (step 3.1): true
+       ONLY when the issue text explicitly requests this rebuild — an explicitly requested
+       rebuild must never be closed without asking the requester, even while postponed.
    * **Fallback — no matching CVE tracker found**: If no dependency CVE tracker
      exists for this version stream, search for a rebase/update ticket on the
      dependency component that may include the CVE fix (e.g. a golang rebase
@@ -473,6 +476,9 @@ You must decide between one of the following actions. Follow these guidelines to
      from a different version stream.
      When returning clarification-needed for a rebuild CVE, also set package,
      cve_id, fix_version and dependency_component in the data.
+     Set rebuild_requested the same way as for the rebuild resolution (step 3.1):
+     true ONLY when the issue text explicitly requests this rebuild — an explicitly
+     requested rebuild must never be closed without asking the requester.
    3.3. You must provide a clear justification explaining why a rebuild is needed
         and how it addresses the issue.
    3.4. If rebuild: set Jira fields as per the instructions below.

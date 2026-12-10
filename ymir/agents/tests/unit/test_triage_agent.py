@@ -3962,6 +3962,75 @@ async def test_applicability_dynamic_postponed_dependency_resolves_immediately(m
 
 
 @pytest.mark.asyncio
+async def test_applicability_dynamic_postponed_with_requested_rebuild_clarifies(monkeypatch, tmp_path):
+    """An explicit rebuild request carried by a postponement is confirmed, not closed."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.POSTPONED_DEPENDENCY,
+            data=PostponedData(
+                summary="Rebuild of pkg waiting for dep to ship",
+                pending_issues=["RHEL-DEP"],
+                jira_issue=jira_issue,
+                blocker_references=["RHEL-DEP"],
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+                rebuild_requested=True,
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
+    assert "explicitly requests a rebuild" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_clarification_with_requested_rebuild_clarifies(monkeypatch, tmp_path):
+    """An explicit rebuild request carried by a clarification is confirmed, not closed."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.CLARIFICATION_NEEDED,
+            data=ClarificationNeededData(
+                findings="The dependency tracker could not be verified.",
+                additional_info_needed="Confirm the dependency issue key.",
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_component="dep",
+                rebuild_requested=True,
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
+    # The clarification was rewritten to ask about the rebuild request.
+    assert "explicitly requests a rebuild" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
 async def test_applicability_failure_keeps_rebuild_path(monkeypatch, tmp_path):
     """Without an applicability verdict the resolution is not converted."""
     agent = _failing_applicability_agent()

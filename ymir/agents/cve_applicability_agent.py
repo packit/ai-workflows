@@ -79,7 +79,8 @@ def build_applicability_prompt(
             '1. delivery="runtime_shared_library" if the vulnerability is in a shared library\n'
             "   the package loads at runtime (ELF DT_NEEDED / RPM Requires: lib<dep>.so.N),\n"
             "   and the vulnerable code is NOT in installed headers, inline functions, or\n"
-            "   templates compiled into the package.\n"
+            "   templates compiled into the package. List the linked sonames you observed\n"
+            '   (e.g. readelf -d, RPM Requires) in "linked_sonames".\n'
             '2. delivery="compiled_in" if the package statically links, vendors, or compiles\n'
             "   the dependency's source into its own artifacts.\n"
             '3. delivery="bundled_prebuilt" if the package re-ships a pre-built artifact.\n'
@@ -180,7 +181,10 @@ def build_applicability_prompt(
            "header_or_abi_exposure" (True only when the fix touches
            installed headers/inline/generated code or changes the
            soname/ABI). Provide "delivery_evidence" citing the
-           source/build evidence for that classification.
+           source/build evidence for that classification, and when
+           the delivery is runtime_shared_library, list the linked
+           sonames you observed (ELF DT_NEEDED / RPM Requires) in
+           "linked_sonames".
 
         Classify using Red Hat justification categories:
         - "Component not Present" — the affected component/subcomponent

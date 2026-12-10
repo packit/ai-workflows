@@ -4072,6 +4072,8 @@ async def _run_rebuild_verification_step(
     buildroot_in_buildroot=True,
     rebuild_requested=False,
     clone_error=None,
+    failed_clone_branches=None,
+    target_branch="rhel-9.8",
 ):
     """Drive the nested verify_rebuild_buildroot handler through run_workflow."""
 
@@ -4081,8 +4083,11 @@ async def _run_rebuild_verification_step(
 
     async def details(*args, **kwargs):
         if args and args[0] == "clone_repository":
+            captured.setdefault("clone_branches", []).append(kwargs.get("branch"))
             if clone_error is not None:
                 raise clone_error
+            if failed_clone_branches and kwargs.get("branch") in failed_clone_branches:
+                raise ToolError(f"clone failed: branch {kwargs.get('branch')} not found")
             # Simulate the gateway-side clone: materialize a minimal spec into
             # the clone path and record the repository/branch asked for.
             clone_path = Path(kwargs["clone_path"])
@@ -4092,7 +4097,6 @@ async def _run_rebuild_verification_step(
                 "%description\ns\n\n%files\n"
             )
             captured["clone_repository"] = kwargs["repository"]
-            captured["clone_branch"] = kwargs.get("branch")
             return None
         return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build}}
 
@@ -4107,7 +4111,7 @@ async def _run_rebuild_verification_step(
 
     async def run_verification(workflow, state):
         state.raw_downstream_component = None
-        state.target_branch = "rhel-9.8"
+        state.target_branch = target_branch
         state.applicability_delivery = applicability_delivery
         state.applicability_header_exposure = applicability_header_exposure
         state.applicability_delivery_evidence = applicability_delivery_evidence
@@ -4175,7 +4179,7 @@ async def test_rebuild_verification_dynamic_verdict_resolves_not_directly_vulner
     assert captured["spec_path"] is not None
     assert captured["spec_path"].name == "pkg.spec"
     assert "rpms/pkg" in captured["clone_repository"]
-    assert captured["clone_branch"] == "rhel-9.8"
+    assert captured["clone_branches"] == ["rhel-9.8"]
     # The tri-state header exposure from the state reaches the verifier.
     assert captured["applicability_header_exposure"] is False
     assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
@@ -4191,9 +4195,128 @@ async def test_rebuild_verification_dynamic_verdict_resolves_not_directly_vulner
 
 
 @pytest.mark.asyncio
+async def test_spec_clone_pending_zstream_falls_back_to_centos_stream(monkeypatch, tmp_path):
+    """A missing current-stream branch falls back to the CentOS Stream spec."""
+
+    async def not_older(*_args):
+        return False
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", not_older)
+
+    def verdict(request):
+        assert request.spec_path is not None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # The pending z-stream branch falls back to current CentOS Stream packaging.
+    assert captured["clone_branches"] == ["rhel-9.8", "c9s"]
+    assert "rpms/pkg" in captured["clone_repository"]
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_older_zstream_uses_historical_base_commit(monkeypatch, tmp_path):
+    """An old z-stream never analyzes today's Stream spec.
+
+    The historical base commit comes from the latest candidate build, the
+    same rule the applicability path uses when the target branch is missing.
+    """
+    import os
+    import subprocess
+
+    async def older(*_args):
+        return True
+
+    async def fake_latest_candidate(package, branch):
+        # Build the "repository" the clone mock will leave in place: a real
+        # git repo whose HEAD is the historical base the helper must check out.
+        repo_dir = Path(os.environ["GIT_REPO_BASEPATH"]) / "applicability" / "RHEL-REBUILD" / "pkg-spec-clone"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        (repo_dir / "pkg.spec").write_text(
+            "Name: pkg\nVersion: 1.0\nRelease: 1%{?dist}\nSummary: s\nLicense: MIT\n\n"
+            "%description\ns\n\n%files\n"
+        )
+        for cmd in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.email", "test@example.com"],
+            ["git", "config", "user.name", "Test"],
+            ["git", "add", "pkg.spec"],
+            ["git", "commit", "-q", "-m", "spec"],
+        ):
+            subprocess.run(cmd, cwd=repo_dir, check=True)
+        sha = (
+            subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True)
+            .stdout.decode()
+            .strip()
+        )
+        return None, sha
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", older)
+    monkeypatch.setattr(t_agent, "get_latest_candidate_build", fake_latest_candidate)
+
+    def verdict(request):
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # Target branch missing + older z-stream: all refs fetched (no branch),
+    # never the current c9s packaging, and the base commit was checked out.
+    assert captured["clone_branches"] == ["rhel-9.8", None]
+    assert captured["spec_path"] is not None
+    assert captured["spec_path"].name == "pkg.spec"
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_older_zstream_without_base_commit_degrades(monkeypatch, tmp_path):
+    """Without a resolvable historical base the linkage stays unverified."""
+
+    async def older(*_args):
+        return True
+
+    async def fake_latest_candidate(_package, _branch):
+        return None, None
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", older)
+    monkeypatch.setattr(t_agent, "get_latest_candidate_build", fake_latest_candidate)
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # The target branch failed and no Stream branch may be tried: only one
+    # clone attempt for an older z-stream without a historical base.
+    assert captured["clone_branches"] == ["rhel-9.8"]
+
+
+@pytest.mark.asyncio
 async def test_rebuild_verification_spec_clone_failure_degrades(monkeypatch, tmp_path):
     """A failed dist-git clone keeps the normal rebuild verification path."""
     from beeai_framework.tools import ToolError
+
+    async def not_older(*_args):
+        return False
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", not_older)
 
     def verdict(request):
         assert request.spec_path is None

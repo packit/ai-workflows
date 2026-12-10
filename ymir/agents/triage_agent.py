@@ -80,6 +80,7 @@ from ymir.common.constants import (
     YMIR_COMMENT_MARKER,
     JiraLabels,
     RedisQueues,
+    resolved_blocker_key,
 )
 from ymir.common.cve import extract_cve_ids
 from ymir.common.delayed_queue import promote_due_tasks, schedule_task
@@ -134,7 +135,6 @@ from ymir.common.version_utils import (
     parse_rhel_version,
     parse_zstream_branch_name,
 )
-from ymir.sweep.comment_parser import resolved_blocker_key
 from ymir.tools.privileged.utils import APPLICABILITY_DIR
 from ymir.tools.unprivileged.commands import RunShellCommandTool
 

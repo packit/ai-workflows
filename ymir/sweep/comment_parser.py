@@ -13,14 +13,16 @@ import os
 import re
 from dataclasses import dataclass
 
-from ymir.common.constants import YMIR_COMMENT_MARKER
+from ymir.common.constants import PENDING_ISSUE_KEY_RE, YMIR_COMMENT_MARKER
 from ymir.common.models import FullIssue
 
 # Derived from the shared marker template
 _YMIR_TRIAGE_AGENT_COMMENT_MARKER = YMIR_COMMENT_MARKER.substitute(AGENT_TYPE="Triage")
 
 _BLOCKER_RE = re.compile(r"^\*Blockers?\*:\s*(.+)$", re.MULTILINE)
-_PENDING_ISSUE_RE = re.compile(r"^\* ([A-Z]+-\d+)$", re.MULTILINE)
+# Derived from the shared key shape so the bullet line and the resolver's
+# notion of a surviving pending entry cannot drift apart.
+_PENDING_ISSUE_RE = re.compile(rf"^\* ({PENDING_ISSUE_KEY_RE.pattern})$", re.MULTILINE)
 _SUMMARY_RE = re.compile(r"^\*Summary\*:\s*(.+)$", re.MULTILINE)
 
 
@@ -32,40 +34,6 @@ class CommentData:
     pending_issues: list[str]
     summary: str | None
     comment_id: str
-
-
-def resolved_blocker_key(
-    blocker_references: list[str] | None, pending_issues: list[str] | None
-) -> str | None:
-    """Return the blocker key a sweep resolves from freshly-published fields.
-
-    Faithful to the round-trip the published comment goes through (see
-    ``parse_ymir_comment``): blocker references are rendered on one
-    ``*Blockers*`` line and re-split with surrounding whitespace stripped,
-    and the FIRST one is what the sweep acts on — even malformed (it then
-    reports an error instead of looking further). Pending issues are
-    rendered as bullet lines, and only entries that form an exact Jira key
-    survive the bullet regex — padded or malformed entries never reach a
-    sweep, so they must never decide the guard here either.
-
-    Blank blocker entries parse out of comma-split Blockers lines that start
-    with (or contain only) separators, e.g. ``*Blockers*: ,RHEL-123``. The
-    pre-sweep fallback treated them as absent (a falsy key fell through to
-    the pending issues), so they must never decide here either: the first
-    NONEMPTY stripped entry wins; a nonempty malformed one still does (the
-    sweep then reports an error instead of looking further).
-
-    Used by the sweeps (whose inputs come from ``parse_ymir_comment``) and
-    by the triage agent's dropped-dependency-fix guard (whose inputs are the
-    raw model fields), so both sides always resolve the same tracker.
-    """
-    for entry in blocker_references or []:
-        if entry.strip():
-            return entry.strip()
-    for entry in pending_issues or []:
-        if _PENDING_ISSUE_RE.fullmatch(f"* {entry}"):
-            return entry
-    return None
 
 
 def parse_ymir_comment(issue: FullIssue) -> CommentData | None:

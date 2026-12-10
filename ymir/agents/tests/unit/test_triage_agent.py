@@ -4074,6 +4074,7 @@ async def _run_rebuild_verification_step(
     clone_error=None,
     failed_clone_branches=None,
     target_branch="rhel-9.8",
+    target_branch_exists=None,
 ):
     """Drive the nested verify_rebuild_buildroot handler through run_workflow."""
 
@@ -4112,6 +4113,7 @@ async def _run_rebuild_verification_step(
     async def run_verification(workflow, state):
         state.raw_downstream_component = None
         state.target_branch = target_branch
+        state.target_branch_exists = target_branch_exists
         state.applicability_delivery = applicability_delivery
         state.applicability_header_exposure = applicability_header_exposure
         state.applicability_delivery_evidence = applicability_delivery_evidence
@@ -4213,6 +4215,7 @@ async def test_spec_clone_pending_zstream_falls_back_to_centos_stream(monkeypatc
         verdict=verdict,
         buildroot_in_buildroot=True,
         failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=False,
     )
     assert state.triage_result.resolution == Resolution.REBUILD
     # The pending z-stream branch falls back to current CentOS Stream packaging.
@@ -4269,6 +4272,7 @@ async def test_spec_clone_older_zstream_uses_historical_base_commit(monkeypatch,
         verdict=verdict,
         buildroot_in_buildroot=True,
         failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=False,
     )
     assert state.triage_result.resolution == Resolution.REBUILD
     # Target branch missing + older z-stream: all refs fetched (no branch),
@@ -4301,6 +4305,7 @@ async def test_spec_clone_older_zstream_without_base_commit_degrades(monkeypatch
         verdict=verdict,
         buildroot_in_buildroot=True,
         failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=False,
     )
     assert state.triage_result.resolution == Resolution.REBUILD
     # The target branch failed and no Stream branch may be tried: only one
@@ -4331,6 +4336,58 @@ async def test_rebuild_verification_spec_clone_failure_degrades(monkeypatch, tmp
     )
     assert state.triage_result.resolution == Resolution.REBUILD
     assert captured["next_step"] in ("consolidate_rebuild_siblings", "comment_in_jira")
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_fetch_error_on_existing_branch_never_substitutes(monkeypatch, tmp_path):
+    """A transient fetch failure must not substitute a different tree's spec.
+
+    The clone tool can fail during fetch or checkout on an existing branch;
+    treating that as absence would let a substitute spec's missing
+    static/vendored markers drive a terminal no-rebuild decision for a tree
+    that was never analyzed.
+    """
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=True,
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # Exactly one attempt: neither the historical base nor the CentOS Stream
+    # fallback may run while the branch is known to exist.
+    assert captured["clone_branches"] == ["rhel-9.8"]
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_unknown_branch_existence_does_not_substitute(monkeypatch, tmp_path):
+    """Without a confirmed absence no substitute spec is used either."""
+
+    async def failing_record(_state, _package, _tools):
+        raise RuntimeError("branch lookup unavailable")
+
+    monkeypatch.setattr(t_agent, "_record_target_branch_existence", failing_record)
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert captured["clone_branches"] == ["rhel-9.8"]
 
 
 @pytest.mark.asyncio

@@ -507,13 +507,28 @@ async def _clone_spec_for_link_mode(state: "TriageState", package: str, availabl
             f"Could not clone dist-git branch {state.target_branch} of {package} for spec analysis: {e}"
         )
 
-    # The target branch does not exist (yet). Choose the closest spec the
-    # same way the applicability path chooses its source: a pending current
-    # z-stream branch uses CentOS Stream packaging, but an OLDER z-stream
-    # must not — today's Stream spec can differ enough from the historical
-    # base to wrongly rule out static or vendored use in the old target.
-    # Resolve that historical base from the latest candidate build and keep
-    # the linkage unverified when it cannot be read.
+    # A failed clone is NOT evidence the branch is missing: the tool can fail
+    # during initialization, fetch or checkout on a perfectly existing
+    # branch. Only a CONFIRMED absence — the same branch-existence lookup the
+    # applicability flow uses — justifies substituting another tree's spec;
+    # a transient fetch error must never drive terminal decisions from a
+    # different tree's packaging. When existence cannot be confirmed (or the
+    # lookup itself fails), keep the linkage unverified.
+    if state.target_branch_exists is None:
+        try:
+            await _record_target_branch_existence(state, package, available_tools)
+        except Exception as e:
+            logger.warning(f"Could not check whether branch {state.target_branch} exists: {e}")
+    if state.target_branch_exists is not False:
+        return None
+
+    # The branch is confirmed missing. Choose the closest spec the same way
+    # the applicability path chooses its source: a pending current z-stream
+    # branch uses CentOS Stream packaging, but an OLDER z-stream must not —
+    # today's Stream spec can differ enough from the historical base to
+    # wrongly rule out static or vendored use in the old target. Resolve that
+    # historical base from the latest candidate build and keep the linkage
+    # unverified when it cannot be read.
     parsed = parse_rhel_version(state.target_branch)
     if not parsed:
         return None

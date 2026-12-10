@@ -4846,6 +4846,118 @@ async def test_finished_blocker_never_recreates_the_postponement(monkeypatch, tm
     assert "replacement" in data.additional_info_needed
 
 
+async def _run_postponed_comment_step(
+    monkeypatch,
+    tmp_path,
+    *,
+    dep_status="In Progress",
+    fixed_in_build=None,
+    dep_lookup_error=None,
+    dependency_drop_checked=False,
+):
+    """Drive the nested comment_in_jira handler with a direct postponement.
+
+    dry_run is on so the step stops right after the guard and the formatted
+    comment, without performing Jira writes.
+    """
+
+    captured = {"dep_fetches": 0}
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    async def details(name, **kwargs):
+        assert name == "get_jira_details"
+        captured["dep_fetches"] += 1
+        if dep_lookup_error is not None:
+            raise dep_lookup_error
+        return {
+            "fields": {
+                "status": {"name": dep_status},
+                FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build,
+            }
+        }
+
+    async def run_comment(workflow, state):
+        state.dependency_drop_checked = dependency_drop_checked
+        state.triage_result = TriageOutputSchema(
+            resolution=Resolution.POSTPONED_DEPENDENCY,
+            data=PostponedData(
+                summary="Rebuild of pkg waiting for dep to land in rhel-9.8 buildroot",
+                pending_issues=["RHEL-DEP"],
+                jira_issue=state.jira_issue,
+                blocker_references=["RHEL-DEP"],
+                package="pkg",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+        next_step = await workflow.steps["comment_in_jira"].handler(state)
+        captured["next_step"] = next_step
+        return flexmock(state=state)
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_comment)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-REBUILD", True, lambda *_: flexmock())
+    return state, captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["Done", "Closed"])
+async def test_direct_postponement_on_dropped_fix_is_converted(monkeypatch, tmp_path, terminal_status):
+    """A model-emitted postponement on a dropped fix never restores the wait.
+
+    The rebuild verifier checks its own results, but the triage model can
+    return postponed_dependency directly for the same finished blocker. The
+    sweep would requeue the ticket on that blocker forever, so the comment
+    step applies the same terminal check before publishing.
+    """
+    state, _captured = await _run_postponed_comment_step(monkeypatch, tmp_path, dep_status=terminal_status)
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert not isinstance(data, PostponedData)
+    assert f"finished ({terminal_status}) without ever getting a Fixed in Build" in data.findings
+    assert "replacement" in data.additional_info_needed
+    assert state.dependency_drop_checked is True
+
+
+@pytest.mark.asyncio
+async def test_direct_postponement_on_pending_dependency_is_published(monkeypatch, tmp_path):
+    """A dependency still working on the fix keeps its postponement."""
+    state, _captured = await _run_postponed_comment_step(monkeypatch, tmp_path, dep_status="In Progress")
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    assert isinstance(state.triage_result.data, PostponedData)
+
+
+@pytest.mark.asyncio
+async def test_direct_postponement_with_failing_status_lookup_is_kept(monkeypatch, tmp_path):
+    """A Jira outage does not block the postponement; the sweep retries."""
+    from beeai_framework.tools import ToolError
+
+    state, _captured = await _run_postponed_comment_step(
+        monkeypatch, tmp_path, dep_lookup_error=ToolError("jira unavailable")
+    )
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+
+
+@pytest.mark.asyncio
+async def test_verifier_checked_postponements_skip_the_second_lookup(monkeypatch, tmp_path):
+    """The verifier already fetched and checked these blockers."""
+    state, captured = await _run_postponed_comment_step(monkeypatch, tmp_path, dependency_drop_checked=True)
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    assert captured["dep_fetches"] == 0
+
+
 @pytest.mark.asyncio
 async def test_dynamic_consumer_resolves_without_fixed_build(monkeypatch, tmp_path):
     """A confirmed runtime-shared-library consumer needs no dependency build."""

@@ -13,7 +13,11 @@ exposure to the vulnerability is a **dynamically linked dependency** `D`
 
 The Jira comment recommends **"Won't Do / Not a `<PACKAGE>` vulnerability"**
 and names the dependency component that actually carries the fix (plus its
-issue key and fixed build, when known, and the linked sonames).
+issue key and fixed build, when known, and the linked sonames). The fixed
+build is looked up for the comment only when the dependency issue carries no
+security level — the comment audience is every Red Hat employee while the
+lookup runs with the service account — and soname entries that cannot
+display as a literal library name (line breaks, Jira markup) are discarded.
 
 ## When it applies
 
@@ -33,7 +37,11 @@ Key properties:
   affected** (compiled-in) and blocked on the dependency's fixed build; when
   the delivery mode cannot be confirmed as `runtime_shared_library`, a
   dependency without a fixed build postpones rather than queueing a rebuild
-  that cannot pick up the fix yet.
+  that cannot pick up the fix yet. The dependency sweep lifts the wait using
+  the target branch and the dependency component recorded in the postponement
+  summary (the blocker's Jira components can name something else), and
+  re-triages the consumer when the blocker is closed without a fix — a
+  dropped fix can never lift the wait on its own.
 - Trigger labels (`ymir_todo`, `ymir_todo_triage`, `force_cve_triage`) do not
   override the delivery-mode decision.
 - An **explicitly requested** rebuild (the issue text asks for a rebuild of

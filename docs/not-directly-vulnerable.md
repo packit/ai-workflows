@@ -71,7 +71,11 @@ workflow sets it from two layers:
    use: the historical base commit of the latest candidate build for an older
    z-stream, or the CentOS Stream branch for a pending current one; if the
    older stream's base cannot be resolved, the linkage stays unverified
-   rather than substituting today's Stream packaging.
+   rather than substituting today's Stream packaging. A *failed* clone never
+   substitutes either: both stand-ins require the branch's absence to be
+   confirmed (the same branch-existence lookup the applicability path uses),
+   because a transient fetch error on an existing branch would otherwise
+   drive terminal decisions from a different tree's packaging.
    Its spec-only fallback (no consumer build to inspect) closes the ticket
    **only** when the applicability agent explicitly assessed the header/ABI
    exposure as absent; without that assessment the linkage evidence goes to
@@ -98,11 +102,14 @@ decide, and the spec is never consulted to override what actually shipped.
   A requirement that targets a library the fixed dependency provides must be
   satisfied in full — a surviving bare `libfoo.so.1` cannot mask a dropped
   `libfoo.so.1(FOO_1.2)` — on every architecture and for spec-declared
-  requires alike. The remaining undetectable case is a consumer that
-  requires *only* the bare soname against a library that keeps its soname
-  while dropping individual symbol versions: detecting that requires ELF
-  symbol inspection, which the name-level RPM metadata used here cannot
-  express.
+  requires alike. A library removed *entirely* by the update is attributed
+  through its naming pattern (a component Foo ships libraries whose stems
+  start with `libfoo`) so a dropped sibling library cannot ride along a
+  surviving match. Two residuals remain: consumers requiring only the bare
+  soname against a library that keeps the soname while dropping individual
+  symbol versions, and components whose library names bear no relation to
+  them (openssl's `libssl`/`libcrypto`) — both would need ELF symbol/SONAME
+  ownership data the name-level RPM metadata used here cannot express.
 - When the applicability agent produced no verdict at all, the deterministic
   fallback cannot assess header/inline-code exposure; it relies on the
   package's explicit `Requires:` sonames, which imply runtime-only

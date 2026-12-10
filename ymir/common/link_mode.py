@@ -27,7 +27,19 @@ from ymir.common.brew import BrewBuild
 from ymir.common.constants import BREWHUB_URL
 from ymir.common.models import DeliveryMode
 
-_SONAME_RE = re.compile(r"^lib[\w.+-]+\.so(\.\d+)*(?:\(\)\(64bit\))?$")
+# A shared-library soname dependency, optionally carrying a symbol-version
+# capability ("libfoo.so.1(FOO_1.2)(64bit)") and/or the 64bit qualifier.
+# Versioned capabilities are retained and matched against the dependency's
+# provides exactly: if the fixed library drops a symbol version the consumer
+# requires, the capability no longer matches and no dynamic verdict is
+# returned. The undetectable residue — a consumer with only bare soname
+# requires against a library that keeps its soname but drops symbols — is
+# documented in docs/not-directly-vulnerable.md (Limitations).
+_SONAME_RE = re.compile(
+    r"^lib[\w.+-]+\.so(\.\d+)*"
+    r"(\((?P<capability>[\w.+-]*)\))?"
+    r"(\(64bit\))?$"
+)
 _VENDOR_TARBALL_RE = re.compile(r"vendor.*\.(tar|tgz|tar\.(gz|xz|bz2))$", re.IGNORECASE)
 
 _BREW_LOOKUP_TIMEOUT_SECONDS = 10
@@ -132,49 +144,81 @@ def _koji_session() -> koji.ClientSession:
 
 
 @lru_cache(maxsize=128)
-def _cached_build_dep_names(build_id: int, dep_type: int) -> frozenset[str]:
-    """Fetch dependency names for one build, memoized by build ID.
+def _cached_build_dep_names_by_arch(build_id: int, dep_type: int) -> dict[str, frozenset[str]]:
+    """Fetch dependency names per RPM architecture for one build.
 
     Brew builds are immutable, so caching by build ID is safe forever; a
     verification run may inspect the same fixed dependency build more than
     once (spec-only pass and selected-build pass), and large builds issue
     one ``getRPMDeps`` call per RPM. Failed lookups raise and are not
     cached, so transient errors are retried on the next attempt.
+
+    The architecture is kept with each set of names: a soname required on
+    one architecture is only satisfied by the dependency's RPMs for the
+    same architecture, so the classifier must not intersect them
+    package-wide.
     """
     session = _koji_session()
-    names: set[str] = set()
+    names_by_arch: dict[str, set[str]] = {}
     for rpm in session.listRPMs(buildID=build_id) or []:
         rpm_id = rpm.get("id")
-        if rpm_id is None:
-            continue
+        arch = rpm.get("arch")
+        if rpm_id is None or not isinstance(arch, str) or arch in ("src", "noarch"):
+            continue  # sources and architecture-independent RPMs carry no linkage
         for dep in session.getRPMDeps(rpm_id, depType=dep_type) or []:
             # Each dep: {'name': ..., 'version': ..., 'flags': ..., 'type': ...}
             name = dep.get("name") if isinstance(dep, dict) else None
             if isinstance(name, str):
-                names.add(name)
-    return frozenset(names)
+                names_by_arch.setdefault(arch, set()).add(name)
+    return {arch: frozenset(names) for arch, names in names_by_arch.items()}
 
 
-def _build_dep_names(build: BrewBuild | None, dep_type: int) -> frozenset[str]:
-    """Return dependency names of one type from a build's binary RPMs.
+def _build_dep_names_by_arch(build: BrewBuild | None, dep_type: int) -> dict[str, frozenset[str]]:
+    """Return per-architecture dependency names from a build's binary RPMs.
 
     ``getRPM`` does not expose dependencies; ``getRPMDeps`` does. Use
     ``dep_type=koji.DEP_REQUIRE`` for requires and ``koji.DEP_PROVIDE`` for
     provides.
     """
     if build is None or build.build_id is None:
-        return frozenset()
-    return _cached_build_dep_names(build.build_id, dep_type)
+        return {}
+    return _cached_build_dep_names_by_arch(build.build_id, dep_type)
+
+
+def _keep_sonames(names: frozenset[str]) -> frozenset[str]:
+    return frozenset(name for name in names if _SONAME_RE.match(name))
+
+
+def _sonames_by_arch(build: BrewBuild | None, dep_type: int) -> dict[str, frozenset[str]]:
+    names_by_arch = _build_dep_names_by_arch(build, dep_type)
+    result: dict[str, frozenset[str]] = {}
+    for arch, names in names_by_arch.items():
+        kept = _keep_sonames(names)
+        if kept:
+            result[arch] = kept
+    return result
+
+
+def get_build_required_sonames_by_arch(build: BrewBuild | None) -> dict[str, frozenset[str]]:
+    """Auto-generated shared-library Requires of a build's RPMs, per architecture."""
+    return _sonames_by_arch(build, koji.DEP_REQUIRE)
+
+
+def get_build_provided_sonames_by_arch(build: BrewBuild) -> dict[str, frozenset[str]]:
+    """Shared-library sonames provided by a build's RPMs, per architecture."""
+    return _sonames_by_arch(build, koji.DEP_PROVIDE)
 
 
 def get_build_required_sonames(build: BrewBuild | None) -> frozenset[str]:
-    """Auto-generated shared-library Requires of a build's binary RPMs."""
-    return frozenset(name for name in _build_dep_names(build, koji.DEP_REQUIRE) if _SONAME_RE.match(name))
+    """Auto-generated shared-library Requires of a build's binary RPMs (all architectures)."""
+    per_arch = get_build_required_sonames_by_arch(build)
+    return frozenset().union(*per_arch.values()) if per_arch else frozenset()
 
 
 def get_build_provided_sonames(build: BrewBuild) -> frozenset[str]:
-    """Shared-library sonames provided by a build's binary RPMs."""
-    return frozenset(name for name in _build_dep_names(build, koji.DEP_PROVIDE) if _SONAME_RE.match(name))
+    """Shared-library sonames provided by a build's binary RPMs (all architectures)."""
+    per_arch = get_build_provided_sonames_by_arch(build)
+    return frozenset().union(*per_arch.values()) if per_arch else frozenset()
 
 
 def classify_dependency_consumption(
@@ -208,18 +252,44 @@ def classify_dependency_consumption(
             reasons=("spec unavailable or unparseable; compiled-in use cannot be ruled out",),
         )
 
-    provided = get_build_provided_sonames(dependency_build)
+    provided_by_arch = get_build_provided_sonames_by_arch(dependency_build)
+    provided = frozenset().union(*provided_by_arch.values()) if provided_by_arch else frozenset()
 
-    # Preferred: the built consumer's auto-generated Requires sonames.
-    required = get_build_required_sonames(consumer_build)
-    # Fallback when there is no consumer build yet: spec-declared Requires sonames.
-    if not required:
-        required = signals.declared_sonames
+    # Preferred: the built consumer's auto-generated Requires sonames,
+    # matched per architecture. A package-wide intersection would let one
+    # architecture's match mask an architecture whose dependency RPMs do
+    # not ship (or that compiles the dependency in): a dynamic verdict
+    # requires a match on EVERY architecture with soname Requires.
+    required_by_arch = get_build_required_sonames_by_arch(consumer_build) if consumer_build else {}
+    if required_by_arch:
+        linked: set[str] = set()
+        for arch in sorted(required_by_arch):
+            match = provided_by_arch.get(arch, frozenset()) & required_by_arch[arch]
+            if not match:
+                reasons.append(
+                    f"consumer requires sonames on {arch} that the fixed dependency does not provide there"
+                )
+                return LinkModeEvidence(LinkMode.UNKNOWN, reasons=tuple(reasons))
+            linked |= match
+        reasons.append(
+            f"consumer requires sonames provided by the fixed dependency on all "
+            f"architectures ({', '.join(sorted(required_by_arch))}): {', '.join(sorted(linked))}"
+        )
+        return LinkModeEvidence(
+            LinkMode.DYNAMIC, dynamic_sonames=tuple(sorted(linked)), reasons=tuple(reasons)
+        )
 
-    linked = tuple(sorted(provided & required))
-    if linked:
-        reasons.append(f"consumer requires sonames provided by the fixed dependency: {', '.join(linked)}")
-        return LinkModeEvidence(LinkMode.DYNAMIC, dynamic_sonames=linked, reasons=tuple(reasons))
+    # Fallback when there is no consumer build yet (or it has no soname
+    # Requires): spec-declared Requires sonames, matched package-wide —
+    # spec declarations carry no architecture information.
+    required = signals.declared_sonames
+
+    linked_package_wide = tuple(sorted(provided & required))
+    if linked_package_wide:
+        reasons.append(
+            f"consumer requires sonames provided by the fixed dependency: {', '.join(linked_package_wide)}"
+        )
+        return LinkModeEvidence(LinkMode.DYNAMIC, dynamic_sonames=linked_package_wide, reasons=tuple(reasons))
 
     if signals.devel_buildreq and not provided:
         # devel-only dependency with no runtime shared library: likely compiled in

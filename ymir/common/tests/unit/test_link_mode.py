@@ -22,9 +22,9 @@ from ymir.common.models import DeliveryMode
 @pytest.fixture(autouse=True)
 def _clear_dep_name_cache():
     """Brew dependency lookups are memoized by build ID; keep tests isolated."""
-    link_mode._cached_build_dep_names.cache_clear()
+    link_mode._cached_build_dep_names_by_arch.cache_clear()
     yield
-    link_mode._cached_build_dep_names.cache_clear()
+    link_mode._cached_build_dep_names_by_arch.cache_clear()
 
 
 def _build(nvr: str, build_id: int) -> BrewBuild:
@@ -46,9 +46,22 @@ def _write_spec(tmp_path, content: str):
     return spec
 
 
-def _mock_brew_sonames(provided=frozenset(), required=frozenset()):
-    flexmock(link_mode).should_receive("get_build_provided_sonames").and_return(frozenset(provided))
-    flexmock(link_mode).should_receive("get_build_required_sonames").and_return(frozenset(required))
+def _mock_brew_sonames(
+    provided=frozenset(), required=frozenset(), provided_by_arch=None, required_by_arch=None
+):
+    """Mock Brew soname lookups for the classifier.
+
+    ``provided``/``required`` are distributed onto the x86_64 architecture;
+    pass the ``*_by_arch`` dicts explicitly for multi-arch scenarios.
+    """
+    provided_map = provided_by_arch if provided_by_arch is not None else {"x86_64": frozenset(provided)}
+    required_map = required_by_arch if required_by_arch is not None else {"x86_64": frozenset(required)}
+    flexmock(link_mode).should_receive("get_build_provided_sonames_by_arch").and_return(
+        {arch: frozenset(names) for arch, names in provided_map.items()}
+    )
+    flexmock(link_mode).should_receive("get_build_required_sonames_by_arch").and_return(
+        {arch: frozenset(names) for arch, names in required_map.items()}
+    )
 
 
 BASE_SPEC = """
@@ -285,13 +298,98 @@ def test_dynamic_soname_intersection(tmp_path):
     assert any("libssl.so.3" in reason for reason in evidence.reasons)
 
 
+def test_partial_arch_coverage_is_unknown(tmp_path):
+    """One architecture's soname match must not mask another's missing provider.
+
+    If the dependency build does not ship RPMs for an architecture on which
+    the consumer requires its soname, the dynamic verdict would leave that
+    architecture unfixed — the package-wide verdict must be UNKNOWN so a
+    human decides.
+    """
+    spec = _write_spec(tmp_path, BASE_SPEC)
+    _mock_brew_sonames(
+        provided_by_arch={"x86_64": {"libssl.so.3()(64bit)"}},
+        required_by_arch={
+            "x86_64": {"libssl.so.3()(64bit)"},
+            "s390x": {"libssl.so.3()(64bit)"},
+        },
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="openssl",
+        dependency_build=_build("openssl-3.2.2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+
+    assert evidence.mode == LinkMode.UNKNOWN
+    assert any("s390x" in reason for reason in evidence.reasons)
+
+
+def test_full_arch_coverage_is_dynamic(tmp_path):
+    """A soname match for every consumer architecture yields a package-wide dynamic verdict."""
+    spec = _write_spec(tmp_path, BASE_SPEC)
+    _mock_brew_sonames(
+        provided_by_arch={
+            "x86_64": {"libssl.so.3()(64bit)"},
+            "s390x": {"libssl.so.3()(64bit)"},
+        },
+        required_by_arch={
+            "x86_64": {"libssl.so.3()(64bit)"},
+            "s390x": {"libssl.so.3()(64bit)"},
+        },
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="openssl",
+        dependency_build=_build("openssl-3.2.2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+
+    assert evidence.mode == LinkMode.DYNAMIC
+    assert evidence.dynamic_sonames == ("libssl.so.3()(64bit)",)
+    assert any("all architectures" in reason for reason in evidence.reasons)
+
+
+def test_versioned_capability_requirement_is_matched_exactly(tmp_path):
+    """A symbol-versioned soname requirement matches only while the capability exists."""
+    spec = _write_spec(tmp_path, BASE_SPEC)
+    _mock_brew_sonames(
+        provided_by_arch={"x86_64": {"libdep.so.3(DEP_V2)(64bit)"}},
+        required_by_arch={"x86_64": {"libdep.so.3(DEP_V2)(64bit)"}},
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="dep",
+        dependency_build=_build("dep-2-1.el9", 1),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.DYNAMIC
+    assert evidence.dynamic_sonames == ("libdep.so.3(DEP_V2)(64bit)",)
+
+    # The fixed build keeps the soname but no longer provides the symbol
+    # version the consumer requires: the capability no longer matches, so no
+    # dynamic verdict may be returned.
+    _mock_brew_sonames(
+        provided_by_arch={"x86_64": {"libdep.so.3()(64bit)"}},
+        required_by_arch={"x86_64": {"libdep.so.3(DEP_V2)(64bit)"}},
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="dep",
+        dependency_build=_build("dep-2-1.el9", 3),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+
+
 def test_spec_declared_soname_fallback_without_consumer_build(tmp_path):
     """Without a consumer build, the spec's explicit Requires sonames are used."""
     spec = _write_spec(tmp_path, BASE_SPEC)
-    flexmock(link_mode).should_receive("get_build_provided_sonames").and_return(
-        frozenset({"libssl.so.3()(64bit)"})
-    )
-    flexmock(link_mode).should_receive("get_build_required_sonames").and_return(frozenset())
+    _mock_brew_sonames(provided={"libssl.so.3()(64bit)"}, required=frozenset())
 
     evidence = classify_dependency_consumption(
         spec_path=spec,
@@ -472,23 +570,50 @@ def test_bundled_marker_for_other_component_is_ignored(tmp_path):
 def test_brew_soname_helpers_filter_and_map_rpm_deps():
     build = _build("consumer-1.0-1.el9", 7)
     session = flexmock()
-    session.should_receive("listRPMs").and_return([{"id": 11}, {"id": 12}, {}])
+    session.should_receive("listRPMs").and_return(
+        [
+            {"id": 11, "arch": "x86_64"},
+            {"id": 12, "arch": "x86_64"},
+            {"id": 13, "arch": "s390x"},
+            {"id": 14, "arch": "noarch"},
+            {},
+        ]
+    )
 
     def get_rpms_deps(rpm_id, depType=None):
-        if depType == link_mode.koji.DEP_REQUIRE:
-            return [
-                {"name": "libssl.so.3()(64bit)", "version": "", "flags": 0, "type": 0},
+        if rpm_id == 14:
+            raise AssertionError("noarch RPMs must not be scanned")
+        assert rpm_id in (11, 12, 13), f"unexpected RPM id: {rpm_id}"
+        return (
+            [
+                {
+                    "name": "libssl.so.3()(64bit)",
+                    "version": "",
+                    "flags": 0,
+                    "type": 0,
+                },
                 {"name": "rtld(GNU_HASH)", "version": "", "flags": 0, "type": 0},
                 {"name": "openssl-libs", "version": "3.2.2", "flags": 8, "type": 0},
             ]
-        return [
-            {"name": "libconsumer.so.1()(64bit)", "version": "", "flags": 0, "type": 1},
-            {"name": "consumer", "version": "1.0", "flags": 8, "type": 1},
-        ]
+            if depType == link_mode.koji.DEP_REQUIRE
+            else [
+                {"name": "libconsumer.so.1()(64bit)", "version": "", "flags": 0, "type": 1},
+                {"name": "consumer", "version": "1.0", "flags": 8, "type": 1},
+            ]
+        )
 
     session.should_receive("getRPMDeps").replace_with(get_rpms_deps)
     flexmock(link_mode.koji).should_receive("ClientSession").and_return(session)
 
+    assert link_mode.get_build_required_sonames_by_arch(build) == {
+        "x86_64": frozenset({"libssl.so.3()(64bit)"}),
+        "s390x": frozenset({"libssl.so.3()(64bit)"}),
+    }
+    assert link_mode.get_build_provided_sonames_by_arch(build) == {
+        "x86_64": frozenset({"libconsumer.so.1()(64bit)"}),
+        "s390x": frozenset({"libconsumer.so.1()(64bit)"}),
+    }
+    # Package-level helpers aggregate every architecture.
     assert get_build_required_sonames(build) == frozenset({"libssl.so.3()(64bit)"})
     assert get_build_provided_sonames(build) == frozenset({"libconsumer.so.1()(64bit)"})
 
@@ -504,16 +629,30 @@ def test_brew_dep_names_are_memoized_per_build():
     """The same build is not scanned twice (builds are immutable in Brew)."""
     build = _build("consumer-1.0-1.el9", 8)
     session = flexmock()
-    session.should_receive("listRPMs").and_return([{"id": 21}]).once()
+    # src and noarch RPMs are skipped: they carry no linkage evidence.
+    session.should_receive("listRPMs").and_return(
+        [
+            {"id": 21, "arch": "x86_64"},
+            {"id": 22, "arch": "src"},
+            {"id": 23, "arch": "noarch"},
+        ]
+    ).once()
 
     def get_rpms_deps(rpm_id, depType=None):
-        return [{"name": "libssl.so.3()(64bit)", "version": "", "flags": 0, "type": 0}]
+        if rpm_id == 21:
+            return [{"name": "libssl.so.3()(64bit)", "version": "", "flags": 0, "type": 0}]
+        raise AssertionError("src/noarch RPMs must not be scanned")
 
     session.should_receive("getRPMDeps").replace_with(get_rpms_deps).once()
     flexmock(link_mode.koji).should_receive("ClientSession").and_return(session)
 
-    assert get_build_required_sonames(build) == frozenset({"libssl.so.3()(64bit)"})
-    assert get_build_required_sonames(build) == frozenset({"libssl.so.3()(64bit)"})
+    assert link_mode.get_build_required_sonames_by_arch(build) == {
+        "x86_64": frozenset({"libssl.so.3()(64bit)"})
+    }
+    # The second lookup is served from the memoized per-arch result.
+    assert link_mode.get_build_required_sonames_by_arch(build) == {
+        "x86_64": frozenset({"libssl.so.3()(64bit)"})
+    }
 
 
 def test_link_mode_delivery_mapping():

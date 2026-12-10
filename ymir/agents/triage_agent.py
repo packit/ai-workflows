@@ -968,6 +968,14 @@ class TriageState(BaseModel):
         default=None,
         description="Source-level evidence behind the applicability delivery classification.",
     )
+    applicability_linked_sonames: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Sonames the applicability agent observed the package directly linking "
+            "(ELF DT_NEEDED / RPM Requires); carried into the Jira comment so the "
+            "reviewer sees which shared libraries were assessed."
+        ),
+    )
     rebase_waiting_for_siblings: bool = Field(
         default=False,
         description=(
@@ -1032,6 +1040,37 @@ async def _record_target_branch_existence(state: TriageState, package: str, avai
     )
     if isinstance(available_branches, list):
         state.target_branch_exists = state.target_branch in available_branches
+
+
+async def _lookup_dependency_fixed_build(
+    state: TriageState, dep_issue_key: str | None, available_tools
+) -> str | None:
+    """Read the dependency issue's Fixed in Build, purely to enrich the comment.
+
+    The not-directly-vulnerable resolution is independent of whether the
+    dependency build has shipped — the fix reaches the consumer whenever it
+    does — so this lookup never gates anything: every failure (missing key,
+    tool error, unexpected payload) just leaves the field unset and the
+    comment references the dependency issue alone. Decisions that actually
+    depend on the build's existence stay in verify_rebuild_buildroot.
+    """
+    if not dep_issue_key:
+        return None
+    try:
+        dep_details = await run_tool(
+            "get_jira_details",
+            available_tools=available_tools,
+            issue_key=dep_issue_key,
+        )
+        if not isinstance(dep_details, dict):
+            return None
+        return dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
+    except Exception as e:
+        logger.warning(
+            f"Could not read the Fixed in Build of dependency issue {dep_issue_key} "
+            f"to include it in {state.jira_issue}'s comment: {e}"
+        )
+        return None
 
 
 async def _record_auto_processing_policy(
@@ -2308,6 +2347,7 @@ async def run_workflow(
                 state.applicability_delivery = applicability.delivery
                 state.applicability_header_exposure = applicability.header_or_abi_exposure
                 state.applicability_delivery_evidence = applicability.delivery_evidence
+                state.applicability_linked_sonames = list(applicability.linked_sonames or [])
 
                 if not applicability.is_affected:
                     logger.info(
@@ -2414,8 +2454,14 @@ async def run_workflow(
                         cve_id=getattr(prior, "cve_id", None),
                         fix_version=getattr(prior, "fix_version", None),
                         dependency_issue=dep_issue_key,
-                        dependency_nevr=None,  # resolved later by verify_rebuild_buildroot, if reached
-                        linked_sonames=list(getattr(prior, "linked_sonames", []) or []),
+                        # Best-effort enrichment: this path returns straight to
+                        # comment_in_jira, so verify_rebuild_buildroot never
+                        # fills the fixed build in — look it up here, with any
+                        # failure simply leaving it unnamed.
+                        dependency_nevr=await _lookup_dependency_fixed_build(
+                            state, dep_issue_key, gateway_tools
+                        ),
+                        linked_sonames=list(state.applicability_linked_sonames),
                         justification=applicability.explanation,
                         evidence=state.applicability_delivery_evidence,
                     ),
@@ -2544,7 +2590,7 @@ async def run_workflow(
                             cve_id=getattr(data, "cve_id", None),
                             fix_version=getattr(data, "fix_version", None),
                             dependency_issue=dep_issue_key,
-                            linked_sonames=list(getattr(data, "linked_sonames", []) or []),
+                            linked_sonames=list(state.applicability_linked_sonames),
                             justification=(
                                 f"The vulnerable code is in {dep_component}, which "
                                 f"{getattr(data, 'package', None)} consumes as a dynamically "

@@ -719,6 +719,13 @@ class ApplicabilityResult(BaseModel):
         default=None,
         description="Source-level evidence for the delivery classification",
     )
+    linked_sonames: list[str] = Field(
+        default_factory=list,
+        description="Shared-library sonames the package directly links, as observed in "
+        "ELF DT_NEEDED entries or RPM Requires (e.g. 'libdep.so.3()(64bit)'). "
+        "Populated when the vulnerable code lives in a linked shared library; "
+        "empty otherwise.",
+    )
 
 
 class AssessedApplicabilityResult(ApplicabilityResult):

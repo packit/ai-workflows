@@ -3714,6 +3714,7 @@ def _applicability_response_json(**overrides):
         "delivery": "runtime_shared_library",
         "header_or_abi_exposure": False,
         "delivery_evidence": "readelf -d shows libdep.so.3 in DT_NEEDED",
+        "linked_sonames": ["libdep.so.3()(64bit)"],
     }
     payload.update(overrides)
     return json.dumps(payload)
@@ -3737,7 +3738,16 @@ def _failing_applicability_agent():
     return agent
 
 
-async def _run_applicability_step(monkeypatch, tmp_path, *, triage_result, agent, expected_step):
+async def _run_applicability_step(
+    monkeypatch,
+    tmp_path,
+    *,
+    triage_result,
+    agent,
+    expected_step,
+    dep_fixed_build="dep-2-1.el9",
+    dep_lookup_error=None,
+):
     """Drive the nested check_cve_applicability handler through run_workflow."""
 
     @asynccontextmanager
@@ -3746,6 +3756,13 @@ async def _run_applicability_step(monkeypatch, tmp_path, *, triage_result, agent
 
     async def clone(**_kwargs):
         return (tmp_path / "clone", tmp_path / "src", True, None)
+
+    async def _mock_run_tool(name, **kwargs):
+        assert name == "get_jira_details"
+        assert kwargs["issue_key"] == "RHEL-DEP"
+        if dep_lookup_error is not None:
+            raise dep_lookup_error
+        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: dep_fixed_build}}
 
     async def run_applicability(workflow, state):
         state.target_branch = "rhel-9.8"
@@ -3759,7 +3776,7 @@ async def _run_applicability_step(monkeypatch, tmp_path, *, triage_result, agent
     flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
     flexmock(agent_tasks).should_receive("clone_and_prep_sources").replace_with(clone)
     flexmock(t_agent).should_receive("create_applicability_agent").and_return(agent)
-    flexmock(t_agent).should_receive("run_tool").never()
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
     monkeypatch.setattr(t_agent.Workflow, "run", run_applicability)
     monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
 
@@ -3803,9 +3820,61 @@ async def test_applicability_dynamic_dependency_converts_rebuild(monkeypatch, tm
     assert data.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
     assert "shared object" in data.justification
     assert data.evidence == "readelf -d shows libdep.so.3 in DT_NEEDED"
-    # The applicability verdict was recorded on the state.
+    # This path returns straight to comment_in_jira, so the fixed build and
+    # the linked sonames must already be recorded: the published comment has
+    # to name both.
+    assert data.dependency_nevr == "dep-2-1.el9"
+    assert data.linked_sonames == ["libdep.so.3()(64bit)"]
+    comment = state.triage_result.format_for_comment()
+    assert "dep-2-1.el9" in comment
+    assert "*Linked Library*: libdep.so.3()(64bit)" in comment
+    # The applicability verdict and sonames were recorded on the state.
     assert state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
     assert state.applicability_header_exposure is False
+    assert state.applicability_linked_sonames == ["libdep.so.3()(64bit)"]
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_enrichment_is_best_effort(monkeypatch, tmp_path):
+    """A failing fixed-build lookup or absent sonames never blocks resolution.
+
+    The comment enrichment (fixed build, linked sonames) is informative only:
+    a Jira outage during the lookup must still resolve the ticket, and the
+    comment simply references the dependency issue without either detail.
+    """
+    from beeai_framework.tools import ToolError
+
+    agent = _fake_applicability_agent(_applicability_response_json(linked_sonames=[]))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+        dep_lookup_error=ToolError("jira unavailable"),
+    )
+
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.dependency_nevr is None
+    assert data.linked_sonames == []
+    comment = state.triage_result.format_for_comment()
+    assert "RHEL-DEP" in comment
+    assert "*Linked Library*" not in comment
 
 
 @pytest.mark.asyncio
@@ -4067,6 +4136,7 @@ async def _run_rebuild_verification_step(
     applicability_delivery=None,
     applicability_header_exposure=False,
     applicability_delivery_evidence=None,
+    applicability_linked_sonames=(),
     fixed_in_build="dep-1-1.el9",
     verdict,
     buildroot_in_buildroot=True,
@@ -4117,6 +4187,7 @@ async def _run_rebuild_verification_step(
         state.applicability_delivery = applicability_delivery
         state.applicability_header_exposure = applicability_header_exposure
         state.applicability_delivery_evidence = applicability_delivery_evidence
+        state.applicability_linked_sonames = list(applicability_linked_sonames)
         state.triage_result = TriageOutputSchema(
             resolution=Resolution.REBUILD,
             data=RebuildData(
@@ -4659,6 +4730,7 @@ async def test_dynamic_consumer_resolves_without_fixed_build(monkeypatch, tmp_pa
         tmp_path,
         applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
         applicability_delivery_evidence="spec Requires: libdep.so.3",
+        applicability_linked_sonames=("libdep.so.3()(64bit)",),
         fixed_in_build=None,
         verdict=verdict,
         buildroot_in_buildroot=False,
@@ -4670,6 +4742,10 @@ async def test_dynamic_consumer_resolves_without_fixed_build(monkeypatch, tmp_pa
     assert isinstance(data, NotDirectlyVulnerableData)
     assert data.dependency_issue == "RHEL-DEP"
     assert data.dependency_nevr is None  # no fixed build exists yet
+    # The sonames the applicability agent observed still name the linkage,
+    # even though no build exists to reference.
+    assert data.linked_sonames == ["libdep.so.3()(64bit)"]
+    assert "*Linked Library*: libdep.so.3()(64bit)" in state.triage_result.format_for_comment()
     assert data.evidence == "spec Requires: libdep.so.3"
 
 

@@ -21,6 +21,7 @@ from ymir.agents.triage.agent import TriageState, read_rebuild_buildroot
 from ymir.agents.triage.analysis import TriageAnalysisResult, _gateway
 from ymir.agents.triage.client import TriageBucket, TriageIntent, submit_triage_intent
 from ymir.agents.triage.coordination_findings import SiblingCandidate, load_coordination_snapshot
+from ymir.agents.triage.provisioning import read_positive_seconds
 from ymir.agents.triage.publication import (
     WRITE_RETRY,
     CoordinatedTriage,
@@ -182,6 +183,11 @@ class PackageStreamRun:
     key: PackageStream
     startup_id: str
     started_at: float
+    sibling_window: timedelta = SIBLING_WINDOW
+
+
+def configured_sibling_window() -> timedelta:
+    return read_positive_seconds("YMIR_TRIAGE_SIBLING_WINDOW_SECONDS", SIBLING_WINDOW)
 
 
 @workflow.defn
@@ -201,7 +207,7 @@ class PackageStreamWorkflow:
         if self.sealed or (self.deadline is not None and workflow.time() >= self.deadline):
             return "sealed"
         if self.deadline is None:
-            self.deadline = workflow.time() + SIBLING_WINDOW.total_seconds()
+            self.deadline = workflow.time() + self.state.sibling_window.total_seconds()
         self.pending.setdefault(item.issue, item)
         self.awaiting_siblings.discard(item.issue)
         return "accepted"
@@ -320,7 +326,7 @@ class PackageStreamActivities:
         with _independent_trace(PackageStreamWorkflow.__name__):
             start = WithStartWorkflowOperation(
                 PackageStreamWorkflow.run,
-                PackageStreamRun(item.key, self.startup_id, self.started_at),
+                PackageStreamRun(item.key, self.startup_id, self.started_at, configured_sibling_window()),
                 id=item.key.workflow_id,
                 task_queue=self.queue,
                 id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,

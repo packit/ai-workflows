@@ -290,6 +290,8 @@ def test_shared_template_accepts_workflow_specific_settings():
 async def test_provisioning_cleans_up_after_failure(failure, timeout_seconds, monkeypatch):
     monkeypatch.setenv("CHAT_MODEL", "test")
     monkeypatch.setenv("YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS", str(timeout_seconds))
+    analysis_seconds = 3600 if failure == "capacity" else 2580
+    monkeypatch.setenv("YMIR_TRIAGE_ANALYSIS_TIMEOUT_SECONDS", str(analysis_seconds))
     monkeypatch.delenv("CHAT_MODEL_TRIAGE", raising=False)
     created = asyncio.Event()
     started = []
@@ -339,24 +341,21 @@ async def test_provisioning_cleans_up_after_failure(failure, timeout_seconds, mo
     [pod] = removed
     assert started == [pod] * (2 if failure == "capacity" else 1)
     assert pod.dry_run and pod.jira_issue == intent.issue
-    assert pod.deadline_seconds == timeout_seconds + 50 * 60
+    assert pod.deadline_seconds == timeout_seconds + analysis_seconds + 7 * 60
     scheduled = (
         event.activity_task_scheduled_event_attributes
         for event in history.events
         if event.HasField("activity_task_scheduled_event_attributes")
     )
-    activity_queues = {event.activity_type.name: event.task_queue.name for event in scheduled}
-    [provision] = [
-        event.activity_task_scheduled_event_attributes
-        for event in history.events
-        if event.HasField("activity_task_scheduled_event_attributes")
-        and event.activity_task_scheduled_event_attributes.activity_type.name == "provision_triage_pod"
-    ]
+    activities = {event.activity_type.name: event for event in scheduled}
+    activity_queues = {name: event.task_queue.name for name, event in activities.items()}
+    provision = activities["provision_triage_pod"]
     assert provision.start_to_close_timeout.seconds == timeout_seconds
     assert provision.schedule_to_close_timeout.seconds == timeout_seconds
     assert activity_queues["provision_triage_pod"] == activity_queues["delete_triage_pod"] == queue
     if failure in {"lost", "capacity"}:
         assert activity_queues["watch_triage_pod"] == queue
+        assert activities["watch_triage_pod"].start_to_close_timeout.seconds == analysis_seconds
         assert activity_queues["read_publication_inputs"] == pod.task_queue
     else:
         assert set(activity_queues) == {

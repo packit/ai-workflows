@@ -28,16 +28,15 @@ from ymir.agents.triage.admission import (
 )
 
 TRIAGE_PROVISION_TIMEOUT = timedelta(hours=3)
-TRIAGE_POD_DEADLINE_GRACE = timedelta(minutes=50)
+TRIAGE_ANALYSIS_TIMEOUT = timedelta(minutes=43)
+TRIAGE_POD_DEADLINE_BUFFER = timedelta(minutes=7)
 logger = logging.getLogger(__name__)
 
 
-def configured_triage_provision_timeout() -> timedelta:
-    """Read the controller's provisioning budget for a new request."""
-    setting = "YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS"
-    default = str(int(TRIAGE_PROVISION_TIMEOUT.total_seconds()))
+def read_positive_seconds(setting: str, default: timedelta) -> timedelta:
+    """Read a positive duration in seconds from the environment."""
     try:
-        seconds = int(os.getenv(setting, default))
+        seconds = int(os.getenv(setting, str(int(default.total_seconds()))))
         if seconds > 0:
             return timedelta(seconds=seconds)
     except (ValueError, OverflowError):
@@ -45,12 +44,22 @@ def configured_triage_provision_timeout() -> timedelta:
     raise ValueError(f"{setting} must be a positive integer number of seconds")
 
 
+def configured_triage_provision_timeout() -> timedelta:
+    return read_positive_seconds("YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS", TRIAGE_PROVISION_TIMEOUT)
+
+
+def configured_triage_analysis_timeout() -> timedelta:
+    return read_positive_seconds("YMIR_TRIAGE_ANALYSIS_TIMEOUT_SECONDS", TRIAGE_ANALYSIS_TIMEOUT)
+
+
 TRIAGE_WORKER_POD = WorkerPodConfig(
     workflow="triage",
     module="ymir.agents.triage.worker",
     image="beeai-agent:c10s",
     jira_issue_env="YMIR_TRIAGE_ISSUE",
-    deadline_seconds=int((TRIAGE_PROVISION_TIMEOUT + TRIAGE_POD_DEADLINE_GRACE).total_seconds()),
+    deadline_seconds=int(
+        (TRIAGE_PROVISION_TIMEOUT + TRIAGE_ANALYSIS_TIMEOUT + TRIAGE_POD_DEADLINE_BUFFER).total_seconds()
+    ),
 )
 
 

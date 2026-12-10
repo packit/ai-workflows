@@ -574,10 +574,14 @@ deadline. The shared Temporal admission workflow gives waiting requests from
 an authorized `ymir_todo` label first access to a free pod slot. Requests in
 the same priority tier keep their order while retrying for capacity, and active
 pods finish normally. The provisioning timeout covers the wait for capacity,
-pod scheduling, and initial readiness. It defaults to three hours. Set
-`YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS` to a positive integer in the
-`temporal-triage-env` ConfigMap and restart the controller for new requests.
-For local Compose, set the same variable before starting the controller.
+pod scheduling, and initial readiness. Set `YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS`
+to change the three-hour default. Once the pod is ready,
+`YMIR_TRIAGE_ANALYSIS_TIMEOUT_SECONDS` sets the per-attempt time for triage
+analysis and publication, which defaults to 43 minutes. The OpenShift pod
+deadline is the sum of both timeouts plus a seven-minute buffer.
+Set these variables to positive integers in the `temporal-triage-env`
+ConfigMap and restart the controller for new requests. For local Compose,
+set the same variables before starting the controller.
 [Worker-pod template](openshift/templates/temporal-worker-pod.yml)
 
 An admitted live request clears stale Ymir outcome labels and sets
@@ -634,10 +638,13 @@ still have an `error_list` entry can be retried by error ID.
 The shared controller coordinates downstream fix handoffs in one Temporal batch
 per exact package stream. It reads Jira once to freeze existing findings and
 identify untriaged siblings, then submits those siblings through regular triage
-ingress. The batch proceeds as soon as those triages finish, or after at most
-20 minutes with the findings available at that point. If there are no pending
-siblings, it proceeds immediately. Results that finish after the deadline are
-available in Jira for a future batch.
+ingress. The batch proceeds as soon as those triages finish or when the
+sibling window expires, using the findings available at that point.
+`YMIR_TRIAGE_SIBLING_WINDOW_SECONDS` sets the maximum wait for each new
+batch and defaults to 20 minutes. Configure it as a positive integer in
+the same ConfigMap or local Compose environment. If there are no pending
+siblings, the batch proceeds immediately. Results that finish after the
+deadline are available in Jira for a future batch.
 Coordinated triage comments include a structured finding that the controller
 uses to reconstruct downstream tasks for that future batch.
 

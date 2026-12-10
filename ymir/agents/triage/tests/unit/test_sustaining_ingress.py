@@ -10,15 +10,25 @@ from ymir.common.constants import SUSTAINING_LABEL
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("setting", "seconds"), [(None, 10800), ("7200", 7200)])
-async def test_triage_request_captures_configured_provision_timeout(monkeypatch, setting, seconds):
+@pytest.mark.parametrize(
+    ("setting", "provision_seconds", "analysis_seconds"),
+    [(None, 10800, 2580), ("7200", 7200, 7200)],
+)
+async def test_triage_request_captures_configured_timeouts(
+    monkeypatch, setting, provision_seconds, analysis_seconds
+):
     monkeypatch.setenv("CHAT_MODEL", "gemini-2.5-pro")
+    provision_env = "YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS"
+    analysis_env = "YMIR_TRIAGE_ANALYSIS_TIMEOUT_SECONDS"
     if setting is None:
-        monkeypatch.delenv("YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS", raising=False)
+        monkeypatch.delenv(provision_env, raising=False)
+        monkeypatch.delenv(analysis_env, raising=False)
     else:
-        monkeypatch.setenv("YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS", setting)
+        monkeypatch.setenv(provision_env, setting)
+        monkeypatch.setenv(analysis_env, setting)
     request = await ingress.prepare_triage_intent(TriageIntent("RHEL-1", "fixture", "user"))
-    assert request.provision_timeout == timedelta(seconds=seconds)
+    assert request.provision_timeout == timedelta(seconds=provision_seconds)
+    assert request.analysis_timeout == timedelta(seconds=analysis_seconds)
 
 
 @pytest.mark.asyncio

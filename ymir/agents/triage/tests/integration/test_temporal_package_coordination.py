@@ -21,6 +21,7 @@ from ymir.agents.triage.client import TriageBucket, TriageIntent, triage_issue_w
 from ymir.agents.triage.coordination_findings import CoordinationSnapshot, SiblingCandidate
 from ymir.agents.triage.package_coordination import (
     PackageStreamActivities,
+    PackageStreamRun,
     PackageStreamWorkflow,
     PlannedRelease,
 )
@@ -73,7 +74,7 @@ def control_worker(client, queue, *activities):
 
 @pytest.mark.asyncio
 async def test_freezes_existing_findings_and_releases_when_all_siblings_finish(monkeypatch):
-    monkeypatch.setattr(coordination, "SIBLING_WINDOW", timedelta(minutes=20))
+    monkeypatch.setenv("YMIR_TRIAGE_SIBLING_WINDOW_SECONDS", "900")
     queue = f"batch-{uuid4().hex}"
     client = await Client.connect(ADDRESS, plugins=[PydanticAIPlugin()])
     controller = PackageStreamActivities(client, queue)
@@ -119,6 +120,11 @@ async def test_freezes_existing_findings_and_releases_when_all_siblings_finish(m
         await asyncio.wait_for(load_started.wait(), timeout=10)
         handle = client.get_workflow_handle(first.key.workflow_id)
         deadline = (await handle.query(PackageStreamWorkflow.status))["deadline"]
+        history = await handle.fetch_history()
+        start = history.events[0].workflow_execution_started_event_attributes
+        [settings] = await client.data_converter.decode(start.input.payloads, [PackageStreamRun])
+        assert settings.sibling_window == timedelta(minutes=15)
+        monkeypatch.setenv("YMIR_TRIAGE_SIBLING_WINDOW_SECONDS", "1800")
         await controller.submit_package_coordination(finding("RHEL-2", queue, version="3"))
         await controller.submit_package_coordination(finding("RHEL-3", queue))
         assert (await handle.query(PackageStreamWorkflow.status))["deadline"] == deadline

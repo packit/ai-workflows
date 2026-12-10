@@ -33,7 +33,8 @@ from ymir.agents.triage.analysis import (
 )
 from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
 from ymir.agents.triage.provisioning import (
-    TRIAGE_POD_DEADLINE_GRACE,
+    TRIAGE_ANALYSIS_TIMEOUT,
+    TRIAGE_POD_DEADLINE_BUFFER,
     TRIAGE_PROVISION_TIMEOUT,
     TriagePodActivities,
 )
@@ -84,6 +85,7 @@ class TriagePublicationRequest:
     enqueue_reproducer: bool = False
     max_attempts: int = 3
     provision_timeout: timedelta = TRIAGE_PROVISION_TIMEOUT
+    analysis_timeout: timedelta = TRIAGE_ANALYSIS_TIMEOUT
 
     def operation_id(self, step: str) -> str:
         identity = ["ymir-triage-v1", self.analysis.jira_issue.upper(), self.request_id, step]
@@ -570,6 +572,7 @@ async def execute_triage_request(
     """Retry before publication, with a fresh pod and analysis child each time."""
     max_attempts = request.max_attempts
     delay = TRIAGE_RETRY_INITIAL_DELAY
+    pod_deadline = request.provision_timeout + request.analysis_timeout + TRIAGE_POD_DEADLINE_BUFFER
     attempt = 1
     while True:
         attempt_id = (
@@ -581,7 +584,7 @@ async def execute_triage_request(
             request.dry_run,
             sustaining=request.analysis.bucket == TriageBucket.SUSTAINING,
             priority=priority,
-            deadline_seconds=int((request.provision_timeout + TRIAGE_POD_DEADLINE_GRACE).total_seconds()),
+            deadline_seconds=int(pod_deadline.total_seconds()),
         )
         publication_started = False
 
@@ -596,7 +599,7 @@ async def execute_triage_request(
                     request, run_id, task_queue=queue, on_publication=start_publication
                 ),
                 activities=TriagePodActivities,
-                run_timeout=timedelta(minutes=43),
+                run_timeout=request.analysis_timeout,
                 cleanup_retry_policy=WRITE_RETRY,
                 cleanup_error_type=POD_CLEANUP_FAILED,
                 provision_timeout=request.provision_timeout,

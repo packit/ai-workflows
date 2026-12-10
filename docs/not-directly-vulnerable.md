@@ -36,11 +36,13 @@ Key properties:
   that cannot pick up the fix yet.
 - Trigger labels (`ymir_todo`, `ymir_todo_triage`, `force_cve_triage`) do not
   override the delivery-mode decision.
-- Explicit rebuild requests follow the same delivery-mode decision as any
-  other ticket. If the linkage analysis shows the consumer only links the
-  shared library, the ticket is resolved `not-directly-vulnerable` **with the
-  linkage evidence quoted in the comment** rather than rebuilt blindly; a
-  requester who still wants the rebuild can re-open and trigger it manually.
+- An **explicitly requested** rebuild (the issue text asks for a rebuild of
+  this package) is never resolved `not-directly-vulnerable` on its own: when
+  the linkage analysis shows the consumer only links the shared library, the
+  workflow asks the requester to confirm — quoting the linkage evidence —
+  before closing the ticket. The rebuild itself follows the same delivery-mode
+  decision as any other ticket; infer-only rebuilds (no explicit request) are
+  resolved directly with the evidence quoted in the comment.
 - When the applicability analysis finds the package **re-ships a pre-built
   artifact** (`bundled_prebuilt`), a rebuild cannot update the bundle, so the
   workflow requests clarification instead of queueing a rebuild.
@@ -59,9 +61,14 @@ workflow sets it from two layers:
 2. **Deterministic verifier** (`ymir/common/link_mode.py`) — cross-checks the
    spec (via `specfile`) and Brew RPM `Requires`/`Provides` sonames. Used when
    the applicability agent produced no usable verdict (agent failure or a
-   skipped check) — the spec comes from the applicability path's local clone,
-   so non-CVE rebuild requests, which bypass that path, are currently not
-   linkage-checked (follow-up).
+   skipped check). The spec comes from the applicability path's local clone;
+   when there is none (a non-CVE rebuild request, which bypasses that path),
+   the workflow clones the package's dist-git branch — read-only, no
+   lookaside sources, no `%prep` — so those tickets are linkage-checked too.
+   Its spec-only fallback (no consumer build to inspect) closes the ticket
+   **only** when the applicability agent explicitly assessed the header/ABI
+   exposure as absent; without that assessment the linkage evidence goes to
+   a human via `clarification-needed`.
 
 Both layers are conservative: bundled/vendored/static markers win over
 dynamic matching, and unknown evidence (including an unparseable spec) yields
@@ -69,19 +76,26 @@ dynamic matching, and unknown evidence (including an unparseable spec) yields
 
 ### Limitations
 
-- Soname sets are matched package-wide, not per architecture: in the unlikely
-  case that one architecture of a multi-arch package links the shared library
-  while another compiles it in, the package-wide verdict follows the majority
-  signal. The `-static` BuildRequires marker (checked before soname matching)
-  covers the common mixed-link case.
-- Matching is at the soname level, not the symbol-version level. A soname
-  change (the common ABI break) is detected — the required soname is no
-  longer provided, so no dynamic verdict is returned — but a library that
-  keeps its soname while dropping individual symbol versions is not.
+- Soname sets are matched **per architecture**: a dynamic verdict requires the
+  fixed dependency to provide the required soname on *every* architecture on
+  which the consumer requires it, so one architecture's match cannot mask
+  another's missing provider. Only the spec-only fallback is package-wide —
+  spec declarations carry no architecture information. The `-static`
+  BuildRequires marker (checked before soname matching) covers the common
+  mixed-link case.
+- Matching retains symbol-version capabilities and compares them exactly
+  (`libfoo.so.1(FOO_1.2)(64bit)` no longer matches a build that only provides
+  `libfoo.so.1`). A soname change (the common ABI break) is detected — the
+  required soname is no longer provided, so no dynamic verdict is returned.
+  The remaining undetectable case is a consumer that requires only the bare
+  soname against a library that keeps its soname while dropping individual
+  symbol versions: detecting that requires ELF symbol inspection, which the
+  name-level RPM metadata used here cannot express.
 - When the applicability agent produced no verdict at all, the deterministic
   fallback cannot assess header/inline-code exposure; it relies on the
   package's explicit `Requires:` sonames, which imply runtime-only
-  consumption.
+  consumption — and, being unable to rule out header exposure, it asks a
+  human rather than closing.
 
 ## Terminal label
 

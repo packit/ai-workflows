@@ -143,6 +143,80 @@ async def test_unblocked_when_build_in_buildroot(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dep_component_preferred_from_summary(monkeypatch):
+    """The component triage selected drives the buildroot check.
+
+    The blocker's first Jira component is a project-management label: it can
+    name something other than the package the rebuild depends on ("Security
+    Response"), so the sweep must prefer the component recorded in the
+    postponement summary over guessing from the blocker's components.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9", components=["Security Response"])
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+
+    captured = {}
+
+    async def _check_build(branch, dep_component, nevr, **kw):
+        captured["branch"] = branch
+        captured["dep_component"] = dep_component
+        return True
+
+    monkeypatch.setattr("ymir.sweep.dependency.check_build_in_buildroot", _check_build)
+
+    issue = _make_issue_with_comment(
+        summary="Rebuild of pkg is waiting for golang (tracked in RHEL-67890) to land in c9s buildroot",
+    )
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    # The summary's component and branch, not the blocker's Jira components.
+    assert captured["dep_component"] == "golang"
+    assert captured["branch"] == "c9s"
+
+
+@pytest.mark.asyncio
+async def test_dep_component_falls_back_to_blocker_components(monkeypatch):
+    """Older summaries without the component keep using the blocker's first."""
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9", components=["golang"])
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+
+    captured = {}
+
+    async def _check_build(branch, dep_component, nevr, **kw):
+        captured["dep_component"] = dep_component
+        return True
+
+    monkeypatch.setattr("ymir.sweep.dependency.check_build_in_buildroot", _check_build)
+
+    # No parenthesised reference after the component: written before the
+    # summary format carried it.
+    issue = _make_issue_with_comment(
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+    )
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert captured["dep_component"] == "golang"
+
+
+@pytest.mark.asyncio
+async def test_error_when_component_nowhere_to_be_found(monkeypatch):
+    """Neither summary nor blocker components → error, not a wrong check."""
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9", components=[])
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+
+    issue = _make_issue_with_comment(
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+    )
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "error"
+    assert "Cannot determine the dependency component" in result.detail
+
+
+@pytest.mark.asyncio
 async def test_still_blocked_when_no_fixed_in_build(monkeypatch):
     blocker = _make_blocker(fixed_in_build=None)
     monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)

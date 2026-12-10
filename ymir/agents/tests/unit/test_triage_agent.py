@@ -3809,6 +3809,38 @@ async def test_applicability_dynamic_dependency_converts_rebuild(monkeypatch, tm
 
 
 @pytest.mark.asyncio
+async def test_applicability_dynamic_dependency_with_requested_rebuild_clarifies(monkeypatch, tmp_path):
+    """An explicitly requested rebuild is confirmed by a human, never silently closed."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+                rebuild_requested=True,
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
+    assert "explicitly requests a rebuild" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
 async def test_applicability_header_exposure_keeps_rebuild(monkeypatch, tmp_path):
     """Header/ABI exposure requires a rebuild even for a dynamically linked library."""
     agent = _fake_applicability_agent(_applicability_response_json(header_or_abi_exposure=True))
@@ -3969,14 +4001,30 @@ async def _run_rebuild_verification_step(
     fixed_in_build="dep-1-1.el9",
     verdict,
     buildroot_in_buildroot=True,
+    rebuild_requested=False,
+    clone_error=None,
 ):
     """Drive the nested verify_rebuild_buildroot handler through run_workflow."""
 
     @asynccontextmanager
     async def tools(*args, **kwargs):
-        yield []
+        yield [flexmock(name="clone_repository")]
 
     async def details(*args, **kwargs):
+        if args and args[0] == "clone_repository":
+            if clone_error is not None:
+                raise clone_error
+            # Simulate the gateway-side clone: materialize a minimal spec into
+            # the clone path and record the repository/branch asked for.
+            clone_path = Path(kwargs["clone_path"])
+            clone_path.mkdir(parents=True, exist_ok=True)
+            (clone_path / "pkg.spec").write_text(
+                "Name: pkg\nVersion: 1.0\nRelease: 1%{?dist}\nSummary: s\nLicense: MIT\n\n"
+                "%description\ns\n\n%files\n"
+            )
+            captured["clone_repository"] = kwargs["repository"]
+            captured["clone_branch"] = kwargs.get("branch")
+            return None
         return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build}}
 
     captured = {}
@@ -3985,6 +4033,7 @@ async def _run_rebuild_verification_step(
         captured["delivery"] = request.delivery
         captured["dependency_component"] = request.dependency_component
         captured["spec_path"] = request.spec_path
+        captured["applicability_header_exposure"] = request.applicability_header_exposure
         return verdict(request)
 
     async def run_verification(workflow, state):
@@ -4002,6 +4051,7 @@ async def _run_rebuild_verification_step(
                 cve_id="CVE-2026-12345",
                 dependency_issue="RHEL-DEP",
                 dependency_component="dep",
+                rebuild_requested=rebuild_requested,
             ),
         )
         next_step = await workflow.steps["verify_rebuild_buildroot"].handler(state)
@@ -4051,7 +4101,14 @@ async def test_rebuild_verification_dynamic_verdict_resolves_not_directly_vulner
     # computed the structural link mode itself.
     assert captured["delivery"] == DeliveryMode.UNKNOWN
     assert captured["dependency_component"] == "dep"
-    assert captured["spec_path"] is None
+    # No applicability clone exists (non-CVE path), so the spec comes from the
+    # dist-git clone performed for the link-mode classifier.
+    assert captured["spec_path"] is not None
+    assert captured["spec_path"].name == "pkg.spec"
+    assert "rpms/pkg" in captured["clone_repository"]
+    assert captured["clone_branch"] == "rhel-9.8"
+    # The tri-state header exposure from the state reaches the verifier.
+    assert captured["applicability_header_exposure"] is False
     assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
     data = state.triage_result.data
     assert isinstance(data, NotDirectlyVulnerableData)
@@ -4062,6 +4119,78 @@ async def test_rebuild_verification_dynamic_verdict_resolves_not_directly_vulner
     assert data.cve_id == "CVE-2026-12345"
     assert data.linked_sonames == ["libdep.so.3()(64bit)"]
     assert "dynamically linked" in data.justification
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_spec_clone_failure_degrades(monkeypatch, tmp_path):
+    """A failed dist-git clone keeps the normal rebuild verification path."""
+    from beeai_framework.tools import ToolError
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        clone_error=ToolError("clone failed: repository not found"),
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert captured["next_step"] in ("consolidate_rebuild_siblings", "comment_in_jira")
+
+
+@pytest.mark.asyncio
+async def test_requested_rebuild_dynamic_verdict_clarifies(monkeypatch, tmp_path):
+    """An explicitly requested rebuild is confirmed by a human, never silently closed."""
+
+    def verdict(request):
+        return VerificationOutcome(
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            request.fixed_dependency,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+            details=VerificationDetails(linked_sonames=("libdep.so.3()(64bit)",)),
+            report=VerificationReport(references=(), fixed_dependency=request.fixed_dependency),
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+        rebuild_requested=True,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert "explicitly requests a rebuild" in data.findings
+    assert "libdep.so.3()(64bit)" in data.findings
+
+
+@pytest.mark.asyncio
+async def test_requested_rebuild_without_fixed_build_clarifies(monkeypatch, tmp_path):
+    """A dynamic consumer whose rebuild was explicitly requested confirms first."""
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_delivery_evidence="spec Requires: libdep.so.3",
+        fixed_in_build=None,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+        rebuild_requested=True,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
 
 
 @pytest.mark.asyncio

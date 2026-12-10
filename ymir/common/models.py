@@ -467,6 +467,12 @@ class RebuildData(BaseModel):
         description="Name of the dependency component that triggered the rebuild (e.g., 'golang', 'openssl')",
         default=None,
     )
+    rebuild_requested: bool = Field(
+        default=False,
+        description="True ONLY when the issue text (summary, description or comments) explicitly "
+        "requests a rebuild of this package (e.g. 'please rebuild foo against the new bar'). "
+        "Leave False when the rebuild was inferred from the CVE/dependency analysis alone.",
+    )
     fix_version: str | None = Field(description="Fix version in Jira (e.g., 'rhel-9.8')", default=None)
     side_tag: str | None = Field(
         description="Koji build side-tag name from the Jira issue, if specified (older z-streams only)",

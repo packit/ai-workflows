@@ -435,6 +435,60 @@ def _find_distgit_spec(local_clone: Path | None, package: str | None) -> Path | 
         return None
 
 
+async def _clone_spec_for_link_mode(state: "TriageState", package: str, available_tools) -> Path | None:
+    """Clone the package's dist-git branch and return its spec path.
+
+    Rebuild requests that skipped the CVE applicability path (non-CVE
+    tickets) have no source clone, and with it the deterministic link-mode
+    classifier has no spec to check static/vendored markers against. This
+    clones just the dist-git branch — no lookaside sources, no %prep, strictly
+    read-only — into the workflow-owned applicability workspace that
+    run_triage_workflow's cleanup removes. When the target branch does not
+    exist yet (e.g. a pending Z-stream branch), the CentOS Stream spec is a
+    close-enough fallback for structural markers.
+
+    Any failure returns None so the rebuild proceeds exactly as before —
+    a spec-enriched verification must never fail the task.
+    """
+    if not state.target_branch:
+        return None
+    # Only possible when the workflow actually has the clone tool: without it
+    # (e.g. a reduced tool set) the rebuild simply proceeds as before.
+    if not any(getattr(t, "name", None) == "clone_repository" for t in available_tools or []):
+        return None
+    branches = [state.target_branch]
+    parsed = parse_rhel_version(state.target_branch)
+    if parsed:
+        fallback = f"c{parsed[0]}s"
+        if fallback != state.target_branch:
+            branches.append(fallback)
+    working_dir = (
+        Path(os.environ.get("GIT_REPO_BASEPATH", "/git-repos")) / APPLICABILITY_DIR / state.jira_issue
+    )
+    clone_dir = working_dir / f"{package}-spec-clone"
+    for branch in branches:
+        try:
+            namespace = tasks.resolve_dist_git_namespace(branch, state.dist_git_namespace)
+            repository = f"https://gitlab.com/redhat/{namespace}/rpms/{package}"
+            await run_tool(
+                "clone_repository",
+                repository=repository,
+                branch=branch,
+                clone_path=str(clone_dir),
+                available_tools=available_tools,
+            )
+            return clone_dir / find_spec(clone_dir, package)
+        except FileNotFoundError:
+            # The branch exists but the package ships no spec there: no point
+            # trying the fallback branch, it would differ only in packaging,
+            # not in the spec's existence.
+            logger.warning(f"{package} has no spec file in dist-git branch {branch}")
+            return None
+        except (ToolError, OSError, ValueError) as e:
+            logger.warning(f"Could not clone dist-git branch {branch} of {package} for spec analysis: {e}")
+    return None
+
+
 _REPRODUCER_ELIGIBLE_RESOLUTIONS = frozenset(
     {
         Resolution.REBASE,
@@ -2221,6 +2275,30 @@ async def run_workflow(
                 and state.applicability_header_exposure is False
                 and state.applicability_delivery_evidence
             ):
+                if getattr(prior, "rebuild_requested", False):
+                    # A human explicitly asked for this rebuild — never convert
+                    # their request into a terminal Won't Do without asking.
+                    logger.info(
+                        f"{state.jira_issue}: rebuild was explicitly requested — asking for "
+                        "confirmation instead of resolving as not-directly-vulnerable"
+                    )
+                    _request_clarification(
+                        state,
+                        (
+                            f"The issue explicitly requests a rebuild of {getattr(prior, 'package', None)}, "
+                            f"but the applicability analysis found that {dep_component} is consumed "
+                            f"as a runtime shared library only ({state.applicability_delivery_evidence}). "
+                            f"The fix reaches {getattr(prior, 'package', None)} at runtime when "
+                            f"{dep_component} is updated, so a rebuild would not change the outcome "
+                            "of this CVE."
+                        ),
+                        (
+                            "Confirm whether the rebuild should still proceed (e.g. it is needed for "
+                            "other reasons), or resolve this issue as Won't Do / not a vulnerability "
+                            "of this package."
+                        ),
+                    )
+                    return "comment_in_jira"
                 logger.info(
                     f"{state.jira_issue}: {package} consumes {dep_component} as a runtime "
                     "shared library — resolving as not-directly-vulnerable"
@@ -2327,6 +2405,30 @@ async def run_workflow(
                     state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
                     and state.applicability_header_exposure is False
                 ):
+                    if getattr(data, "rebuild_requested", False):
+                        # A human asked for this rebuild — confirm before
+                        # converting their request into a terminal Won't Do.
+                        logger.info(
+                            f"{state.jira_issue}: rebuild was explicitly requested — asking for "
+                            "confirmation instead of resolving as not-directly-vulnerable"
+                        )
+                        _request_clarification(
+                            state,
+                            (
+                                f"The issue explicitly requests a rebuild of {package}, but the "
+                                f"applicability analysis found that {dep_component} is consumed "
+                                "as a runtime shared library only. The fix reaches "
+                                f"{package} at runtime when {dep_component} is updated, so a "
+                                "rebuild would not change the outcome of this issue. The "
+                                f"dependency's fixed build is still pending ({dep_issue_key})."
+                            ),
+                            (
+                                "Confirm whether the rebuild should still proceed (e.g. it is "
+                                "needed for other reasons), or resolve this issue as Won't Do / "
+                                "not a vulnerability of this package."
+                            ),
+                        )
+                        return comment_result()
                     logger.info(
                         f"{state.jira_issue}: {package} consumes {dep_component} as a runtime "
                         "shared library — resolving as not-directly-vulnerable"
@@ -2489,6 +2591,13 @@ async def run_workflow(
                 )
                 return comment_result()
             spec_path = _find_distgit_spec(state.applicability_local_clone, package)
+            if spec_path is None and package and dep_component:
+                # Non-CVE rebuild requests skip the applicability path, so
+                # there is no source clone to read the spec from. Clone just
+                # the dist-git branch so the deterministic link-mode
+                # classifier can check static/vendored markers; on any
+                # failure the rebuild proceeds unchanged.
+                spec_path = await _clone_spec_for_link_mode(state, package, gateway_tools)
 
             # Check if package was already built with the fixed dependency by inspecting installed_pkgs.log
             if package and fix_version:
@@ -2502,11 +2611,53 @@ async def run_workflow(
                             jira_issue=state.jira_issue,
                             downstream_component=state.raw_downstream_component,
                             delivery=delivery,
+                            applicability_header_exposure=state.applicability_header_exposure,
                             dependency_component=dep_component,
                             spec_path=spec_path,
                         )
                     )
                     if outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE:
+                        if getattr(data, "rebuild_requested", False):
+                            # A human asked for this rebuild — confirm before
+                            # converting their request into a terminal Won't Do.
+                            logger.info(
+                                f"{state.jira_issue}: rebuild of {package} was explicitly "
+                                "requested — asking for confirmation instead of resolving "
+                                "as not-directly-vulnerable"
+                            )
+                            _request_clarification(
+                                state,
+                                (
+                                    f"The issue explicitly requests a rebuild of {package}, but "
+                                    f"build verification found that {package} only links "
+                                    f"{dep_component} as a runtime shared library"
+                                    + (
+                                        f" ({', '.join(outcome.details.linked_sonames)})"
+                                        if outcome.details.linked_sonames
+                                        else ""
+                                    )
+                                    + f". Updating {dep_component} fixes {package} at runtime, "
+                                    "so a rebuild would not change the outcome of this issue."
+                                ),
+                                (
+                                    "Confirm whether the rebuild should still proceed (e.g. it is "
+                                    "needed for other reasons), or resolve this issue as Won't Do / "
+                                    "not a vulnerability of this package."
+                                ),
+                            )
+                            if outcome.report:
+                                # Jira rejects oversized comments: budget the
+                                # appended report against the complete comment.
+                                findings_data = state.triage_result.data
+                                base_length = len(state.triage_result.format_for_comment())
+                                remaining = _JIRA_COMMENT_MAX_CHARS - base_length - 2
+                                if remaining >= _JIRA_COMMENT_MIN_REPORT_CHARS:
+                                    findings_data.findings = (
+                                        (getattr(findings_data, "findings", "") or "")
+                                        + "\n\n"
+                                        + outcome.report.describe(max_chars=remaining)
+                                    )
+                            return comment_result()
                         # The consumer only links the dependency's shared object:
                         # the fix reaches it at runtime, so no rebuild is needed.
                         logger.info(

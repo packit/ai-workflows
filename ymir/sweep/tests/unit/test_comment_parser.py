@@ -4,11 +4,11 @@ from datetime import datetime
 
 import pytest
 
+from ymir.common.constants import resolved_blocker_key
 from ymir.common.models import JiraComment
 from ymir.sweep.comment_parser import (
     _YMIR_TRIAGE_AGENT_COMMENT_MARKER,
     parse_ymir_comment,
-    resolved_blocker_key,
 )
 from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
 

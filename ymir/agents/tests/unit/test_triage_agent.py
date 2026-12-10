@@ -4363,6 +4363,36 @@ async def test_requested_rebuild_dynamic_verdict_clarifies(monkeypatch, tmp_path
 
 
 @pytest.mark.asyncio
+async def test_unassessed_header_exposure_clarification_asks_the_right_question(monkeypatch, tmp_path):
+    """The unassessed-exposure outcome gets dedicated guidance, not the generic one."""
+
+    def verdict(request):
+        return VerificationOutcome(
+            VerificationVerdict.CLARIFICATION,
+            request.fixed_dependency,
+            reason=VerificationReason.HEADER_EXPOSURE_NOT_ASSESSED,
+            details=VerificationDetails(linked_sonames=("libdep.so.3()(64bit)",)),
+            report=VerificationReport(references=(), fixed_dependency=request.fixed_dependency),
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch, tmp_path, verdict=verdict, buildroot_in_buildroot=False
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    # The linkage evidence is quoted...
+    assert "libdep.so.3()(64bit)" in data.findings
+    assert "headers" in data.findings
+    # ...and the reviewer is asked the exposure question, not about builds.
+    assert "unhandled outcome" not in data.findings
+    assert "existing builds" not in data.additional_info_needed
+    assert "Won't Do" in data.additional_info_needed
+
+
+@pytest.mark.asyncio
 async def test_requested_rebuild_without_fixed_build_clarifies(monkeypatch, tmp_path):
     """A dynamic consumer whose rebuild was explicitly requested confirms first."""
 

@@ -3121,6 +3121,43 @@ async def run_workflow(
                                 ),
                             )
                             return comment_result()
+                        if reason == VerificationReason.HEADER_EXPOSURE_NOT_ASSESSED:
+                            # The spec's sonames show a runtime link, but no
+                            # source-level assessment ruled out header, inline
+                            # or ABI-bar exposure: hand the linkage evidence
+                            # to a human with the question they actually need
+                            # to answer, not the generic build-history one.
+                            sonames_text = ", ".join(outcome.details.linked_sonames)
+                            logger.info(
+                                f"{package} links {dep_component} dynamically "
+                                f"({sonames_text or 'unspecified sonames'}) but header/ABI "
+                                "exposure was not assessed; requesting clarification"
+                            )
+                            _request_clarification(
+                                state,
+                                (
+                                    f"The spec of {package} declares runtime Requires on "
+                                    f"{dep_component}'s shared libraries"
+                                    + (f" ({sonames_text})" if sonames_text else "")
+                                    + f", so the fix shipped in {dep_component} "
+                                    f"(Fixed in Build: {fixed_in_build}) would reach "
+                                    f"{package} at runtime without a rebuild. However, no "
+                                    "source-level analysis assessed whether the "
+                                    "vulnerability is also exposed through installed "
+                                    "headers or inline code used at build time, or "
+                                    "through an ABI/soname change in "
+                                    f"{dep_component}."
+                                ),
+                                (
+                                    f"Please check whether {package} uses the vulnerable "
+                                    f"code out of {dep_component}'s headers (directly, "
+                                    "inline, or through templates/macros), or depends "
+                                    "on the changed ABI. If it does not, resolve this "
+                                    f"issue as Won't Do / not a vulnerability of "
+                                    f"{package}. If it does, proceed with the rebuild."
+                                ),
+                            )
+                            return comment_result()
                         # Any other None result carries a reason we do not
                         # specifically handle. Never default to a rebuild
                         # verdict from an unhandled outcome.

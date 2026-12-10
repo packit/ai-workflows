@@ -19,7 +19,15 @@ from ymir.common.models import FullIssue
 # Derived from the shared marker template
 _YMIR_TRIAGE_AGENT_COMMENT_MARKER = YMIR_COMMENT_MARKER.substitute(AGENT_TYPE="Triage")
 
-_BLOCKER_RE = re.compile(r"^\*Blockers?\*:\s*(.+)$", re.MULTILINE)
+# The whitespace after "*Blockers*:" must stay on the SAME line ([ \t]*
+# rather than \s*): an empty Blockers field ("*Blockers*: ") is followed by
+# the postponement note on the next line, and `\s` matches newlines, so a
+# \s* prefix would cross the line break and capture the note as the blocker.
+# Requiring the capture to start with a non-space character also prevents
+# backtracking from matching a whitespace-only field: such a line parses as
+# no blockers at all, letting callers fall back to the pending issues — a
+# missing Blockers line and an empty one carry the same meaning.
+_BLOCKER_RE = re.compile(r"^\*Blockers?\*:[ \t]*(\S.*)$", re.MULTILINE)
 # Derived from the shared key shape so the bullet line and the resolver's
 # notion of a surviving pending entry cannot drift apart.
 _PENDING_ISSUE_RE = re.compile(rf"^\* ({PENDING_ISSUE_KEY_RE.pattern})$", re.MULTILINE)

@@ -976,6 +976,14 @@ class TriageState(BaseModel):
             "reviewer sees which shared libraries were assessed."
         ),
     )
+    dependency_drop_checked: bool = Field(
+        default=False,
+        description=(
+            "True once the current result was already checked against the "
+            "dropped-dependency-fix rule (the rebuild verifier does it inline). "
+            "Prevents the comment step from fetching the same blocker again."
+        ),
+    )
     rebase_waiting_for_siblings: bool = Field(
         default=False,
         description=(
@@ -1063,6 +1071,68 @@ def _publishable_fixed_build(fields: object) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
     return value.strip()
+
+
+def _blocker_finished_without_fix(dep_details: object) -> str | None:
+    """Return the blocker's terminal status when it has no Fixed in Build.
+
+    A dependency fix dropped in either terminal status (Done or Closed)
+    never produces a build, so nothing the consumer does can ever lift a
+    wait on it. Also guards against malformed payloads.
+    """
+    fields = dep_details.get("fields") if isinstance(dep_details, dict) else None
+    if not isinstance(fields, dict) or fields.get(FIXED_IN_BUILD_CUSTOM_FIELD):
+        return None
+    status_name = (fields.get("status") or {}).get("name")
+    if isinstance(status_name, str) and status_name in (IssueStatus.DONE.value, IssueStatus.CLOSED.value):
+        return status_name
+    return None
+
+
+def _clarify_dropped_dependency_fix(
+    state: TriageState,
+    package: str | None,
+    dep_component: str | None,
+    dep_issue_key: str,
+    finished_status: str,
+) -> None:
+    """Replace the current result with a question about a replacement fix.
+
+    Shared by the rebuild verifier and the comment step, so the wording of
+    the clarification is identical wherever the dropped fix is discovered.
+    """
+    _request_clarification(
+        state,
+        (
+            f"The dependency {dep_component} (issue {dep_issue_key}) finished "
+            f"({finished_status}) without ever getting a Fixed in Build — the fix "
+            f"was dropped, so a rebuild of {package} can no longer pick it up and "
+            "a postponement on this dependency would never be lifted."
+        ),
+        (
+            "Please provide a replacement to build against (another issue "
+            "carrying the fix, or a direct fix for this package), or close this "
+            "issue as Won't Do if the rebuild is no longer wanted."
+        ),
+    )
+
+
+async def _check_dropped_dependency_fix(dep_issue_key: str, available_tools) -> str | None:
+    """Best-effort terminal-status check for a dependency with no build.
+
+    A Jira lookup failure yields None — the result under review is kept and
+    the sweep (which also needs Jira) deals with the next round.
+    """
+    try:
+        dep_details = await run_tool(
+            "get_jira_details",
+            available_tools=available_tools,
+            issue_key=dep_issue_key,
+        )
+    except Exception as e:
+        logger.warning(f"Could not check the status of dependency issue {dep_issue_key}: {e}")
+        return None
+    return _blocker_finished_without_fix(dep_details)
 
 
 async def _lookup_dependency_fixed_build(
@@ -2631,26 +2701,23 @@ async def run_workflow(
                 # Build can never lift this wait: restoring the postponement
                 # would send this ticket around the loop forever (sweep
                 # re-triage → same rebuild → same postponement). Ask a human
-                # for a replacement fix instead.
-                blocker_status = (dep_details.get("fields", {}).get("status") or {}).get("name")
-                if blocker_status in (IssueStatus.DONE.value, IssueStatus.CLOSED.value):
+                # for a replacement fix instead. The flag tells the comment
+                # step this result was already checked, so model-direct
+                # postponements get the (Jira-fetching) check there while
+                # verifier-produced ones do not fetch twice.
+                state.dependency_drop_checked = True
+                finished_status = _blocker_finished_without_fix(dep_details)
+                if finished_status:
                     logger.info(
                         f"{state.jira_issue}: dependency {dep_issue_key} finished without a "
                         "Fixed in Build — asking for a replacement instead of postponing"
                     )
-                    _request_clarification(
+                    _clarify_dropped_dependency_fix(
                         state,
-                        (
-                            f"The dependency {dep_component} (issue {dep_issue_key}) finished "
-                            f"({blocker_status}) without ever getting a Fixed in Build — the fix "
-                            f"was dropped, so a rebuild of {package} can no longer pick it up and "
-                            "a postponement on this dependency would never be lifted."
-                        ),
-                        (
-                            "Please provide a replacement to build against (another issue "
-                            "carrying the fix, or a direct fix for this package), or close this "
-                            "issue as Won't Do if the rebuild is no longer wanted."
-                        ),
+                        package,
+                        dep_component,
+                        dep_issue_key,
+                        finished_status,
                     )
                     return comment_result()
                 # Otherwise the rebuild cannot pick up the fix yet: postpone
@@ -3456,6 +3523,38 @@ async def run_workflow(
             return "comment_in_jira"
 
         async def comment_in_jira(state):
+            # A dropped dependency fix can never lift the wait it would be
+            # posted under: the sweep re-triages consumers whose blocker
+            # finished without a build, so publishing this postponement —
+            # including one emitted directly by the triage model, which
+            # bypasses the rebuild verifier — would loop the ticket through
+            # triage forever. Convert it to a replacement-fix question
+            # instead. The verifier already ran this check for its own
+            # results (dependency_drop_checked), so only model-direct
+            # postponements fetch the blocker here. A failed or
+            # non-conclusive check keeps the postponement as published.
+            if (
+                state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+                and not state.dependency_drop_checked
+            ):
+                postponement_data = state.triage_result.data
+                state.dependency_drop_checked = True
+                dep_issue_key = getattr(postponement_data, "dependency_issue", None)
+                if dep_issue_key:
+                    finished_status = await _check_dropped_dependency_fix(dep_issue_key, gateway_tools)
+                    if finished_status:
+                        logger.info(
+                            f"{state.jira_issue}: dependency {dep_issue_key} finished "
+                            f"({finished_status}) without a Fixed in Build — asking for a "
+                            "replacement instead of publishing the postponement"
+                        )
+                        _clarify_dropped_dependency_fix(
+                            state,
+                            getattr(postponement_data, "package", None),
+                            getattr(postponement_data, "dependency_component", None),
+                            dep_issue_key,
+                            finished_status,
+                        )
             comment_text = state.triage_result.format_for_comment(
                 auto_chain=auto_chain,
                 triage_only=_defers_fix(state.triage_result.resolution, state.triage_only),

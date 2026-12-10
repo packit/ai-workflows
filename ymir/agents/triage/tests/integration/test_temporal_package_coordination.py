@@ -262,7 +262,7 @@ async def test_replacement_batch_recovers_finding_from_running_sponsored_sibling
     @activity.defn(name="check_triage_intent")
     async def check(request: TriagePublicationRequest, intent: TriageIntent) -> str | None:
         checks.append(intent.request_id)
-        return "Issue already has a pending package-stream finding." if published else None
+        return ingress.TriageSkipReason.PENDING_PACKAGE_FINDING if published else None
 
     @activity.defn(name="begin_triage_intent")
     async def begin(request: TriagePublicationRequest, intent: TriageIntent, skipped: bool) -> None:

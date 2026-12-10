@@ -4,6 +4,7 @@ import asyncio
 import os
 from collections import deque
 from dataclasses import dataclass
+from enum import StrEnum
 from hashlib import sha256
 
 from temporalio import activity, workflow
@@ -35,9 +36,13 @@ from ymir.common.constants import JiraLabels, is_sustaining_issue
 from ymir.common.models import IssueStatus
 from ymir.jira_issue_fetcher.jira_issue_fetcher import JiraIssueFetcher
 
-BUCKET_MISMATCH = "The requested triage bucket does not match the Jira sustaining label."
-ALREADY_IN_YMIR_WORKFLOW = "Issue has entered a Ymir workflow since discovery."
-PENDING_PACKAGE_FINDING = "Issue already has a pending package-stream finding."
+
+class TriageSkipReason(StrEnum):
+    BUCKET_MISMATCH = "The requested triage bucket does not match the Jira sustaining label."
+    ALREADY_IN_YMIR_WORKFLOW = "Issue has entered a Ymir workflow since discovery."
+    PENDING_PACKAGE_FINDING = "Issue already has a pending package-stream finding."
+
+
 _PRESERVED_AT_TRIAGE_START = {
     JiraLabels.TRIAGE_ONLY.value,
     JiraLabels.TODO.value,
@@ -80,14 +85,14 @@ async def check_triage_intent(request: TriagePublicationRequest, intent: TriageI
     if inputs.dry_run != request.dry_run:
         raise ApplicationError("Triage controller has Jira writes disabled", non_retryable=True)
     if is_sustaining_issue(inputs.labels) != (request.analysis.bucket == TriageBucket.SUSTAINING):
-        return BUCKET_MISMATCH
+        return TriageSkipReason.BUCKET_MISMATCH
     if inputs.status in {IssueStatus.CLOSED.value, IssueStatus.DONE.value}:
         return f"Issue is already {inputs.status}. Skipping processing."
     if intent.triggered_by == "discovery":
         if any(label.startswith("ymir_") for label in inputs.labels):
-            return ALREADY_IN_YMIR_WORKFLOW
+            return TriageSkipReason.ALREADY_IN_YMIR_WORKFLOW
         if not request.dry_run and await has_pending_finding(request.analysis.jira_issue, inputs.labels):
-            return PENDING_PACKAGE_FINDING
+            return TriageSkipReason.PENDING_PACKAGE_FINDING
     if intent.retry_label and intent.retry_label not in inputs.labels:
         return "Issue no longer has the retry or stale work label."
     return None
@@ -277,7 +282,7 @@ class TriageIngressWorkflow:
                 request = await _run_activity(prepare_triage_intent, intent)
                 await claim_triage_request(request)
                 skipped = await _run_activity(check_triage_intent, request, intent)
-                if not request.dry_run and skipped != BUCKET_MISMATCH:
+                if not request.dry_run and skipped != TriageSkipReason.BUCKET_MISMATCH:
                     if intent.triggered_by == "user":
                         await _run_activity(
                             acknowledge_triage_request,
@@ -288,8 +293,8 @@ class TriageIngressWorkflow:
                     await _run_activity(begin_triage_intent, request, intent, skipped is not None)
                 self._complete_admission(intent, "skipped" if skipped else "admitted", skipped)
                 if intent.coordination_workflow_id and skipped in (
-                    ALREADY_IN_YMIR_WORKFLOW,
-                    PENDING_PACKAGE_FINDING,
+                    TriageSkipReason.ALREADY_IN_YMIR_WORKFLOW,
+                    TriageSkipReason.PENDING_PACKAGE_FINDING,
                 ):
                     try:
                         sibling_item = await _run_activity(

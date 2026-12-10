@@ -23,7 +23,7 @@ async def test_triage_bucket_checks_jira_and_sets_reproducer_policy(monkeypatch,
 
     flexmock(ingress).should_receive("read_publication_inputs").replace_with(read_inputs).once()
     matched = sustaining_label == (bucket == TriageBucket.SUSTAINING)
-    expected = None if matched else ingress.BUCKET_MISMATCH
+    expected = None if matched else ingress.TriageSkipReason.BUCKET_MISMATCH
     assert await ingress.check_triage_intent(request, intent) == expected
 
 

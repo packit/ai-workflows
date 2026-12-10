@@ -227,7 +227,7 @@ async def test_admission_outcome_survives_closed_run_and_corrected_bucket(monkey
 
     @activity.defn(name="check_triage_intent")
     async def check(request: TriagePublicationRequest, intent: TriageIntent) -> str | None:
-        return ingress.BUCKET_MISMATCH if intent.bucket == TriageBucket.STANDARD else None
+        return ingress.TriageSkipReason.BUCKET_MISMATCH if intent.bucket == TriageBucket.STANDARD else None
 
     @activity.defn(name="begin_triage_intent")
     async def begin(request: TriagePublicationRequest, intent: TriageIntent, skipped: bool) -> None:
@@ -269,7 +269,7 @@ async def test_admission_outcome_survives_closed_run_and_corrected_bucket(monkey
         ),
     ):
         skipped = await submit_triage_admission(client, standard, receipt_workflow_id=receipt(standard))
-        assert skipped == {"status": "skipped", "detail": ingress.BUCKET_MISMATCH}
+        assert skipped == {"status": "skipped", "detail": ingress.TriageSkipReason.BUCKET_MISMATCH.value}
         first = client.get_workflow_handle(triage_issue_workflow_id(issue))
         await asyncio.wait_for(first.result(), timeout=15)
         # A lost script response must recover the same decision even after the

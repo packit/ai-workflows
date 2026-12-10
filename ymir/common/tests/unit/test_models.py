@@ -1087,6 +1087,11 @@ def test_not_directly_vulnerable_drops_unrenderable_sonames():
             "{color:red}libevil.so.2{color}",
             "[libevil.so.3|https://evil.example]",
             "lib evil.so.4",
+            # Formatting characters inside otherwise valid qualifiers are
+            # dropped just like in the soname body.
+            "libevil.so.5(bq. *forged quote*)",
+            "libevil.so.6(\nnewline in qualifier)",
+            "libevil.so.7(OPENSSL_3.0.3 )(64bit)",
             "",
             "x" * 300,
         ],
@@ -1114,7 +1119,11 @@ def test_applicability_result_drops_unrenderable_sonames():
         is_affected=True,
         explanation="Affected via the shared library only.",
         delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
-        linked_sonames=["libdep.so.3()(64bit)", "libevil.so.1\nbq. forged quote"],
+        linked_sonames=[
+            "libdep.so.3()(64bit)",
+            "libevil.so.1\nbq. forged quote",
+            "libevil.so.2(*bold qualifier*)",
+        ],
     )
 
     assert result.linked_sonames == ["libdep.so.3()(64bit)"]

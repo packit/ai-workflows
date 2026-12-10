@@ -816,6 +816,69 @@ async def test_unknown_delivery_dynamic_match_with_selected_consumer_build(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_selected_build_evidence_is_not_overridden_by_spec(tmp_path):
+    """The spec-only fallback never reruns once a consumer build was selected.
+
+    A selected build whose RPMs show no (or an incompatible) link is
+    authoritative: even with the header exposure assessed as absent, a
+    possibly stale spec must not turn that into not-directly-vulnerable.
+    """
+    fixed = _build("dep-2-1.el9", 100)
+    reference = BuildReference("RHEL-2", "closed", "pkg-3-1.el9", build=_build("pkg-3-1.el9", 20))
+    evidence = DependencyEvidence(
+        architectures=(ArchitectureDependencyEvidence("x86_64", None, ()),),
+        missing_architectures=frozenset(),
+        installable_rpm_count=1,
+    )
+
+    async def discover(_request):
+        return (reference,)
+
+    async def stream(_package, _fix_version, _candidate_build_ids=()):
+        return _stream(20)
+
+    def classify(**kwargs):
+        assert kwargs.get("consumer_build") is not None, "spec-only pass must not run"
+        return LinkModeEvidence(LinkMode.UNKNOWN)
+
+    async def architectures(_build):
+        return frozenset({"x86_64"})
+
+    async def logs(_nevr, _architectures):
+        return InstalledLogSet((InstalledLog("x86_64", "url", "log"),), frozenset())
+
+    async def rpm_names(_build):
+        return InstallableRpmSet(frozenset({"dep"}))
+
+    async def inspect(_logs, _component, _rpms, _required_nevr):
+        return evidence
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("get_stream_builds").once().replace_with(stream)
+    # Exactly one classification: with the selected consumer build. A second,
+    # spec-only pass (consumer_build=None) must never run.
+    flexmock(verification).should_receive("classify_dependency_consumption").once().replace_with(classify)
+    flexmock(verification).should_receive("_build_architectures").once().replace_with(architectures)
+    flexmock(verification).should_receive("fetch_installed_package_logs").once().replace_with(logs)
+    flexmock(verification).should_receive("get_installable_rpm_names").once().replace_with(rpm_names)
+    flexmock(verification).should_receive("inspect_dependency_use").once().replace_with(inspect)
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.UNKNOWN,
+        applicability_header_exposure=False,
+        dependency_component="dep",
+        spec_path=tmp_path / "pkg.spec",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.REBUILD_NEEDED
+
+
+@pytest.mark.asyncio
 async def test_compiled_in_delivery_keeps_existing_verdicts(tmp_path):
     """A compiled-in consumer goes through the normal buildroot verification."""
     fixed = _build("dep-2-1.el9", 100)

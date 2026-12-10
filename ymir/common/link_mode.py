@@ -32,11 +32,12 @@ from ymir.common.models import DeliveryMode
 # Versioned capabilities are retained and matched against the dependency's
 # provides exactly: if the fixed library drops a symbol version the consumer
 # requires, the capability no longer matches and no dynamic verdict is
-# returned. The undetectable residue — a consumer with only bare soname
-# requires against a library that keeps its soname but drops symbols — is
-# documented in docs/not-directly-vulnerable.md (Limitations).
+# returned. ``base`` is the soname without capability or bitness qualifier,
+# used to tell whether a requirement targets a library the dependency
+# provides at all (only then may a missing capability veto a match — the
+# consumer's other requirements are none of this dependency's business).
 _SONAME_RE = re.compile(
-    r"^lib[\w.+-]+\.so(\.\d+)*"
+    r"^(?P<base>lib[\w.+-]+\.so(\.\d+)*)"
     r"(\((?P<capability>[\w.+-]*)\))?"
     r"(\(64bit\))?$"
 )
@@ -218,6 +219,12 @@ def _keep_sonames(names: frozenset[str]) -> frozenset[str]:
     return frozenset(name for name in names if _SONAME_RE.match(name))
 
 
+def _soname_base(name: str) -> str | None:
+    """Strip the capability and bitness qualifier from a soname dependency."""
+    match = _SONAME_RE.match(name)
+    return match.group("base") if match else None
+
+
 def _sonames_by_arch(build: BrewBuild | None, dep_type: int) -> dict[str, frozenset[str]]:
     names_by_arch = _build_dep_names_by_arch(build, dep_type)
     result: dict[str, frozenset[str]] = {}
@@ -248,6 +255,22 @@ def get_build_provided_sonames(build: BrewBuild) -> frozenset[str]:
     """Shared-library sonames provided by a build's binary RPMs (all architectures)."""
     per_arch = get_build_provided_sonames_by_arch(build)
     return frozenset().union(*per_arch.values()) if per_arch else frozenset()
+
+
+def _unknown_after_devel_check(
+    signals: SpecSignals, provided: frozenset[str], reasons: list[str]
+) -> LinkModeEvidence:
+    """Finish classification after soname matching found nothing conclusive."""
+    if signals.devel_buildreq and not provided:
+        # devel-only dependency with no runtime shared library: likely compiled in
+        return LinkModeEvidence(
+            LinkMode.UNKNOWN,
+            reasons=(*reasons, "devel-only dependency; shared library not identified"),
+        )
+    return LinkModeEvidence(
+        LinkMode.UNKNOWN,
+        reasons=(*reasons, "no dynamic soname match and no static/vendored markers"),
+    )
 
 
 def classify_dependency_consumption(
@@ -298,12 +321,28 @@ def classify_dependency_consumption(
     if required_by_arch:
         linked: set[str] = set()
         for arch in sorted(required_by_arch):
-            match = provided_by_arch.get(arch, frozenset()) & required_by_arch[arch]
+            provided_here = provided_by_arch.get(arch, frozenset())
+            match = provided_here & required_by_arch[arch]
             if not match:
                 reasons.append(
                     f"consumer requires sonames on {arch} that the fixed dependency does not provide there"
                 )
                 return LinkModeEvidence(LinkMode.UNKNOWN, reasons=tuple(reasons))
+            # A surviving match must not mask a dropped capability: every
+            # consumer requirement that targets a soname the dependency
+            # provides there must be satisfied in full. Without this, a
+            # library keeping the bare soname but dropping a symbol version
+            # would still look dynamically linked to a consumer requiring
+            # both. Requirements of OTHER libraries are not this
+            # dependency's business and never veto the verdict.
+            provided_bases = {_soname_base(name) for name in provided_here}
+            for required_name in sorted(required_by_arch[arch]):
+                if _soname_base(required_name) in provided_bases and required_name not in provided_here:
+                    reasons.append(
+                        f"consumer requires {required_name} on {arch} but the fixed "
+                        "dependency no longer provides that capability"
+                    )
+                    return LinkModeEvidence(LinkMode.UNKNOWN, reasons=tuple(reasons))
             linked |= match
         reasons.append(
             f"consumer requires sonames provided by the fixed dependency on all "
@@ -313,10 +352,28 @@ def classify_dependency_consumption(
             LinkMode.DYNAMIC, dynamic_sonames=tuple(sorted(linked)), reasons=tuple(reasons)
         )
 
-    # Fallback when there is no consumer build yet (or it has no soname
-    # Requires): spec-declared Requires sonames, matched package-wide —
-    # spec declarations carry no architecture information.
+    if consumer_build is not None:
+        # The selected build's RPMs require no sonames of the dependency on
+        # any architecture: what shipped is authoritative. Even a spec that
+        # still declares the Requires cannot claim a runtime link the
+        # binaries do not have, so no spec fallback may run here.
+        reasons.append("selected build's RPMs require no sonames of the fixed dependency")
+        return _unknown_after_devel_check(signals, provided, reasons)
+
+    # Fallback when there is no consumer build yet: spec-declared Requires
+    # sonames, matched package-wide — spec declarations carry no
+    # architecture information. The same capability-completeness rule as
+    # above applies.
     required = signals.declared_sonames
+    provided_bases = {_soname_base(name) for name in provided}
+    dropped = sorted(
+        name for name in required if _soname_base(name) in provided_bases and name not in provided
+    )
+    if dropped:
+        reasons.append(
+            f"spec requires capabilities the fixed dependency no longer provides: {', '.join(dropped)}"
+        )
+        return LinkModeEvidence(LinkMode.UNKNOWN, reasons=tuple(reasons))
 
     linked_package_wide = tuple(sorted(provided & required))
     if linked_package_wide:
@@ -325,12 +382,4 @@ def classify_dependency_consumption(
         )
         return LinkModeEvidence(LinkMode.DYNAMIC, dynamic_sonames=linked_package_wide, reasons=tuple(reasons))
 
-    if signals.devel_buildreq and not provided:
-        # devel-only dependency with no runtime shared library: likely compiled in
-        return LinkModeEvidence(
-            LinkMode.UNKNOWN, reasons=("devel-only dependency; shared library not identified",)
-        )
-
-    return LinkModeEvidence(
-        LinkMode.UNKNOWN, reasons=("no dynamic soname match and no static/vendored markers",)
-    )
+    return _unknown_after_devel_check(signals, provided, reasons)

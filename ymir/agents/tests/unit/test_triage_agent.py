@@ -4226,6 +4226,7 @@ async def _run_rebuild_verification_step(
     applicability_delivery_evidence=None,
     applicability_linked_sonames=(),
     fixed_in_build="dep-1-1.el9",
+    dep_status="In Progress",
     verdict,
     buildroot_in_buildroot=True,
     rebuild_requested=False,
@@ -4257,7 +4258,13 @@ async def _run_rebuild_verification_step(
             )
             captured["clone_repository"] = kwargs["repository"]
             return None
-        return {"fields": {"security": None, FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build}}
+        return {
+            "fields": {
+                "security": None,
+                "status": {"name": dep_status},
+                FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build,
+            }
+        }
 
     captured = {}
 
@@ -4807,6 +4814,39 @@ async def test_rebuild_postponed_when_dependency_has_no_fixed_build(monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["Done", "Closed"])
+async def test_finished_blocker_never_recreates_the_postponement(monkeypatch, tmp_path, terminal_status):
+    """A rebuild against a finished, fix-less dependency asks a human, not waits.
+
+    The dependency sweep re-triages consumers whose blocker finished without
+    a Fixed in Build. If this re-triage re-validated the same rebuild against
+    that dependency and postponed on it again, the sweep would requeue the
+    ticket forever. The dropped fix can never lift the wait, so the verifier
+    must break the loop and request a replacement.
+    """
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        fixed_in_build=None,
+        dep_status=terminal_status,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert not isinstance(data, PostponedData)
+    assert f"finished ({terminal_status}) without ever getting a Fixed in Build" in data.findings
+    assert "replacement" in data.additional_info_needed
+
+
+@pytest.mark.asyncio
 async def test_dynamic_consumer_resolves_without_fixed_build(monkeypatch, tmp_path):
     """A confirmed runtime-shared-library consumer needs no dependency build."""
 
@@ -4835,6 +4875,36 @@ async def test_dynamic_consumer_resolves_without_fixed_build(monkeypatch, tmp_pa
     assert data.linked_sonames == ["libdep.so.3()(64bit)"]
     assert "*Linked Library*: libdep.so.3()(64bit)" in state.triage_result.format_for_comment()
     assert data.evidence == "spec Requires: libdep.so.3"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_consumer_resolution_survives_a_finished_blocker(monkeypatch, tmp_path):
+    """The verified runtime-only decision stands even when the fix is dropped.
+
+    A confirmed runtime-shared-library consumer resolves without needing the
+    dependency build regardless of the dependency's fate: the ticket's own
+    conclusion (not a vulnerability of this package) does not hinge on the
+    dependency ever shipping, so a finished blocker must not turn it into a
+    clarification.
+    """
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run for a runtime-only consumer")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_delivery_evidence="spec Requires: libdep.so.3",
+        fixed_in_build=None,
+        dep_status="Closed",
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    assert isinstance(state.triage_result.data, NotDirectlyVulnerableData)
 
 
 @pytest.mark.asyncio

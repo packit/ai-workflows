@@ -2627,6 +2627,32 @@ async def run_workflow(
                         ),
                     )
                     return comment_result()
+                # A blocker that FINISHED without ever getting a Fixed in
+                # Build can never lift this wait: restoring the postponement
+                # would send this ticket around the loop forever (sweep
+                # re-triage → same rebuild → same postponement). Ask a human
+                # for a replacement fix instead.
+                blocker_status = (dep_details.get("fields", {}).get("status") or {}).get("name")
+                if blocker_status in (IssueStatus.DONE.value, IssueStatus.CLOSED.value):
+                    logger.info(
+                        f"{state.jira_issue}: dependency {dep_issue_key} finished without a "
+                        "Fixed in Build — asking for a replacement instead of postponing"
+                    )
+                    _request_clarification(
+                        state,
+                        (
+                            f"The dependency {dep_component} (issue {dep_issue_key}) finished "
+                            f"({blocker_status}) without ever getting a Fixed in Build — the fix "
+                            f"was dropped, so a rebuild of {package} can no longer pick it up and "
+                            "a postponement on this dependency would never be lifted."
+                        ),
+                        (
+                            "Please provide a replacement to build against (another issue "
+                            "carrying the fix, or a direct fix for this package), or close this "
+                            "issue as Won't Do if the rebuild is no longer wanted."
+                        ),
+                    )
+                    return comment_result()
                 # Otherwise the rebuild cannot pick up the fix yet: postpone
                 # (the pre-dynamic-analysis behavior) instead of queueing a
                 # rebuild against an unfixed buildroot.

@@ -181,7 +181,7 @@ def _should_update_jira(
 
 
 async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, available_tools) -> bool:
-    """Inspect the issue's existing comments for a Ymir Triage comment that already records ``resolution``.
+    """Whether the issue's newest Ymir Triage comment already records ``resolution``.
 
     Matching is on the marker plus the resolution's ``value`` (e.g.
     ``postponed_no_patch``) rather than the rendered ``*Resolution*:`` line:
@@ -189,7 +189,9 @@ async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, ava
     wiki markup is dropped and text nodes are space-joined by ``extract_text_from_adf`,
     but the snake_case value carries no markup and survives intact.
     A genuine resolution change (e.g. ``postponed_pr_pending`` -> ``postponed_no_patch``)
-    finds no match and is not suppressed.
+    finds no match and is not suppressed. Only the newest Triage comment counts:
+    after postponed -> backport -> postponed, the backport comment would
+    otherwise stay the newest result, which a ymir_todo_reproducer re-run reads.
     """
     details = await run_tool(
         "get_jira_details",
@@ -198,11 +200,26 @@ async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, ava
     )
     comments = details.get("fields", {}).get("comment", {}).get("comments", [])
     marker = YMIR_COMMENT_MARKER.substitute(AGENT_TYPE="Triage")
-    for comment in comments:
+    for comment in reversed(comments):
         body = extract_text_from_adf(comment.get("body", ""))
-        if marker in body and resolution.value in body:
-            return True
+        if marker in body:
+            return resolution.value in body
     return False
+
+
+async def _keep_result_for_reproducer(state, available_tools) -> bool:
+    """Whether to post an otherwise silent triage result so a later ymir_todo_reproducer can read it.
+
+    The fix MR carries the same result, but no MR exists when the fix fails.
+    Only packages with the reproducer enabled can use it.
+    """
+    if state.triage_result.resolution not in (Resolution.BACKPORT, Resolution.REBASE, Resolution.REBUILD):
+        return False
+    try:
+        config = await tasks.fetch_reproducer_config(state.triage_result.data.package, available_tools)
+    except InvalidReproducerConfigError:
+        return False
+    return config.enabled
 
 
 # Jira rejects comment bodies longer than ~32k characters; leave headroom for
@@ -245,6 +262,7 @@ def _terminal_ymir_labels(labels: list[str]) -> list[str]:
         JiraLabels.WAITING_FOR_SIBLINGS.value,
         JiraLabels.TODO.value,
         JiraLabels.TODO_TRIAGE.value,
+        JiraLabels.TODO_REPRODUCER.value,
         JiraLabels.TRIAGE_ONLY.value,
         JiraLabels.MR_CLOSED.value,
         JiraLabels.APPLICABILITY_CONFIDENCE_LOW.value,
@@ -469,7 +487,9 @@ def _build_reproducer_input(state) -> ReproducerInputSchema | None:
     )
 
 
-async def _enqueue_reproducer(redis, state, user_triggered: bool, gateway_tools) -> None:
+async def _enqueue_reproducer(
+    redis, state, user_triggered: bool, gateway_tools, dry_run: bool = False
+) -> None:
     """Push a reproducer job when triage resolution is eligible."""
     if state.triage_result is None:
         return
@@ -511,6 +531,14 @@ async def _enqueue_reproducer(redis, state, user_triggered: bool, gateway_tools)
     task = Task(metadata=reproducer_input.model_dump(), user_triggered=user_triggered)
     await fix_await(redis.lpush(queue, task.model_dump_json()))
     logger.info("Pushed %s to %s", state.jira_issue, queue)
+    # This run answers a ymir_todo_reproducer left on the issue (e.g. next to
+    # ymir_todo); otherwise the label would start a second run after this one.
+    await tasks.set_jira_labels(
+        jira_issue=state.jira_issue,
+        labels_to_remove=[JiraLabels.TODO_REPRODUCER.value],
+        dry_run=dry_run,
+        user_triggered=user_triggered,
+    )
 
 
 def _map_version_to_module_branch(version: str, summary: str, downstream_component: str) -> str | None:
@@ -2889,7 +2917,7 @@ async def run_workflow(
                 user_triggered=user_triggered,
                 requires_manual_branch_creation=state.hold_for_manual_branch_creation,
                 triage_only=state.triage_only,
-            ):
+            ) and not await _keep_result_for_reproducer(state, gateway_tools):
                 logger.info(
                     f"Skipping Jira comment for {state.jira_issue} "
                     f"(resolution={state.triage_result.resolution.value}, not user-triggered)"
@@ -3665,7 +3693,9 @@ async def main() -> None:
                         logger.info("Modular issue %s — skipping reproducer queue", input.issue)
                     elif enqueue_reproducer:
                         async with mcp_tools(os.environ["MCP_GATEWAY_URL"]) as gateway_tools:
-                            await _enqueue_reproducer(redis, state, user_triggered, gateway_tools)
+                            await _enqueue_reproducer(
+                                redis, state, user_triggered, gateway_tools, dry_run=dry_run
+                            )
                     else:
                         logger.info(
                             "TRIAGE_ENQUEUE_REPRODUCER disabled, skipping reproducer queue for %s",

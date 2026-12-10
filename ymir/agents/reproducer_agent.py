@@ -6,6 +6,7 @@ import re
 import sys
 import traceback
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -21,7 +22,7 @@ import ymir.agents.tasks as tasks
 from ymir.agents.constants import I_AM_YMIR, mr_description_footer
 from ymir.agents.observability import setup_observability
 from ymir.agents.reasoning_agent import ReasoningAgent
-from ymir.agents.tasks import InvalidReproducerConfigError
+from ymir.agents.tasks import InvalidReproducerConfigError, ReproducerConfigUnavailableError
 from ymir.agents.tf_cleanup_middleware import TFReservationCleanupMiddleware
 from ymir.agents.utils import (
     check_subprocess,
@@ -37,6 +38,7 @@ from ymir.agents.utils import (
 )
 from ymir.common.base_utils import fix_await, redis_client, run_task_loop, verify_no_sa_token
 from ymir.common.constants import (
+    GITLAB_GROUPS,
     GITLAB_MR_PAGE_SIZE,
     REPRODUCER_TEST_REPOSITORY_HOST,
     JiraLabels,
@@ -1376,6 +1378,82 @@ def _reviewer_lookup_branch(input_data: InputSchema) -> str | None:
     return None
 
 
+# Only project members can set labels, so these mark an MR that Ymir opened.
+_FIX_MR_LABELS = frozenset({"ymir_backport", "ymir_rebase", "ymir_rebuild"})
+
+
+def _links_issue(description: str, jira_issue: str) -> bool:
+    """Whether format_jira_links_for_mr() put jira_issue in this MR description."""
+    return f"Jira: [{jira_issue}](" in description or f"\n- [{jira_issue}](" in description
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    """Parse a Jira or GitLab ISO 8601 timestamp; None when absent, malformed or without a zone."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+async def _with_fix_mr_triage_context(input_data: InputSchema, available_tools) -> InputSchema:
+    """Hand the description of the issue's newest fix MR to the reproducer, if it is current.
+
+    The fix MR is the only lasting record of an automated triage result when
+    triage posted none to Jira. Its description carries the triage details and,
+    for a backport, the patch URLs. A closed MR was abandoned, unless
+    consolidation closed it (its fix lives on in the consolidated MR). One
+    opened before Ymir's newest triage result in Jira (``triage_result_created``)
+    was superseded by it; then the Jira comment, if any, stays the context.
+    """
+    superseded_before = _parse_timestamp(input_data.triage_result_created)
+    newest: tuple[datetime | None, dict] | None = None
+    for group in GITLAB_GROUPS:
+        project = f"redhat/{group}/{input_data.package}"
+        try:
+            mrs = await run_tool(
+                "search_gitlab_project_mrs",
+                available_tools=available_tools,
+                project=project,
+                search=input_data.jira_issue,
+            )
+        except Exception as e:
+            logger.warning("Could not search %s for the fix MR of %s: %s", project, input_data.jira_issue, e)
+            continue
+        for mr in mrs:
+            description = mr.get("description") or ""
+            labels = mr.get("labels") or []
+            # A consolidated MR embeds the triage details of every source MR.
+            if (
+                (mr.get("state") == "closed" and JiraLabels.MR_CONSOLIDATED.value not in labels)
+                or not _FIX_MR_LABELS.intersection(labels)
+                or not _links_issue(description, input_data.jira_issue)
+                or description.count("<summary>Triage Details</summary>") != 1
+            ):
+                continue
+            created = _parse_timestamp(mr.get("created_at"))
+            if superseded_before is not None and (created is None or created <= superseded_before):
+                logger.info(
+                    "Fix MR %s predates the newest triage result of %s - not using it",
+                    mr.get("url"),
+                    input_data.jira_issue,
+                )
+                continue
+            if newest is None or (created is not None and (newest[0] is None or created > newest[0])):
+                newest = (created, mr)
+    if newest is None:
+        logger.info("No current fix MR for %s", input_data.jira_issue)
+        return input_data
+    mr = newest[1]
+    logger.info("Using the triage context from %s for %s", mr.get("url"), input_data.jira_issue)
+    description = (mr.get("description") or "").strip()
+    return input_data.model_copy(
+        update={"triage_summary": f"Description of the fix MR {mr.get('url')}:\n\n{description}"}
+    )
+
+
 async def _reproducer_enabled_for_package(
     package: str,
     jira_issue: str,
@@ -1383,10 +1461,22 @@ async def _reproducer_enabled_for_package(
     *,
     dry_run: bool,
     user_triggered: bool,
+    run_when_disabled: bool = False,
 ) -> PackageReproducerConfig | None:
-    """Return the enabled package config, or None when it cannot run."""
+    """Return the package config to run with, or None when it cannot run.
+
+    A disabled package runs only when a maintainer asked for it
+    (``run_when_disabled``); a malformed ymir.yaml never runs.
+
+    Raises:
+        ReproducerConfigUnavailableError: ``run_when_disabled`` and ymir.yaml
+            could not be read; running with the defaults could use the wrong
+            test repository, so the caller retries.
+    """
     try:
-        config = await tasks.fetch_reproducer_config(package, gateway_tools)
+        config = await tasks.fetch_reproducer_config(
+            package, gateway_tools, raise_on_fetch_error=run_when_disabled
+        )
     except InvalidReproducerConfigError as e:
         logger.warning("Invalid reproducer config for %s: %s", package, e)
         if not dry_run:
@@ -1405,6 +1495,9 @@ async def _reproducer_enabled_for_package(
         return None
 
     if not config.enabled:
+        if run_when_disabled:
+            logger.info("Reproducer not enabled for %s, running it as requested by %s", package, jira_issue)
+            return config
         logger.info("Reproducer not enabled for %s, skipping", package)
         return None
 
@@ -2105,15 +2198,27 @@ async def main() -> None:
 
             call_meta = {"jira_issue": input_data.jira_issue, "package": input_data.package}
             async with mcp_tools(os.getenv("MCP_GATEWAY_URL"), call_meta=call_meta) as gateway_tools:
-                reproducer_config = await _reproducer_enabled_for_package(
-                    input_data.package,
-                    input_data.jira_issue,
-                    gateway_tools,
-                    dry_run=dry_run,
-                    user_triggered=user_triggered,
-                )
-                if reproducer_config is None or not reproducer_config.enabled:
+                try:
+                    reproducer_config = await _reproducer_enabled_for_package(
+                        input_data.package,
+                        input_data.jira_issue,
+                        gateway_tools,
+                        dry_run=dry_run,
+                        user_triggered=user_triggered,
+                        run_when_disabled=input_data.run_when_disabled,
+                    )
+                except ReproducerConfigUnavailableError as e:
+                    logger.warning("%s; retrying the reproducer for %s later", e, input_data.jira_issue)
+                    await retry(
+                        task,
+                        ErrorData(details=str(e), jira_issue=input_data.jira_issue),
+                        delay_seconds=retry_delay_seconds,
+                    )
                     return
+                if reproducer_config is None:
+                    return
+                if input_data.read_triage_from_fix_mr:
+                    input_data = await _with_fix_mr_triage_context(input_data, gateway_tools)
 
             lock_id = await resolve_reproducer_lock_id(
                 input_data.cve_id,

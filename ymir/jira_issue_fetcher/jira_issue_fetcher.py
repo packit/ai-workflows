@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin
@@ -34,12 +35,14 @@ import requests
 from ymir.common.base_utils import fix_await, get_jira_auth_headers, redis_client
 from ymir.common.constants import (
     JIRA_SEARCH_PATH,
+    YMIR_COMMENT_MARKER,
     JiraLabels,
     RedisQueues,
     is_sustaining_deployment,
     is_sustaining_issue,
 )
-from ymir.common.issue_lock import WORKFLOW_LOCK_PREFIXES
+from ymir.common.cve import extract_cve_ids
+from ymir.common.issue_lock import WORKFLOW_LOCK_PREFIXES, acquire_issue_lock, release_issue_lock
 from ymir.common.logging_setup import configure_logging
 from ymir.common.merge_queue import SubmitResult, submit_merge_job
 from ymir.common.models import (
@@ -48,10 +51,16 @@ from ymir.common.models import (
     ErrorListEntry,
     OpenEndedAnalysisData,
     RebaseOutputSchema,
+    ReproducerInputSchema,
     Task,
     TriageInputSchema,
 )
-from ymir.common.version_utils import construct_internal_branch_name, parse_rhel_version
+from ymir.common.version_utils import (
+    construct_internal_branch_name,
+    detect_modular_issue,
+    extract_downstream_package,
+    parse_rhel_version,
+)
 
 configure_logging(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -59,6 +68,16 @@ logger = logging.getLogger(__name__)
 # Name of the Jira group that membership in identifies a Red Hat Employee.
 # Matches the value used by ymir/tools/privileged/jira.py.
 _RH_EMPLOYEE_GROUP = "Red Hat Employee"
+
+# A ymir_todo_reproducer re-run hands Ymir's newest triage result comment
+# (TriageOutputSchema.format_for_comment) to the reproducer as it is; these only
+# tell which result it is.
+_TRIAGE_COMMENT_MARKER = YMIR_COMMENT_MARKER.substitute(AGENT_TYPE="Triage")
+_TRIAGE_RESOLUTION_RE = re.compile(r"^\*Resolution\*: (\S+)$", re.MULTILINE)
+# Not-affected and open-ended results have no *Resolution* line.
+_TRIAGE_NOT_AFFECTED_RE = re.compile(r"^\*Recommendation: Not a Bug / ", re.MULTILINE)
+_TRIAGE_OPEN_ENDED_RE = re.compile(r"^\*Recommendation\*: ", re.MULTILINE)
+_FIX_RESOLUTIONS = ("backport", "rebase", "rebuild")
 
 
 def _issue_key_from_metadata(value: object) -> str | None:
@@ -99,8 +118,18 @@ class JiraIssueFetcher:
         JiraLabels.REPRODUCER_IN_PROGRESS.value,
     )
 
+    # Both fetcher CronJobs can see the same ymir_todo_reproducer issue; the claim
+    # outlasts a fetcher cycle so only one of them pushes it.
+    REPRODUCER_TRIGGER_LOCK_TTL_MS = 20 * 60 * 1000
+    REPRODUCER_TRIGGER_LOCK_PREFIX = "lock:reproducer_trigger:"
+
     def __init__(self):
         self.jira_url = os.environ["JIRA_URL"]
+        # Ymir triage comments from these accounts count, like in the sweeps.
+        self.trusted_commenter_emails = {
+            os.environ["JIRA_EMAIL"],
+            *filter(None, os.getenv("JIRA_TRUSTED_COMMENTER_EMAILS", "").split(",")),
+        }
         self.redis_url = os.environ["REDIS_URL"]
 
         # Allow query override from environment. Component exclusions live in the
@@ -409,6 +438,7 @@ class JiraIssueFetcher:
             JiraLabels.TODO.value,
             JiraLabels.TODO_TRIAGE.value,
             JiraLabels.TRIAGE_ONLY.value,
+            JiraLabels.TODO_REPRODUCER.value,
             JiraLabels.APPLICABILITY_CONFIDENCE_LOW.value,
             JiraLabels.APPLICABILITY_CONFIDENCE_MEDIUM.value,
             JiraLabels.APPLICABILITY_CONFIDENCE_HIGH.value,
@@ -439,6 +469,7 @@ class JiraIssueFetcher:
 
         fields = [
             "key",  # Issue key (e.g., RHEL-12345)
+            "summary",  # CVE IDs for ymir_todo_reproducer tasks
             "labels",  # Issue labels
             "components",  # Issue components
             "customfield_10669",  # Downstream Component Name
@@ -699,6 +730,34 @@ class JiraIssueFetcher:
                 logger.warning("Failed to parse queued reproducer task: %s", error)
         return issue_keys
 
+    async def _get_pending_issue_keys(self, redis_conn: redis.Redis) -> set[str]:
+        """Return issue keys with a task still waiting in an input queue.
+
+        Unlike ``_get_existing_issue_keys`` this leaves out the error, open-ended
+        and completed lists: they record past runs, not work about to happen.
+        """
+        issue_keys = await self._get_queued_triage_issue_keys(redis_conn)
+        issue_keys |= await self._get_queued_reproducer_issue_keys(redis_conn)
+        queue_names = RedisQueues.input_queues() - {
+            RedisQueues.TRIAGE_QUEUE.value,
+            RedisQueues.TRIAGE_QUEUE_TODO.value,
+            RedisQueues.TRIAGE_QUEUE_SUSTAINING.value,
+            RedisQueues.TRIAGE_QUEUE_SUSTAINING_TODO.value,
+            RedisQueues.REPRODUCER_QUEUE.value,
+            RedisQueues.REPRODUCER_QUEUE_TODO.value,
+        }
+        for queue_name in sorted(queue_names):
+            for item in await fix_await(redis_conn.lrange(queue_name, 0, -1)):
+                try:
+                    task = Task.model_validate_json(item)
+                except ValueError as error:
+                    logger.warning("Failed to parse item from %s: %s", queue_name, error)
+                    continue
+                issue_key = _issue_key_from_metadata((task.metadata or {}).get("jira_issue"))
+                if issue_key:
+                    issue_keys.add(issue_key)
+        return issue_keys
+
     async def _get_queue_depth(self, redis_conn: redis.Redis) -> int:
         """Return queued and delayed triage work counted by backlog throttling."""
         depth = await fix_await(
@@ -740,8 +799,11 @@ class JiraIssueFetcher:
             retry_needed_keys = set()
             triage_only_keys = set()
             queued_triage_keys: set[str] | None = None
+            pending_keys: set[str] | None = None
+            reproducer_triggered: dict[str, ReproducerInputSchema] = {}
             # Extend existing_keys with issues that have Ymir labels (except ymir_retry_needed,
-            # ymir_todo and ymir_todo_triage, which all signal a re-run is wanted).
+            # ymir_todo, ymir_todo_triage and ymir_todo_reproducer, which all signal a re-run
+            # is wanted).
             for issue in issues:
                 issue_key = issue.get("key")
                 if not issue_key:
@@ -832,6 +894,35 @@ class JiraIssueFetcher:
                     user_triggered_keys.add(issue_key)
                     if trigger_label == JiraLabels.TODO_TRIAGE.value:
                         triage_only_keys.add(issue_key)
+                    continue
+
+                # In-progress issues fall through so stale-label recovery still runs.
+                reproducer_label = JiraLabels.TODO_REPRODUCER.value
+                if reproducer_label in ymir_labels and not has_in_progress:
+                    # Only a task still waiting in a queue blocks the trigger; error and
+                    # open-ended entries are past runs, which it is there to redo.
+                    if pending_keys is None:
+                        pending_keys = await self._get_pending_issue_keys(redis_conn)
+                    if normalized_issue_key in pending_keys or issue_key in reproducer_triggered:
+                        logger.info(f"Issue {issue_key} is already queued - leaving its {reproducer_label}")
+                        continue
+                    existing_keys.add(issue_key)
+                    # The other deployment's fetcher owns it; leave the label for that one.
+                    if is_sustaining_deployment() != is_sustaining_issue(labels):
+                        logger.info(
+                            f"Skipping issue {issue_key} - bucket mismatch, leaving its {reproducer_label}"
+                        )
+                        continue
+                    try:
+                        reproducer_input = self._reproducer_trigger_input(issue)
+                    except Exception as e:
+                        logger.error(
+                            f"Error preparing the reproducer run for {issue_key}: {e}; "
+                            f"leaving its {reproducer_label}"
+                        )
+                        continue
+                    if reproducer_input is not None:
+                        reproducer_triggered[issue_key] = reproducer_input
                     continue
 
                 # Safety net for tasks lost to a hard crash/OOM/SIGKILL (planned
@@ -980,6 +1071,8 @@ class JiraIssueFetcher:
                         # so clear a persisted triage-only marker along with it.
                         if not triage_only and JiraLabels.TRIAGE_ONLY.value in fields.get("labels", []):
                             labels_to_consume.append(JiraLabels.TRIAGE_ONLY.value)
+                        # ymir_todo_reproducer stays: triage removes it when it queues the
+                        # reproducer itself, otherwise it fires once this run has finished.
                     elif retry_needed:
                         labels_to_consume = [JiraLabels.RETRY_NEEDED.value]
 
@@ -1029,12 +1122,160 @@ class JiraIssueFetcher:
                     logger.error(f"Error pushing issue {issue.get('key', 'unknown')} to queue: {e}")
                     continue
 
-            logger.info(f"Successfully pushed {pushed_count}/{len(issues)} issues to triage_queue")
+            for issue_key, reproducer_input in reproducer_triggered.items():
+                if effective_max_issues is not None and pushed_count >= effective_max_issues:
+                    logger.info(f"Reached per-cycle push limit ({effective_max_issues})")
+                    break
+                try:
+                    if await self._push_reproducer_trigger(redis_conn, issue_key, reproducer_input):
+                        pushed_count += 1
+                except Exception as e:
+                    logger.error(f"Error pushing reproducer task for {issue_key}: {e}")
+
+            logger.info(
+                f"Successfully pushed {pushed_count}/{len(issues)} issues to triage/reproducer queues"
+            )
             if skipped_count > 0:
                 logger.info(f"Skipped {skipped_count} issues that already exist in queue")
             if modular_count > 0:
                 logger.info(f"Skipped {modular_count} modular issues")
             return pushed_count
+
+    def _reproducer_trigger_input(self, issue: dict[str, Any]) -> ReproducerInputSchema | None:
+        """Build the task for a trusted ymir_todo_reproducer, or remove the label and return None."""
+        issue_key = issue["key"]
+        fields = issue.get("fields") or {}
+        label = JiraLabels.TODO_REPRODUCER.value
+
+        try:
+            is_rh_employee = self._label_added_by_rh_employee(issue_key, label=label)
+        except requests.RequestException as e:
+            logger.warning(
+                f"Transient error verifying {label} author on {issue_key}: {e}; skipping this sweep"
+            )
+            return None
+
+        downstream_component = fields.get("customfield_10669")
+        package = extract_downstream_package(downstream_component)
+        if not is_rh_employee:
+            skip_reason = "the label was not added by a Red Hat Employee"
+        elif not package:
+            skip_reason = "it has no Downstream Component Name"
+        elif detect_modular_issue(fields.get("summary"), downstream_component, package):
+            # Triage never queues the reproducer for modular issues either.
+            skip_reason = f"it is a modular issue ({downstream_component})"
+        else:
+            skip_reason = None
+        if skip_reason:
+            logger.warning(f"Issue {issue_key} has {label} but {skip_reason} - removing the label")
+            self._remove_reproducer_label(issue_key)
+            return None
+
+        try:
+            triage_context, triage_result_created = self._latest_triage_context(issue_key)
+        except requests.RequestException as e:
+            logger.warning(
+                f"Transient error reading triage comments on {issue_key}: {e}; skipping this sweep"
+            )
+            return None
+        if triage_context is None:
+            source = "no usable triage result in Jira, the reproducer reads the fix MR"
+        else:
+            source = "triage context from the latest triage result, unless the fix MR is newer"
+        logger.info(
+            f"Issue {issue_key} has {label} added by an RH employee - marking for reproducer run ({source})"
+        )
+        fix_versions = fields.get("fixVersions") or []
+        return ReproducerInputSchema(
+            jira_issue=issue_key,
+            package=package,
+            cve_id=extract_cve_ids(fields.get("summary")),
+            fix_version=next((fv.get("name") for fv in fix_versions if fv.get("name")), None),
+            target_branch=self._resolve_branch_from_fix_versions(fix_versions),
+            triage_summary=triage_context,
+            read_triage_from_fix_mr=True,
+            triage_result_created=triage_result_created,
+            # The label is the maintainer's request, so ymir.yaml's opt-in doesn't apply.
+            run_when_disabled=True,
+        )
+
+    def _latest_triage_context(self, issue_key: str) -> tuple[str | None, str | None]:
+        """Return Ymir's newest triage result comment as the reproducer's triage context.
+
+        The newest result decides: a fix or not-affected result is handed over
+        whole, the reproducer reads its reasoning and patch URLs. None means
+        Jira has nothing usable: no result at all, or a newer postponed,
+        clarification-needed or open-ended one, which an automated fix triage
+        may have followed silently with an MR. Error results and acks are
+        skipped. Only comments posted by a trusted Ymir account count
+        (``JIRA_EMAIL`` or ``JIRA_TRUSTED_COMMENTER_EMAILS``): the reproducer
+        fetches the patch URLs and follows the reasoning.
+
+        Also returns when that newest result was posted, usable or not: the
+        reproducer only takes a fix MR opened after it.
+        """
+        url = urljoin(self.jira_url, f"rest/api/2/issue/{issue_key}/comment")
+        data = self._make_get_request_with_retries(url, params={"orderBy": "-created", "maxResults": 100})
+        for comment in data.get("comments", []):
+            body = comment.get("body") or ""
+            if _TRIAGE_COMMENT_MARKER not in body:
+                continue
+            if (comment.get("author") or {}).get("emailAddress") not in self.trusted_commenter_emails:
+                continue
+            context = f"Ymir's latest triage result comment on {issue_key}:\n\n{body.strip()}"
+            created = comment.get("created")
+            if _TRIAGE_NOT_AFFECTED_RE.search(body):
+                return context, created
+            resolution = _TRIAGE_RESOLUTION_RE.search(body)
+            if resolution is None:
+                if _TRIAGE_OPEN_ENDED_RE.search(body):
+                    return None, created
+                continue
+            if resolution.group(1) == "error":
+                continue
+            if resolution.group(1) not in _FIX_RESOLUTIONS:
+                return None, created
+            return context, created
+        return None, None
+
+    async def _push_reproducer_trigger(
+        self, redis_conn: redis.Redis, issue_key: str, reproducer_input: ReproducerInputSchema
+    ) -> bool:
+        """Claim, remove the label, then push; False when the claim or the label removal fails."""
+        token = str(uuid.uuid4())
+        prefix = self.REPRODUCER_TRIGGER_LOCK_PREFIX
+        if not await acquire_issue_lock(
+            redis_conn, issue_key, token, ttl_ms=self.REPRODUCER_TRIGGER_LOCK_TTL_MS, prefix=prefix
+        ):
+            logger.info(f"Issue {issue_key} was pushed by another fetcher run - skipping")
+            return False
+        # Like the ymir_todo flip: a label that can't be removed must not queue a
+        # new run on every sweep.
+        if not self._remove_reproducer_label(issue_key):
+            await release_issue_lock(redis_conn, issue_key, token, prefix=prefix)
+            return False
+
+        task = Task(metadata=reproducer_input.model_dump(), user_triggered=True)
+        queue = RedisQueues.get_reproducer_queue(user_triggered=True)
+        try:
+            await fix_await(redis_conn.lpush(queue, task.to_json()))
+        except Exception:
+            await release_issue_lock(redis_conn, issue_key, token, prefix=prefix)
+            raise
+        logger.info(f"Pushed {issue_key} to {queue}")
+        return True
+
+    def _remove_reproducer_label(self, issue_key: str) -> bool:
+        label = JiraLabels.TODO_REPRODUCER.value
+        if self.dry_run:
+            logger.info(f"DRY_RUN: would remove {label} from {issue_key}")
+            return True
+        try:
+            self._edit_jira_labels(issue_key, add=[], remove=[label])
+        except Exception as e:
+            logger.warning(f"Failed to remove {label} from {issue_key}: {e}; will retry next sweep")
+            return False
+        return True
 
     @staticmethod
     def _resolve_branch_from_fix_versions(fix_versions: list[dict]) -> str | None:
@@ -1305,7 +1546,7 @@ class JiraIssueFetcher:
                     lock_scan_failed = True
                     logger.warning("Workflow lock inspection failed; no triage issues were enqueued")
                 else:
-                    logger.info(f"Completed: {pushed_count} issues added to triage_queue")
+                    logger.info(f"Completed: {pushed_count} issues added to triage/reproducer queues")
             else:
                 logger.info("Queue depth at/above threshold - skipping triage push this cycle")
 

@@ -194,6 +194,14 @@ services:
     environment:
       - PHOENIX_WORKING_DIR=/mnt/data
       - PHOENIX_SQL_DATABASE_URL=postgresql://phoenix:phoenix@phoenix-db/phoenix
+      # arize-phoenix >= 21 binds to 127.0.0.1 by default, which makes the
+      # collector fail with "connection refused" (it reaches the container
+      # over the pod network). Keep the trace ingest on 0.0.0.0...
+      - PHOENIX_HOST=0.0.0.0
+      # ...and disable authentication explicitly: since arize-phoenix 21 a
+      # non-loopback bind auto-enables auth and keyless OTLP ingest would
+      # be rejected with 401. The pod network is internal-only.
+      - PHOENIX_ENABLE_AUTH=false
     volumes:
       - phoenix-data:/mnt/data
     restart: unless-stopped

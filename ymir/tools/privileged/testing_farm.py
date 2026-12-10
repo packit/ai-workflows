@@ -44,9 +44,15 @@ def _redact_secrets(obj: Any) -> Any:
 def _tf_dry_run() -> bool:
     """Check if Testing Farm operations should be dry-run.
 
-    ``TESTING_FARM_DRY_RUN`` takes precedence when set explicitly.
-    Falls back to ``DRY_RUN`` for backward compatibility.
+    The MCP request ``_meta`` key ``testing_farm_dry_run`` wins when set —
+    it lets a caller (e.g. the e2e harness started with
+    ``-e TESTING_FARM_DRY_RUN=true``) control the mode per request without
+    re-creating the gateway. Next, ``TESTING_FARM_DRY_RUN`` takes precedence
+    when set explicitly; ``DRY_RUN`` is the backward-compatible fallback.
     """
+    meta_override = _meta_get("testing_farm_dry_run")
+    if meta_override is not None:
+        return meta_override.lower() == "true"
     tf_override = os.getenv("TESTING_FARM_DRY_RUN")
     if tf_override is not None:
         return tf_override.lower() == "true"

@@ -752,6 +752,11 @@ class _ReproducerPromptInput(BaseModel):
     existing_mr_url: str | None = None
     mr_source_branch: str | None = None
     existing_test_directory: str | None = None
+    merged_mr_url: str | None = None
+    reference_test_directories: list[str] = []
+    reference_test: str | None = None
+    shared_test_libraries: list[str] = []
+    merged_mr_lookback_days: int = 14
 
 
 class _FixTmtLintPromptInput(BaseModel):
@@ -784,6 +789,10 @@ class TestReproducerTemplate:
         assert "programmatically" in result
         assert "https://gitlab.com/redhat/rhel/tests/bind" in result
         assert "Configured test directory prefix: `packages/bind`." in result
+        assert "search_gitlab_project_mrs" in result
+        whitespace_normalized = " ".join(result.split())
+        assert "never list merged MRs without a search filter" in whitespace_normalized
+        assert "within the last 14 days" in whitespace_normalized
 
     def test_fix_tmt_lint_prompt_includes_error_and_tf_id(self):
         result = render_template(

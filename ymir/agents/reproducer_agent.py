@@ -5,7 +5,8 @@ import os
 import re
 import sys
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -89,6 +90,28 @@ _PROMPT_TEMPLATE = "reproducer/prompt.j2"
 _FIX_TMT_LINT_PROMPT_TEMPLATE = "reproducer/prompt_fix_tmt_lint.j2"
 _DEFAULT_MAX_TMT_LINT_FIX_ATTEMPTS = 3
 _REPRODUCER_PACKAGE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+._-]*\Z")
+
+# Merged-MR discovery (PACKIT-5589): how far back to look for merged MRs that
+# may already carry a reproducer test for this issue/CVE, and how many MR
+# listing pages to read at most so a busy shared repository cannot stall
+# bootstrap. The lookback is overridable via environment for tuning.
+_DEFAULT_MERGED_MR_LOOKBACK_DAYS = 14
+_MAX_MERGED_MR_PAGES = 10
+
+# Reference-test discovery: how many recent repository tests to hand the agent
+# as conventions examples, and how much git history to inspect for recency.
+# One slot is typically taken by the maintainer-configured reference_test,
+# the rest are auto-selected for within-category diversity. The agent can
+# grep for more similar tests on demand (see the prompt).
+_MAX_REFERENCE_TEST_DIRECTORIES = 3
+_REFERENCE_GIT_HISTORY_LIMIT = 500
+
+# MR titles of ymir-authored reproducer MRs start with "<package>:"; human
+# titles usually carry no package prefix at all.
+_PACKAGE_TITLE_PREFIX_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9+._-]*):")
+# Commit SHAs from MR listings feed git revs; only plain 40-hex strings are
+# accepted so a malformed value can never be parsed as a git option.
+_COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 
 
 class ReproducerPackageResolutionError(ValueError):
@@ -306,6 +329,7 @@ _REPRODUCER_MCP_TOOLS = [
     "get_shared_rules",
     "clone_repository",
     "list_project_merge_requests",
+    "search_gitlab_project_mrs",
     "list_testing_farm_composes",
     "reserve_testing_farm_machine",
     "get_testing_farm_reservation_details",
@@ -403,6 +427,26 @@ class _PromptContext(InputSchema):
         default=None,
         description="Relative test directory path already on the MR branch",
     )
+    merged_mr_url: str | None = Field(
+        default=None,
+        description="Recently merged MR whose test already covers this issue",
+    )
+    reference_test_directories: list[str] = Field(
+        default_factory=list,
+        description="Repository-relative example tests to follow for conventions",
+    )
+    reference_test: str | None = Field(
+        default=None,
+        description="Maintainer-configured canonical conventions example, when it resolved",
+    )
+    shared_test_libraries: list[str] = Field(
+        default_factory=list,
+        description="Repository-relative shared helper libraries to prefer over custom code",
+    )
+    merged_mr_lookback_days: int = Field(
+        default=14,
+        description="How many days back the merged-MR reuse window reaches",
+    )
     fmf_config: dict[str, Any] = Field(
         default_factory=dict,
         description="Package-specific FMF metadata from the package rules",
@@ -420,6 +464,23 @@ class PreparedTestsClone:
     matched_mr: dict | None = None
     rejected_mr_url: str | None = None
     rejected_mr_source_branch: str | None = None
+    # Recently merged MR that already carries a relevant test (no open MR to
+    # update — adaptation publishes to a fresh branch).
+    merged_mr_url: str | None = None
+    # Repository-relative example tests the agent should read before writing a
+    # new test; empty when an existing test is being reused or adapted.
+    reference_test_directories: list[str] = field(default_factory=list)
+    # Maintainer-configured canonical example from ymir.yaml, when it resolved
+    # against the clone; it is also the first reference_test_directories entry.
+    reference_test: str | None = None
+    # Repository-relative shared helper libraries existing tests source/import;
+    # new tests must prefer them over custom code (repository convention).
+    shared_test_libraries: list[str] = field(default_factory=list)
+    # Every test directory that existed on the default branch before the
+    # agent ran (tracked main.fmf parents). Adaptations of these are
+    # accepted even when bootstrap itself did not match them — the agent's
+    # own merged-MR search may find a test bootstrap missed.
+    pre_existing_test_directories: list[str] = field(default_factory=list)
 
 
 TestsCloneBootstrap = PreparedTestsClone
@@ -434,12 +495,27 @@ def _is_bootstrapped_test_adaptation(
     result: OutputSchema,
     bootstrap: TestsCloneBootstrap | None,
 ) -> bool:
-    """Return whether the result adapts the exact test directory found by bootstrap."""
-    if not result.adapted_existing or bootstrap is None or not bootstrap.existing_test_directory:
+    """Return whether the result adapts a test directory bootstrap knows about.
+
+    Two sources count: the directory bootstrap matched (open/merged/default
+    branch) and any directory that already existed on the default branch
+    before the agent ran. The pre-existing set lets the agent legitimately
+    adapt a test it discovered itself (e.g. via the merged-MR search) while
+    still rejecting adaptations of directories that did not exist before the
+    run (prefix-bypass safety invariant).
+    """
+    if not result.adapted_existing or bootstrap is None:
         return False
-    return _normalize_test_directory(result.test_directory) == _normalize_test_directory(
+    reported = _normalize_test_directory(result.test_directory)
+    if not reported:
+        return False
+    if bootstrap.existing_test_directory and reported == _normalize_test_directory(
         bootstrap.existing_test_directory
-    )
+    ):
+        return True
+    return reported in {
+        _normalize_test_directory(directory) for directory in bootstrap.pre_existing_test_directories
+    }
 
 
 def _render_prompt(
@@ -486,6 +562,11 @@ def _render_prompt(
         existing_mr_url=bootstrap.existing_mr_url if bootstrap else None,
         mr_source_branch=bootstrap.mr_source_branch if bootstrap else None,
         existing_test_directory=bootstrap.existing_test_directory if bootstrap else None,
+        merged_mr_url=bootstrap.merged_mr_url if bootstrap else None,
+        reference_test_directories=(list(bootstrap.reference_test_directories) if bootstrap else []),
+        reference_test=bootstrap.reference_test if bootstrap else None,
+        shared_test_libraries=(list(bootstrap.shared_test_libraries) if bootstrap else []),
+        merged_mr_lookback_days=_merged_mr_lookback_days(),
         fmf_config=fmf_config,
     )
     return render_template(_PROMPT_TEMPLATE, context)
@@ -936,21 +1017,29 @@ def _match_open_reproducer_mr(
     return None
 
 
+def _gitlab_project_path(repository_url: str) -> str:
+    """Extract the GitLab project path from a repository URL.
+
+    Percent-encoding is decoded repeatedly so an encoded URL addresses the
+    real project instead of a double-encoded one.
+    """
+    project_path = urlsplit(repository_url).path
+    while True:
+        decoded_path = unquote(project_path)
+        if decoded_path == project_path:
+            break
+        project_path = decoded_path
+    return project_path.strip("/").removesuffix(".git")
+
+
 async def _list_open_reproducer_mrs(repository_url: str, available_tools: list[Any]) -> list[dict]:
-    parsed_url = urlsplit(repository_url)
     if not _is_gitlab_repository(repository_url):
         logger.info(
             "Skipping automatic open-MR lookup for unsupported repository host %s",
             repository_url,
         )
         return []
-    project_path = parsed_url.path
-    while True:
-        decoded_path = unquote(project_path)
-        if decoded_path == project_path:
-            break
-        project_path = decoded_path
-    project = project_path.strip("/").removesuffix(".git")
+    project = _gitlab_project_path(repository_url)
     mrs: list[dict] = []
     page = 1
     previous_page_mrs: list[dict] | None = None
@@ -1022,6 +1111,751 @@ async def _match_open_reproducer_mr_for_input(
     return matched
 
 
+def _merged_mr_lookback_days() -> int:
+    """Bounded merged-MR lookback in days, overridable via environment."""
+    raw = os.getenv("REPRODUCER_MERGED_MR_LOOKBACK_DAYS", str(_DEFAULT_MERGED_MR_LOOKBACK_DAYS))
+    try:
+        days = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid REPRODUCER_MERGED_MR_LOOKBACK_DAYS %r; using default %d days",
+            raw,
+            _DEFAULT_MERGED_MR_LOOKBACK_DAYS,
+        )
+        return _DEFAULT_MERGED_MR_LOOKBACK_DAYS
+    return max(days, 0)
+
+
+def _merged_within_lookback(mr: dict, cutoff: datetime) -> bool:
+    """Whether an MR was merged at/after *cutoff*; unreadable data stays accepted.
+
+    GitLab's ``updated_at`` also moves on comments and label changes, so an
+    old MR can re-enter the ``updated_after`` listing; ``merged_at`` is the
+    authoritative bound and is enforced whenever it is readable. MRs without
+    it (e.g. an older gateway that does not return the field yet) are kept —
+    their listing was already bounded by ``updated_after``.
+    """
+    merged_at = mr.get("merged_at")
+    if not merged_at:
+        return True
+    try:
+        merged = datetime.fromisoformat(str(merged_at).replace("Z", "+00:00"))
+    except ValueError:
+        logger.debug(
+            "Unparseable merged_at %r for MR %s",
+            merged_at,
+            mr.get("url") or mr.get("iid"),
+        )
+        return True
+    if merged.tzinfo is None:
+        merged = merged.replace(tzinfo=UTC)
+    return merged >= cutoff
+
+
+async def _list_recent_merged_reproducer_mrs(
+    repository_url: str,
+    available_tools: list[Any],
+) -> list[dict]:
+    """List MRs merged within the lookback window, newest first.
+
+    Unlike the open-MR lookup this lists MRs of all authors and without the
+    ``ymir_reproducer`` label: human-written tests merged recently must be
+    discovered too. The window is bounded server-side by ``merged_after``
+    (plus ``updated_after`` to bound the query itself) and the pagination,
+    and ``merged_at`` is enforced client-side so the window really means
+    *merged* within it even on gateways that ignore ``merged_after``.
+    Failures are non-fatal on purpose — when MR history is unavailable,
+    discovery falls back to the clone-based search, so this returns an
+    empty list instead of raising.
+    """
+    if not _is_gitlab_repository(repository_url):
+        logger.info(
+            "Skipping merged-MR lookup for unsupported repository host %s",
+            repository_url,
+        )
+        return []
+
+    cutoff = datetime.now(UTC) - timedelta(days=_merged_mr_lookback_days())
+    project = _gitlab_project_path(repository_url)
+    mrs: list[dict] = []
+    page = 1
+    previous_page_mrs: list[dict] | None = None
+    try:
+        while True:
+            listed = await run_tool(
+                "list_project_merge_requests",
+                project=project,
+                state="merged",
+                order_by="updated_at",
+                sort="desc",
+                updated_after=cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                # Server-side merged_at bound: without it, results ordered by
+                # updated_at could fill every scanned page with old merges
+                # that merely received comments, crowding out a recently
+                # merged test. Enforced again client-side below for gateways
+                # that ignore the parameter.
+                merged_after=cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                page=page,
+                available_tools=available_tools,
+            )
+            page_mrs = json.loads(listed) if isinstance(listed, str) else listed
+            if not isinstance(page_mrs, list):
+                raise ValueError(
+                    f"Unexpected MR listing response type on page {page}: {type(page_mrs).__name__}"
+                )
+
+            if page_mrs == previous_page_mrs:
+                raise ValueError(f"MR listing repeated page {page}; pagination did not advance")
+
+            mrs.extend(page_mrs)
+            if len(page_mrs) < GITLAB_MR_PAGE_SIZE:
+                break
+            if page >= _MAX_MERGED_MR_PAGES:
+                # A busy shared repository must not stall bootstrap: the
+                # window already bounds the result, this caps the pages read.
+                logger.warning(
+                    "Merged-MR lookup for %s stopped at page cap %d",
+                    repository_url,
+                    _MAX_MERGED_MR_PAGES,
+                )
+                break
+            previous_page_mrs = page_mrs
+            page += 1
+    except Exception as e:
+        logger.warning(
+            "Merged-MR lookup failed for %s: %s (falling back to clone-based discovery)",
+            repository_url,
+            e,
+        )
+        return []
+
+    bounded_mrs = [mr for mr in mrs if _merged_within_lookback(mr, cutoff)]
+    logger.info(
+        "Found %d merged MR(s) within lookback for %s (%d dropped by merged_at)",
+        len(bounded_mrs),
+        repository_url,
+        len(mrs) - len(bounded_mrs),
+    )
+    return bounded_mrs
+
+
+def _merged_mr_references_needle(mr: dict, needles: list[str]) -> bool:
+    """Whether a merged MR title or description mentions any correlation needle.
+
+    Needles must match as delimited identifiers: ``RHEL-123`` must not match
+    ``RHEL-1234`` and ``CVE-2025-123`` must not match ``CVE-2025-12345``,
+    otherwise bootstrap could reuse an unrelated merged test. Alphanumeric
+    boundaries provide the delimiting — separators like ``-`` or ``/`` still
+    match (branch or directory names reference the issue legitimately).
+    """
+    haystack = f"{mr.get('title') or ''}\n{mr.get('description') or ''}".upper()
+    return any(re.search(rf"(?<![A-Z0-9]){re.escape(needle)}(?![A-Z0-9])", haystack) for needle in needles)
+
+
+def _merged_mr_title_prefix_matches(mr: dict, package: str) -> bool:
+    """Whether an MR title's package prefix matches *package*.
+
+    Only an explicit ``<package>:`` prefix counts as title-based package
+    evidence — the same rule the open-MR path applies. Titles without a
+    package-looking prefix carry no evidence either way: the CVE needle stays
+    the primary correlation signal, but in scoped repositories such an MR is
+    reused only when it also changed a directory under the configured prefix.
+    """
+    match = _PACKAGE_TITLE_PREFIX_RE.match(mr.get("title") or "")
+    if match is None:
+        return False
+    return match.group(1) == package
+
+
+async def _merged_mr_changed_paths(tests_clone: Path, mr: dict) -> tuple[set[str], set[str]] | None:
+    """Changed file paths of a merged MR, computed from the local clone.
+
+    Returns ``(all_paths, added_paths)``: every changed path plus the subset
+    git reports as newly added (status ``A``). GitLab MR listings do not
+    return per-MR diffs, but they do return commit SHAs, so the same
+    information can be read from the clone we already have without extra
+    API calls. For squash and merge commits the diff against the first
+    parent is exactly what the MR delivered. When only the head ``sha`` is
+    available (fast-forward merges), the diff covers just that final
+    commit — a best-effort partial view of a multi-commit MR. The SHA is
+    validated as a plain 40-hex string first — anything else could be
+    parsed as a git option (same check as ``get_remote_branch_head``).
+    """
+    sha = mr.get("squash_commit_sha") or mr.get("merge_commit_sha") or mr.get("sha")
+    if not sha:
+        return None
+    if _COMMIT_SHA_RE.fullmatch(sha) is None:
+        logger.warning(
+            "Merged MR %s carries a malformed commit SHA %r",
+            mr.get("url") or mr.get("iid"),
+            sha,
+        )
+        return None
+    # A merged MR may target a non-default branch (e.g. a release branch);
+    # only merges that actually landed on the checked-out default branch
+    # count as delivered. Otherwise the default-branch directory the paths
+    # would map onto never received the correlated change.
+    exit_code, _, _ = await run_subprocess(
+        ["git", "merge-base", "--is-ancestor", sha, "HEAD"],
+        cwd=tests_clone,
+    )
+    if exit_code != 0:
+        logger.info(
+            "Skipping merged MR %s: commit %s is not reachable from the checked-out branch",
+            mr.get("url") or mr.get("iid"),
+            sha,
+        )
+        return None
+    try:
+        output, _ = await check_subprocess(
+            ["git", "diff", "--name-status", "--no-renames", f"{sha}^", sha],
+            cwd=tests_clone,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Could not read changed paths for merged MR %s: %s",
+            mr.get("url") or mr.get("iid"),
+            exc,
+        )
+        return None
+    all_paths: set[str] = set()
+    added_paths: set[str] = set()
+    for line in (output or "").splitlines():
+        # --name-status rows are "<status>\t<path>"; statuses may carry a
+        # score suffix (e.g. M100). R/C rows are excluded by --no-renames.
+        parts = line.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        status, path = parts[0], parts[1]
+        if not path:
+            continue
+        all_paths.add(path)
+        if status.startswith("A"):
+            added_paths.add(path)
+    return all_paths, added_paths
+
+
+def _test_dirs_from_changed_paths(
+    tests_clone: Path,
+    changed_paths: set[str],
+    added_paths: set[str] | None = None,
+) -> list[str]:
+    """Map MR-changed files onto test directories present in the clone.
+
+    Walks up from every changed path to the closest directory holding a
+    ``main.fmf``; paths outside any test directory (repo metadata, docs) are
+    ignored. The clone sits on the default branch, so a directory present
+    there means the merged MR's test is on the default branch. Directories
+    that received newly **added** files are listed first: an MR that adds a
+    new test while also editing an older, alphabetically earlier test must
+    surface its own test, not the unrelated edit.
+    """
+    directories: list[str] = []
+    added_directories: list[str] = []
+    for path in sorted(changed_paths):
+        relative = PurePosixPath(path)
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        current = tests_clone.joinpath(*relative.parts)
+        if current.is_file():
+            current = current.parent
+        # Stop at the clone root; the parent guard keeps the walk safe even
+        # for unexpected inputs.
+        while current != tests_clone and current.parent != current:
+            if (current / "main.fmf").is_file():
+                posix = current.relative_to(tests_clone).as_posix()
+                if posix not in directories:
+                    directories.append(posix)
+                    if added_paths is not None and path in added_paths:
+                        added_directories.append(posix)
+                break
+            current = current.parent
+    return added_directories + [directory for directory in directories if directory not in added_directories]
+
+
+async def _discover_merged_reproducer_test_dir(
+    tests_clone: Path,
+    input_data: InputSchema,
+    repository_url: str,
+    available_tools: list[Any],
+    *,
+    test_directory_prefix: str | None = None,
+    scoped_repository: bool = False,
+) -> tuple[str | None, dict | None]:
+    """Find a test added by a recently merged MR correlated with this issue.
+
+    Correlation uses MR metadata (title/description mentioning the Jira issue,
+    its Cloners root, or the CVE id) plus the MR's changed test paths — this
+    catches tests whose files never mention the id, which the clone-based
+    search misses. Returns ``(relative_test_directory, merged_mr)``.
+
+    In scoped repositories (custom ``test_repository`` or configured
+    ``test_directory_prefix``) a match that relies on the **CVE id alone**
+    additionally needs package evidence: a package-prefixed MR title or a
+    changed test directory under the configured prefix. A match via the Jira
+    issue (or its clone root) is globally unique and trusted on its own,
+    even when the job also carries a CVE.
+    """
+    if not _is_gitlab_repository(repository_url):
+        return None, None
+
+    mrs = await _list_recent_merged_reproducer_mrs(repository_url, available_tools)
+    if not mrs:
+        return None, None
+
+    cve_needles = _cve_only_needles(input_data.cve_id)
+    # The clone root is a globally unique match key regardless of job type.
+    # Resolve it for CVE jobs too: a merged MR citing only the original
+    # issue of the Cloners chain must still match (and be trusted without
+    # package evidence) even when the job carries a CVE.
+    clone_root = await _resolve_reproducer_clone_root(input_data.jira_issue)
+    jira_needles = [key for key in (input_data.jira_issue.upper(), clone_root) if key]
+
+    for mr in mrs:
+        # Jira and CVE matches are tracked separately: the package-evidence
+        # gate below must only apply to matches that rely on the CVE alone.
+        matched_jira = _merged_mr_references_needle(mr, jira_needles)
+        matched_cve = bool(cve_needles) and _merged_mr_references_needle(mr, cve_needles)
+        if not (matched_jira or matched_cve):
+            continue
+        changed_paths_result = await _merged_mr_changed_paths(tests_clone, mr)
+        if not changed_paths_result:
+            continue
+        changed_paths, added_paths = changed_paths_result
+        test_directories = _test_dirs_from_changed_paths(tests_clone, changed_paths, added_paths)
+        if not test_directories:
+            continue
+
+        if scoped_repository and matched_cve and not matched_jira:
+            # Same CVE, possibly several packages in one repository: accept the
+            # MR only when it is visibly ours, and prefer our scoped directory
+            # when the MR touched tests of several packages.
+            title_prefix_matches = _merged_mr_title_prefix_matches(mr, input_data.package or "")
+            prefixed_directories = [
+                directory
+                for directory in test_directories
+                if test_directory_prefix and directory.startswith(f"{test_directory_prefix}/")
+            ]
+            if not title_prefix_matches and not prefixed_directories:
+                logger.info(
+                    "Skipping merged MR %s: CVE match without package evidence in scoped repository",
+                    mr.get("url") or mr.get("iid"),
+                )
+                continue
+            if prefixed_directories:
+                test_directories = prefixed_directories
+
+        return test_directories[0], mr
+
+    return None, None
+
+
+async def _last_commit_timestamps_by_path(
+    tests_clone: Path,
+    history_limit: int = _REFERENCE_GIT_HISTORY_LIMIT,
+) -> dict[str, int]:
+    """Map tracked paths to the newest commit timestamp (Unix epoch) that touched them.
+
+    Epoch seconds are compared numerically — ``%cI`` strings with different
+    UTC offsets do not sort chronologically, which would rank tests by the
+    committer's timezone instead of recency. Reads bounded history, newest
+    first; directories untouched within that window simply rank last.
+    """
+    try:
+        log, _ = await check_subprocess(
+            ["git", "log", "--format=@@%ct", "--name-only", f"-{history_limit}"],
+            cwd=tests_clone,
+        )
+    except Exception as exc:
+        logger.warning("Could not read commit history in %s: %s", tests_clone, exc)
+        return {}
+
+    # git log emits, per commit, the marked timestamp line and then the
+    # changed paths; the @@ marker cannot be confused with a path. The log is
+    # newest-first, so the first timestamp seen for a path is the newest one.
+    timestamps: dict[str, int] = {}
+    current_time: int | None = None
+    for line in (log or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue  # separators between commit blocks carry no meaning
+        if stripped.startswith("@@"):
+            try:
+                current_time = int(stripped[2:])
+            except ValueError:
+                current_time = None
+            continue
+        if current_time is not None:
+            timestamps.setdefault(stripped, current_time)
+    return timestamps
+
+
+async def _discover_reference_test_directories(
+    tests_clone: Path,
+    *,
+    cve_id: str | None,
+    test_directory_prefix: str | None = None,
+    exclude_directories: list[str] | None = None,
+    limit: int = _MAX_REFERENCE_TEST_DIRECTORIES,
+) -> list[str]:
+    """Pick recent repository tests to use as conventions examples.
+
+    Scans the whole clone for tracked ``main.fmf`` directories, prefers the
+    category the new test will live in (``Security/`` for CVEs,
+    ``Regression/`` for bugs) and the configured prefix, and returns the most
+    recently touched candidates. The agent reads them before writing a new
+    test and follows their framework, helpers, metadata, and layout.
+    Candidates containing symlinks are skipped: the agent's reads must stay
+    inside the clone.
+    """
+    excluded = {directory for directory in (exclude_directories or []) if directory}
+    try:
+        tracked, _ = await check_subprocess(
+            ["git", "ls-files", "--", "*/main.fmf", "main.fmf"],
+            cwd=tests_clone,
+        )
+    except Exception as exc:
+        logger.warning("Could not list tracked test directories in %s: %s", tests_clone, exc)
+        return []
+
+    candidates: set[str] = set()
+    for line in (tracked or "").splitlines():
+        directory = PurePosixPath(line.strip()).parent.as_posix()
+        if directory in ("", "."):
+            continue  # a root main.fmf is repository metadata, not a test
+        candidates.add(directory)
+    candidates -= excluded
+    # The agent will be told to read these directories; symlinked entries
+    # must not steer those reads outside the clone.
+    candidates = {
+        directory for directory in candidates if _directory_is_symlink_free(tests_clone / directory)
+    }
+    if not candidates:
+        return []
+
+    # Recency per test directory: newest timestamp among its files.
+    path_timestamps = await _last_commit_timestamps_by_path(tests_clone)
+    directory_timestamps: dict[str, int] = {}
+    for path, timestamp in path_timestamps.items():
+        directory = PurePosixPath(path).parent.as_posix()
+        if directory not in candidates:
+            continue
+        known = directory_timestamps.get(directory)
+        if known is None or timestamp > known:
+            directory_timestamps[directory] = timestamp
+
+    preferred_category = "Security" if _cve_only_needles(cve_id) else "Regression"
+
+    def _relative_to_prefix(directory: str) -> str:
+        if test_directory_prefix and directory.startswith(f"{test_directory_prefix}/"):
+            return directory[len(test_directory_prefix) + 1 :]
+        return directory.lstrip("/")
+
+    # Sort newest first, then (stably) prefer the target category and prefix.
+    ordered = sorted(candidates, key=lambda d: directory_timestamps.get(d, 0), reverse=True)
+    ordered.sort(
+        key=lambda d: (
+            0
+            if _relative_to_prefix(d).startswith(f"{preferred_category}/")
+            or _relative_to_prefix(d) == preferred_category
+            else 1,
+            0 if not test_directory_prefix or d.startswith(f"{test_directory_prefix}/") else 1,
+        )
+    )
+    return ordered[:limit]
+
+
+# Directory names that mark shared helper locations in tests repositories.
+_SHARED_LIBRARY_DIR_NAMES = {"libraries", "common", "helpers"}
+
+
+def _directory_is_symlink_free(directory: Path) -> bool:
+    """Whether *directory* and everything under it is free of symlinks.
+
+    Git tracks symlinks as symlinks: a contributor-planted link inside a
+    test or library directory would make the agent's file reads resolve
+    outside the clone (shared workspace data, mounted service keys).
+    Anything bootstrap recommends for reading must therefore be symlink
+    free — a convention example that needs a symlink is not worth the
+    escape hatch.
+    """
+    if directory.is_symlink():
+        return False
+    for root, dirs, files in os.walk(directory, followlinks=False):
+        for name in dirs:
+            if (Path(root) / name).is_symlink():
+                return False
+        for name in files:
+            if (Path(root) / name).is_symlink():
+                return False
+    return True
+
+
+def _is_root_library(entry: str) -> bool:
+    """Whether *entry* is a repository-root library (not nested in a subtree)."""
+    parts = PurePosixPath(entry).parts
+    if parts and parts[0] == "Library":
+        return len(parts) <= 2
+    return len(parts) == 1
+
+
+def _is_inside_test_directory(entry: PurePosixPath, tracked: set[PurePosixPath]) -> bool:
+    """Whether an ancestor directory of *entry* is a test directory.
+
+    A helper whose ancestor holds a tracked ``main.fmf`` belongs to that
+    test, not to the repository — reporting it as shared would tell the
+    agent to prefer one test's private helpers.
+    """
+    for depth in range(1, len(entry.parts)):
+        if PurePosixPath(*entry.parts[:depth], "main.fmf") in tracked:
+            return True
+    return False
+
+
+async def _discover_shared_test_libraries(
+    tests_clone: Path,
+    test_directory_prefix: str | None = None,
+    limit: int = 5,
+) -> list[str]:
+    """Find shared helper libraries shipped inside the tests repository.
+
+    Repositories centralize helpers in a beakerlib ``Library/<name>/lib.sh``
+    layout, a plain ``lib.sh``, or ``libraries/`` / ``common/`` /
+    ``helpers/`` directories that existing tests source or import. New tests
+    must prefer these over custom code (the repository convention this
+    workflow follows), so bootstrap reports their locations and the agent
+    reads them on demand. Detection is layout-based over tracked paths and
+    costs no LLM tokens; nothing is read here.
+
+    Helpers inside a test directory (an ancestor holds ``main.fmf``) are the
+    test's own and are skipped, and a ``Library/<name>`` entry counts only
+    when its ``lib.sh`` is tracked. Entries containing symlinks are skipped
+    as well — the agent's reads must stay inside the clone. When a
+    ``test_directory_prefix`` is configured, only repository-root libraries
+    and libraries under the prefix are reported, prefix-local ones first — a
+    shared repository must not steer the agent towards other packages'
+    helpers.
+    """
+    try:
+        tracked_output, _ = await check_subprocess(["git", "ls-files"], cwd=tests_clone)
+    except Exception as exc:
+        logger.warning("Could not list tracked files in %s: %s", tests_clone, exc)
+        return []
+
+    lines = [line.strip() for line in (tracked_output or "").splitlines() if line.strip()]
+    tracked = {PurePosixPath(line) for line in lines}
+
+    libraries: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        path = PurePosixPath(line)
+        if not path.parts or path.is_absolute():
+            continue
+        parts = path.parts
+
+        if parts[0] == "Library":
+            # beakerlib library layout: group per Library/<name>, and only
+            # complete libraries (their lib.sh is tracked) count.
+            if len(parts) < 2 or PurePosixPath("Library", parts[1], "lib.sh") not in tracked:
+                continue
+            entry = PurePosixPath(parts[0], parts[1])
+        elif path.name == "lib.sh":
+            # Plain helper script: report the file path itself so the agent
+            # sees exactly what to source.
+            entry = path
+        elif any(part in _SHARED_LIBRARY_DIR_NAMES for part in parts[:-1]):
+            # Shared helper directory anywhere in the tree: report the
+            # directory, files inside it are read on demand.
+            index = next(i for i, part in enumerate(parts[:-1]) if part in _SHARED_LIBRARY_DIR_NAMES)
+            entry = PurePosixPath(*parts[: index + 1])
+        else:
+            continue
+
+        if _is_inside_test_directory(entry, tracked):
+            continue
+        # The agent will be told to read these helpers; symlinked entries
+        # must not steer those reads outside the clone.
+        entry_path = tests_clone.joinpath(*entry.parts)
+        if entry_path.is_symlink() or (entry_path.is_dir() and not _directory_is_symlink_free(entry_path)):
+            continue
+        if entry.as_posix() not in seen:
+            seen.add(entry.as_posix())
+            libraries.append(entry.as_posix())
+
+    if test_directory_prefix:
+        prefix = f"{test_directory_prefix.strip('/')}/"
+        libraries = [entry for entry in libraries if entry.startswith(prefix) or _is_root_library(entry)]
+        # Stable ranking: prefix-local libraries first.
+        libraries.sort(key=lambda entry: 0 if entry.startswith(prefix) else 1)
+    return libraries[:limit]
+
+
+async def _discover_default_branch_or_merged_test(
+    tests_clone: Path,
+    input_data: InputSchema,
+    *,
+    repository_url: str,
+    available_tools: list[Any],
+    test_directory_prefix: str | None,
+    allow_unscoped_regression_fallback: bool,
+    allow_single_regression_fallback: bool,
+    scoped_repository: bool,
+) -> tuple[Path | None, str | None]:
+    """Find a reusable test on the default branch, then via recently merged MRs.
+
+    The merged-MR pass runs only when the clone-based search found nothing;
+    it correlates MR metadata with the issue/CVE and maps the MR's changed
+    paths to test directories (PACKIT-5589). Returns the discovered test
+    directory and the merged MR URL when that pass matched.
+    """
+    discovered = await _discover_default_branch_reproducer_test_dir(
+        tests_clone,
+        input_data,
+        test_directory_prefix=test_directory_prefix,
+        allow_unscoped_regression_fallback=allow_unscoped_regression_fallback,
+        allow_single_regression_fallback=allow_single_regression_fallback,
+    )
+    if discovered is not None:
+        return discovered, None
+
+    merged_directory, merged_mr = await _discover_merged_reproducer_test_dir(
+        tests_clone,
+        input_data,
+        repository_url,
+        available_tools,
+        test_directory_prefix=test_directory_prefix,
+        scoped_repository=scoped_repository,
+    )
+    if merged_directory is None:
+        return None, None
+
+    merged_mr_url = (merged_mr or {}).get("url")
+    logger.info(
+        "Merged MR %s already carries a test for %s at %s",
+        merged_mr_url,
+        input_data.jira_issue,
+        merged_directory,
+    )
+    return tests_clone / merged_directory, merged_mr_url
+
+
+def _validated_reference_test(tests_clone: Path, configured: str | None) -> str | None:
+    """Return the configured reference test when it exists in the clone.
+
+    The path comes from package rules, so it can go stale when the test is
+    renamed or removed. A missing or non-test path is logged and ignored
+    rather than handed to the agent, which would waste a read on a dead path.
+    The candidate is also resolved and must stay inside the clone — a symlink
+    planted in the repository must not point the agent at files outside it.
+    """
+    if not configured:
+        return None
+
+    relative = PurePosixPath(configured.strip("/"))
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        logger.warning("Ignoring unsafe configured reference_test %r", configured)
+        return None
+
+    candidate = tests_clone.joinpath(*relative.parts)
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(tests_clone.resolve()):
+        logger.warning(
+            "Configured reference_test %r resolves outside the tests clone; using discovery only",
+            configured,
+        )
+        return None
+    if not resolved.is_dir():
+        logger.warning(
+            "Configured reference_test %r does not exist in the tests clone; using discovery only",
+            configured,
+        )
+        return None
+    if not (resolved / "main.fmf").is_file():
+        logger.warning(
+            "Configured reference_test %r has no main.fmf; using discovery only",
+            configured,
+        )
+        return None
+    if not _directory_is_symlink_free(resolved):
+        logger.warning(
+            "Configured reference_test %r contains a symlink; using discovery only",
+            configured,
+        )
+        return None
+    return relative.as_posix()
+
+
+async def _prepare_reference_context(
+    tests_clone: Path,
+    input_data: InputSchema,
+    discovered: Path | None,
+    test_directory_prefix: str | None,
+    configured_reference_test: str | None = None,
+) -> tuple[list[str], list[str], str | None]:
+    """Reference tests and shared libraries for the prompt.
+
+    A ``reference_test`` configured in the package rules is the maintainer's
+    canonical conventions example and always comes first; automatically
+    selected recent tests fill the remaining slots. Returns the reference
+    directories, the shared libraries, and the configured example when it
+    resolved. Everything is empty when an existing test is being reused or
+    adapted — the agent then works with that test as-is.
+    """
+    if discovered is not None:
+        return [], [], None
+
+    # Never offer the directory the new test itself will occupy as an example.
+    excluded: list[str] = []
+    cve_needles = _cve_only_needles(input_data.cve_id)
+    if cve_needles:
+        excluded = [f"Security/{cve}" for cve in cve_needles]
+    else:
+        excluded = [f"Regression/{input_data.jira_issue.upper()}"]
+
+    references: list[str] = []
+    configured = _validated_reference_test(tests_clone, configured_reference_test)
+    if configured:
+        references.append(configured)
+        excluded.append(configured)
+
+    references.extend(
+        await _discover_reference_test_directories(
+            tests_clone,
+            cve_id=input_data.cve_id,
+            test_directory_prefix=test_directory_prefix,
+            exclude_directories=excluded,
+            limit=max(_MAX_REFERENCE_TEST_DIRECTORIES - len(references), 0),
+        )
+    )
+    libraries = await _discover_shared_test_libraries(tests_clone, test_directory_prefix)
+    return references, libraries, configured
+
+
+async def _tracked_test_directories(tests_clone: Path) -> list[str]:
+    """Every tracked ``main.fmf`` parent directory, repo-relative.
+
+    Recorded before the agent runs so adaptations of any pre-existing test
+    are accepted even when bootstrap itself did not match it. The root
+    ``main.fmf`` (repository metadata) is not a test directory.
+    """
+    try:
+        tracked, _ = await check_subprocess(
+            ["git", "ls-files", "--", "*/main.fmf", "main.fmf"],
+            cwd=tests_clone,
+        )
+    except Exception as exc:
+        logger.warning("Could not list tracked test directories in %s: %s", tests_clone, exc)
+        return []
+
+    directories: list[str] = []
+    for line in (tracked or "").splitlines():
+        directory = PurePosixPath(line.strip()).parent.as_posix()
+        if directory in ("", "."):
+            continue
+        directories.append(directory)
+    return sorted(set(directories))
+
+
 async def _bootstrap_tests_clone(
     working_dir: Path,
     input_data: InputSchema,
@@ -1030,6 +1864,7 @@ async def _bootstrap_tests_clone(
     test_directory_prefix: str | None = None,
     allow_unscoped_regression_fallback: bool = True,
     require_mr_changed_paths: bool = False,
+    reference_test: str | None = None,
 ) -> TestsCloneBootstrap:
     """Clone tests and bootstrap existing MR or default-branch tests."""
     package = _validate_reproducer_package_name(input_data.package)
@@ -1052,16 +1887,36 @@ async def _bootstrap_tests_clone(
             "No open reproducer MR for %s — tests clone left on default branch",
             input_data.jira_issue,
         )
-        discovered = await _discover_default_branch_reproducer_test_dir(
+        discovered, merged_mr_url = await _discover_default_branch_or_merged_test(
             tests_clone,
             input_data,
+            repository_url=repository,
+            available_tools=available_tools,
             test_directory_prefix=test_directory_prefix,
             allow_unscoped_regression_fallback=allow_unscoped_regression_fallback,
             allow_single_regression_fallback=allow_single_default_regression_fallback,
+            scoped_repository=is_custom_repository or bool(test_directory_prefix),
+        )
+        pre_existing_test_directories = await _tracked_test_directories(tests_clone)
+        (
+            reference_test_directories,
+            shared_test_libraries,
+            resolved_reference_test,
+        ) = await _prepare_reference_context(
+            tests_clone,
+            input_data,
+            discovered,
+            test_directory_prefix,
+            reference_test,
         )
         return TestsCloneBootstrap(
             tests_clone=tests_clone,
             existing_test_directory=(str(discovered.relative_to(tests_clone)) if discovered else None),
+            merged_mr_url=merged_mr_url,
+            reference_test_directories=reference_test_directories,
+            shared_test_libraries=shared_test_libraries,
+            reference_test=resolved_reference_test,
+            pre_existing_test_directories=pre_existing_test_directories,
         )
 
     mr_url = matched.get("url")
@@ -1136,12 +1991,27 @@ async def _bootstrap_tests_clone(
             branch,
         )
         await check_subprocess(["git", "checkout", "-f", default_branch], cwd=tests_clone)
-        default_branch_test = await _discover_default_branch_reproducer_test_dir(
+        default_branch_test, merged_mr_url = await _discover_default_branch_or_merged_test(
             tests_clone,
             input_data,
+            repository_url=repository,
+            available_tools=available_tools,
             test_directory_prefix=test_directory_prefix,
             allow_unscoped_regression_fallback=allow_unscoped_regression_fallback,
             allow_single_regression_fallback=allow_single_default_regression_fallback,
+            scoped_repository=is_custom_repository or bool(test_directory_prefix),
+        )
+        pre_existing_test_directories = await _tracked_test_directories(tests_clone)
+        (
+            reference_test_directories,
+            shared_test_libraries,
+            resolved_reference_test,
+        ) = await _prepare_reference_context(
+            tests_clone,
+            input_data,
+            default_branch_test,
+            test_directory_prefix,
+            reference_test,
         )
         return TestsCloneBootstrap(
             tests_clone=tests_clone,
@@ -1150,6 +2020,11 @@ async def _bootstrap_tests_clone(
             ),
             rejected_mr_url=mr_url,
             rejected_mr_source_branch=branch,
+            merged_mr_url=merged_mr_url,
+            reference_test_directories=reference_test_directories,
+            shared_test_libraries=shared_test_libraries,
+            reference_test=resolved_reference_test,
+            pre_existing_test_directories=pre_existing_test_directories,
         )
 
     logger.info(
@@ -1494,6 +2369,7 @@ async def run_workflow(
                 test_directory_prefix=test_directory_prefix,
                 allow_unscoped_regression_fallback=not (has_repository_override and test_directory_prefix),
                 require_mr_changed_paths=has_repository_override,
+                reference_test=reproducer_config.reference_test if reproducer_config else None,
             )
 
         workflow = Workflow(ReproducerState, name="ReproducerWorkflow")

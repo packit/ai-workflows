@@ -4854,14 +4854,17 @@ async def _run_postponed_comment_step(
     fixed_in_build=None,
     dep_lookup_error=None,
     dependency_drop_checked=False,
+    blocker_key="RHEL-DEP",
+    dependency_issue="RHEL-DEP",
 ):
     """Drive the nested comment_in_jira handler with a direct postponement.
 
     dry_run is on so the step stops right after the guard and the formatted
-    comment, without performing Jira writes.
+    comment, without performing Jira writes. ``dep_status`` /
+    ``fixed_in_build`` describe the PUBLISHED blocker (``blocker_key``);
+    a conflicting ``dependency_issue`` maps to a still-working tracker.
     """
-
-    captured = {"dep_fetches": 0}
+    captured = {"dep_fetches": 0, "fetched_issues": []}
 
     @asynccontextmanager
     async def tools(*args, **kwargs):
@@ -4870,8 +4873,18 @@ async def _run_postponed_comment_step(
     async def details(name, **kwargs):
         assert name == "get_jira_details"
         captured["dep_fetches"] += 1
+        issue_key = kwargs["issue_key"]
+        captured["fetched_issues"].append(issue_key)
         if dep_lookup_error is not None:
             raise dep_lookup_error
+        if issue_key != blocker_key:
+            # A conflicting dependency_issue: some other, still-working tracker.
+            return {
+                "fields": {
+                    "status": {"name": "In Progress"},
+                    FIXED_IN_BUILD_CUSTOM_FIELD: None,
+                }
+            }
         return {
             "fields": {
                 "status": {"name": dep_status},
@@ -4885,11 +4898,11 @@ async def _run_postponed_comment_step(
             resolution=Resolution.POSTPONED_DEPENDENCY,
             data=PostponedData(
                 summary="Rebuild of pkg waiting for dep to land in rhel-9.8 buildroot",
-                pending_issues=["RHEL-DEP"],
+                pending_issues=[blocker_key],
                 jira_issue=state.jira_issue,
-                blocker_references=["RHEL-DEP"],
+                blocker_references=[blocker_key],
                 package="pkg",
-                dependency_issue="RHEL-DEP",
+                dependency_issue=dependency_issue,
                 dependency_component="dep",
             ),
         )
@@ -4926,6 +4939,48 @@ async def test_direct_postponement_on_dropped_fix_is_converted(monkeypatch, tmp_
     assert f"finished ({terminal_status}) without ever getting a Fixed in Build" in data.findings
     assert "replacement" in data.additional_info_needed
     assert state.dependency_drop_checked is True
+
+
+@pytest.mark.asyncio
+async def test_dropped_fix_checked_without_dependency_issue(monkeypatch, tmp_path):
+    """The published blocker is checked even when dependency_issue is omitted.
+
+    The sweep resolves the blocker from the published blocker reference (or
+    the first pending issue), never from the optional dependency_issue — the
+    guard must do the same or a model output omitting the field would
+    re-postpone on a dropped fix and loop again.
+    """
+    state, _captured = await _run_postponed_comment_step(
+        monkeypatch, tmp_path, dep_status="Done", dependency_issue=None
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert "finished (Done) without ever getting a Fixed in Build" in data.findings
+    assert "RHEL-DEP" in data.findings
+
+
+@pytest.mark.asyncio
+async def test_published_blocker_wins_over_conflicting_dependency_issue(monkeypatch, tmp_path):
+    """A dependency_issue pointing elsewhere never redirects the check.
+
+    The published blocker decides what the sweep waits on, so it — not a
+    conflicting, unpublished dependency_issue — is the tracker that must not
+    have been dropped.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        dependency_issue="RHEL-OTHER",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert "RHEL-DEP" in data.findings
 
 
 @pytest.mark.asyncio

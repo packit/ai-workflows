@@ -524,6 +524,12 @@ class ClarificationNeededData(BaseModel):
         default=None,
         description="Dependency component name for a rebuild CVE (e.g. 'golang')",
     )
+    rebuild_requested: bool = Field(
+        default=False,
+        description="True ONLY when the issue text (summary, description or comments) explicitly "
+        "requests a rebuild of this package — set it the same way as for the rebuild resolution, "
+        "so an explicitly requested rebuild is never closed without asking the requester.",
+    )
 
 
 class OpenEndedAnalysisData(BaseModel):
@@ -569,6 +575,12 @@ class PostponedData(BaseModel):
     dependency_component: str | None = Field(
         default=None,
         description="Dependency component name (for rebuild postponements)",
+    )
+    rebuild_requested: bool = Field(
+        default=False,
+        description="True ONLY when the issue text (summary, description or comments) explicitly "
+        "requests a rebuild of this package — set it the same way as for the rebuild resolution, "
+        "so an explicitly requested rebuild is never closed without asking the requester.",
     )
 
 

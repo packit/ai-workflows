@@ -1062,15 +1062,25 @@ async def _lookup_dependency_fixed_build(
             available_tools=available_tools,
             issue_key=dep_issue_key,
         )
-        if not isinstance(dep_details, dict):
-            return None
-        return dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
     except Exception as e:
         logger.warning(
             f"Could not read the Fixed in Build of dependency issue {dep_issue_key} "
             f"to include it in {state.jira_issue}'s comment: {e}"
         )
         return None
+    if not isinstance(dep_details, dict):
+        return None
+    fields = dep_details.get("fields")
+    if not isinstance(fields, dict):
+        return None
+    # Jira returns numbers or nested objects for malformed data. Anything
+    # other than a non-blank string is treated as absent here, so that
+    # validating NotDirectlyVulnerableData cannot fail after this helper
+    # has returned — the resolution must never depend on the field's shape.
+    value = fields.get(FIXED_IN_BUILD_CUSTOM_FIELD)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
 
 
 async def _record_auto_processing_policy(

@@ -85,6 +85,7 @@ class VerificationReason(StrEnum):
     SUBPACKAGE_MATCH_NEEDS_VERIFICATION = "subpackage_match_needs_verification"
     ARCHITECTURE_DEPENDENCY_CONFLICT = "architecture_dependency_conflict"
     VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY = "vulnerable_code_in_dynamic_dependency"
+    HEADER_EXPOSURE_NOT_ASSESSED = "header_exposure_not_assessed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +202,11 @@ class VerificationRequest:
     downstream_component: str | None = None
     # Source-aware delivery verdict from the applicability agent (if available).
     delivery: DeliveryMode = DeliveryMode.UNKNOWN
+    # Header/ABI exposure assessment from the applicability agent: True/False
+    # when the agent assessed it, None when it was not assessed at all (agent
+    # failure, skipped check, non-CVE request). The spec-only fallback must not
+    # terminate a ticket without it.
+    applicability_header_exposure: bool | None = None
     # Needed for the deterministic fallback classification inside the verifier.
     dependency_component: str | None = None
     spec_path: Path | None = None
@@ -594,6 +600,11 @@ async def _verify_package_built_with_fixed_dependency(
             # build so its auto-generated RPM Requires sonames are included
             # (the spec may not declare them explicitly). LinkMode.STATIC /
             # VENDORED / UNKNOWN fall through to the normal path below.
+            # Unlike the spec-only fallback below, this path may terminate the
+            # ticket without a header-exposure assessment: the selected build's
+            # own auto-generated Requires are evidence about what actually
+            # shipped, and the residual inline-code risk is documented as a
+            # limitation of the deterministic layer.
             if (
                 request.delivery == DeliveryMode.UNKNOWN
                 and request.dependency_component
@@ -630,11 +641,23 @@ async def _verify_package_built_with_fixed_dependency(
             consumer_build=None,
         )
         if evidence.mode == LinkMode.DYNAMIC:
+            # Spec declarations alone cannot rule out header or inline-code
+            # exposure — only a source-level assessment that explicitly found
+            # it absent may terminate the ticket. Without one, hand the
+            # linkage evidence to a human instead of closing.
+            if request.applicability_header_exposure is False:
+                return _outcome(
+                    request,
+                    references,
+                    VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+                    reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+                    details=VerificationDetails(linked_sonames=evidence.dynamic_sonames),
+                )
             return _outcome(
                 request,
                 references,
-                VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
-                reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+                VerificationVerdict.CLARIFICATION,
+                reason=VerificationReason.HEADER_EXPOSURE_NOT_ASSESSED,
                 details=VerificationDetails(linked_sonames=evidence.dynamic_sonames),
             )
 

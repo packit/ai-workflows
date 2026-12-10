@@ -665,7 +665,10 @@ async def test_dynamic_delivery_bypasses_installed_pkgs_log_without_references()
 
 @pytest.mark.asyncio
 async def test_unknown_delivery_with_dynamic_spec_returns_not_directly_vulnerable(tmp_path):
-    """Spec-only fallback: a dynamic soname match resolves without a consumer build."""
+    """Spec-only fallback: a dynamic soname match resolves without a consumer build.
+
+    Only when the applicability agent explicitly assessed the header/ABI
+    exposure as absent; the spec alone cannot rule it out."""
     fixed = _build("dep-2-1.el9", 100)
 
     async def discover(_request):
@@ -683,6 +686,7 @@ async def test_unknown_delivery_with_dynamic_spec_returns_not_directly_vulnerabl
         fixed_dependency=fixed,
         available_tools=(),
         delivery=DeliveryMode.UNKNOWN,
+        applicability_header_exposure=False,
         dependency_component="dep",
         spec_path=tmp_path / "pkg.spec",
     )
@@ -690,6 +694,42 @@ async def test_unknown_delivery_with_dynamic_spec_returns_not_directly_vulnerabl
 
     assert outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE
     assert outcome.reason == verification.VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY
+    assert outcome.details.linked_sonames == ("libdep.so.3()(64bit)",)
+    assert "libdep.so.3()(64bit)" in outcome.report.describe()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_spec_fallback_clarifies_without_header_assessment(tmp_path):
+    """Without a header/ABI exposure assessment the fallback cannot close.
+
+    The applicability agent may have failed or been skipped (or the request
+    is not CVE-driven): the spec's sonames alone cannot rule out header or
+    inline-code exposure, so the linkage evidence goes to a human."""
+    fixed = _build("dep-2-1.el9", 100)
+
+    async def discover(_request):
+        return ()
+
+    flexmock(verification).should_receive("_discover_references").once().replace_with(discover)
+    flexmock(verification).should_receive("classify_dependency_consumption").once().replace_with(
+        lambda **kwargs: LinkModeEvidence(LinkMode.DYNAMIC, dynamic_sonames=("libdep.so.3()(64bit)",))
+    )
+    flexmock(verification).should_receive("get_stream_builds").never()
+
+    request = VerificationRequest(
+        package="pkg",
+        fix_version="rhel-9.4.z",
+        fixed_dependency=fixed,
+        available_tools=(),
+        delivery=DeliveryMode.UNKNOWN,
+        applicability_header_exposure=None,
+        dependency_component="dep",
+        spec_path=tmp_path / "pkg.spec",
+    )
+    outcome = await verify_package_built_with_fixed_dependency(request)
+
+    assert outcome.verdict == VerificationVerdict.CLARIFICATION
+    assert outcome.reason == verification.VerificationReason.HEADER_EXPOSURE_NOT_ASSESSED
     assert outcome.details.linked_sonames == ("libdep.so.3()(64bit)",)
     assert "libdep.so.3()(64bit)" in outcome.report.describe()
 

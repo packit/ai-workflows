@@ -309,6 +309,35 @@ def test_resolved_blocker_key_round_trips_blank_first_blocker():
     assert resolved_blocker_key(parsed.blocker_references, parsed.pending_issues) == "RHEL-67890"
 
 
+def test_blank_blockers_field_does_not_swallow_the_note():
+    """A whitespace-only blocker must parse as NO blockers, not as the note.
+
+    The formatter emits an empty ``*Blockers*:`` field for a nonempty list
+    of blank entries; the following line is the postponement note. The
+    old `\\s*` prefix crossed the line break and captured that note as
+    the blocker, so the sweep rejected it instead of checking the valid
+    pending issue — stranding the postponed ticket even after the fix
+    shipped.
+    """
+    from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
+
+    comment = make_ymir_comment(
+        resolution="postponed_dependency",
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+        pending_issues=["RHEL-67890"],
+        blocker_reference=" ",
+    )
+    issue = make_issue(comments=[comment])
+    parsed = parse_ymir_comment(issue)
+
+    assert parsed.blocker_references is None
+    assert parsed.pending_issues == ["RHEL-67890"]
+    # The note is not mistaken for a summary either.
+    assert "monitored by Ymir" not in (parsed.summary or "")
+    # And the resolver falls back to the pending key, as for a missing line.
+    assert resolved_blocker_key(parsed.blocker_references, parsed.pending_issues) == "RHEL-67890"
+
+
 def test_resolved_blocker_key_prefers_blockers_over_pending():
     assert resolved_blocker_key(["RHEL-1"], ["RHEL-2"]) == "RHEL-1"
 

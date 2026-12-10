@@ -143,6 +143,29 @@ async def test_unblocked_when_build_in_buildroot(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_whitespace_only_blockers_fall_back_to_pending_issue(monkeypatch):
+    """A single whitespace-only blocker renders an empty Blockers field.
+
+    The field is followed by the postponement note on the next line; the
+    block regex must not cross the line break, or the sweep would reject
+    the note instead of checking the valid pending tracker.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9")
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+    monkeypatch.setattr(
+        "ymir.sweep.dependency.check_build_in_buildroot",
+        lambda *a, **kw: _async_true(),
+    )
+
+    issue = _make_issue_with_comment(blocker_ref=" ", pending=["RHEL-67890"])
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
 async def test_unblocked_with_blank_first_blocker_entry(monkeypatch):
     """A Blockers line starting with an empty entry still resolves a key.
 

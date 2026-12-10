@@ -49,6 +49,7 @@ from ymir.agents.utils import (
     run_tool,
 )
 from ymir.common.base_utils import (
+    check_subprocess,
     find_spec,
     fix_await,
     install_shutdown_handler,
@@ -443,7 +444,11 @@ async def _clone_spec_for_link_mode(state: "TriageState", package: str, availabl
     classifier has no spec to check static/vendored markers against. This
     clones just the dist-git branch — no lookaside sources, no %prep, strictly
     read-only — into the workflow-owned applicability workspace that
-    run_triage_workflow's cleanup removes.
+    run_triage_workflow's cleanup removes. When the target branch does not
+    exist (yet), the closest spec is chosen the same way the applicability
+    path chooses its source: an older z-stream gets the historical base
+    commit of the latest candidate build, a pending current z-stream gets
+    the CentOS Stream branch.
 
     Any failure returns None so the rebuild proceeds exactly as before —
     a spec-enriched verification must never fail the task.
@@ -501,6 +506,70 @@ async def _clone_spec_for_link_mode(state: "TriageState", package: str, availabl
         logger.warning(
             f"Could not clone dist-git branch {state.target_branch} of {package} for spec analysis: {e}"
         )
+
+    # The target branch does not exist (yet). Choose the closest spec the
+    # same way the applicability path chooses its source: a pending current
+    # z-stream branch uses CentOS Stream packaging, but an OLDER z-stream
+    # must not — today's Stream spec can differ enough from the historical
+    # base to wrongly rule out static or vendored use in the old target.
+    # Resolve that historical base from the latest candidate build and keep
+    # the linkage unverified when it cannot be read.
+    parsed = parse_rhel_version(state.target_branch)
+    if not parsed:
+        return None
+    try:
+        older_zstream = await is_older_zstream(state.target_branch)
+    except Exception as e:
+        logger.warning(f"Could not determine the era of {state.target_branch} for spec analysis: {e}")
+        older_zstream = None
+    if older_zstream is True:
+        try:
+            _, base_ref = await get_latest_candidate_build(package, state.target_branch)
+        except Exception as e:
+            logger.warning(f"Could not resolve a historical base commit of {package}: {e}")
+            return None
+        if not base_ref:
+            logger.warning(f"No candidate build to derive a historical base commit of {package} from")
+            return None
+        try:
+            # All refs: the base commit predates the branch layout of the
+            # current fork view, so it is checked out explicitly after the
+            # clone instead of cloning a branch.
+            namespace = tasks.resolve_dist_git_namespace(state.target_branch, state.dist_git_namespace)
+            repository = f"https://gitlab.com/redhat/{namespace}/rpms/{package}"
+            await run_tool(
+                "clone_repository",
+                repository=repository,
+                clone_path=str(clone_dir),
+                available_tools=available_tools,
+            )
+            await check_subprocess(["git", "checkout", base_ref], cwd=clone_dir)
+            return clone_dir / find_spec(clone_dir, package)
+        except FileNotFoundError:
+            logger.warning(f"{package} has no spec file at its historical base commit")
+            return None
+        except Exception as e:
+            logger.warning(
+                f"Could not clone {package} at its historical base commit {base_ref} for spec analysis: {e}"
+            )
+            return None
+    if older_zstream is False:
+        fallback_branch = f"c{parsed[0]}s"
+        if fallback_branch == state.target_branch:
+            return None
+        try:
+            logger.info(
+                f"Branch {state.target_branch} not found for {package}, "
+                f"using {fallback_branch} for spec analysis"
+            )
+            return await _clone_branch(fallback_branch)
+        except FileNotFoundError:
+            logger.warning(f"{package} has no spec file in dist-git branch {fallback_branch}")
+            return None
+        except (ToolError, OSError, ValueError) as e:
+            logger.warning(
+                f"Could not clone dist-git branch {fallback_branch} of {package} for spec analysis: {e}"
+            )
     return None
 
 

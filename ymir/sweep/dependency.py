@@ -26,7 +26,7 @@ from ymir.common.jira_api import get_issue
 from ymir.common.models import FullIssue, Issue, IssueStatus
 from ymir.common.version_utils import normalize_fix_version, parse_rhel_version
 from ymir.sweep.base import SweepResult, SweepStrategy
-from ymir.sweep.comment_parser import CommentData
+from ymir.sweep.comment_parser import CommentData, resolved_blocker_key
 
 JIRA_KEY_RE = re.compile(r"^[A-Z]+-\d+$")
 # Matches "to land in c9s buildroot" or "to land in rhel-9.8.0 buildroot"
@@ -111,10 +111,7 @@ class DependencySweep(SweepStrategy):
 
         # Resolve blocker key from comment (prefer explicit Blockers line;
         # fall back to first pending issue entry).
-        blocker_key = comment_data.blocker_references[0] if comment_data.blocker_references else None
-        if not blocker_key and comment_data.pending_issues:
-            blocker_key = comment_data.pending_issues[0]
-
+        blocker_key = resolved_blocker_key(comment_data.blocker_references, comment_data.pending_issues)
         if not blocker_key or not JIRA_KEY_RE.match(blocker_key):
             return SweepResult(
                 issue_key=issue.key,

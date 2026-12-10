@@ -228,15 +228,16 @@ async def test_still_blocked_when_no_fixed_in_build(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_closed_blocker_without_fix_unblocks_for_retriage(monkeypatch):
-    """A blocker closed without a fix hands the ticket back, not stuck forever.
+@pytest.mark.parametrize("terminal_status", [IssueStatus.CLOSED, IssueStatus.DONE])
+async def test_finished_blocker_without_fix_unblocks_for_retriage(monkeypatch, terminal_status):
+    """A blocker finished without a fix hands the ticket back, not stuck forever.
 
     A dropped dependency fix (rejected, won't do, obsolete) never produces a
-    Fixed in Build, so waiting on it can no longer be lifted by the
-    dependency: re-triage for a human decision instead of sweeping it every
-    cycle.
+    Fixed in Build, and RHEL trackers finish in either Done or Closed — both
+    are terminal, so waiting can no longer be lifted by the dependency: re-
+    triage for a human decision instead of sweeping it every cycle.
     """
-    blocker = _make_blocker(fixed_in_build=None, status=IssueStatus.CLOSED)
+    blocker = _make_blocker(fixed_in_build=None, status=terminal_status)
     monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
 
     issue = _make_issue_with_comment()
@@ -244,7 +245,23 @@ async def test_closed_blocker_without_fix_unblocks_for_retriage(monkeypatch):
 
     assert result.action == "unblocked"
     assert "was closed without a fix" in result.detail
+    assert terminal_status.value in result.detail
     assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "open_status", [IssueStatus.NEW, IssueStatus.IN_PROGRESS, IssueStatus.RELEASE_PENDING]
+)
+async def test_unfinished_blocker_without_fix_stays_blocked(monkeypatch, open_status):
+    """Only the terminal statuses end the wait; work in progress still waits."""
+    blocker = _make_blocker(fixed_in_build=None, status=open_status)
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+
+    issue = _make_issue_with_comment()
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "still_blocked"
 
 
 @pytest.mark.asyncio

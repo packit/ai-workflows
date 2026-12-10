@@ -3539,7 +3539,21 @@ async def run_workflow(
             ):
                 postponement_data = state.triage_result.data
                 state.dependency_drop_checked = True
-                dep_issue_key = getattr(postponement_data, "dependency_issue", None)
+                # The sweep resolves the blocker it acts on from the PUBLISHED
+                # fields — the first blocker reference, else the first pending
+                # issue. The optional dependency_issue is not published and
+                # may be absent or point at a different tracker, so it must
+                # never override the blocker the sweep will actually wait on:
+                # check the same key with the same precedence, or the guard
+                # could skip the true blocker (or check the wrong one) and
+                # let a dropped fix loop the ticket through triage again.
+                published_blockers = list(getattr(postponement_data, "blocker_references", None) or [])
+                published_pending = list(getattr(postponement_data, "pending_issues", None) or [])
+                dep_issue_key = (
+                    published_blockers[0]
+                    if published_blockers
+                    else (published_pending[0] if published_pending else None)
+                )
                 if dep_issue_key:
                     finished_status = await _check_dropped_dependency_fix(dep_issue_key, gateway_tools)
                     if finished_status:

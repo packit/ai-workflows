@@ -225,6 +225,30 @@ def _soname_base(name: str) -> str | None:
     return match.group("base") if match else None
 
 
+def _owned_by_component(soname: str, component: str | None) -> bool:
+    """Best-effort attribution of a soname requirement to a component.
+
+    A component Foo conventionally ships libraries whose soname stems start
+    with libfoo (libfoo.so.1, libfoo-bar.so.2, libnss3.so for nss). When an
+    update removes one such library entirely, it disappears from the fixed
+    build's provides — including its base — so the capability check alone
+    cannot reject it: this attribution closes that hole for the naming
+    pattern. Ports where the library name bears no relation to the component
+    (openssl → libssl/libcrypto) cannot be attributed this way and stay
+    outside the check — documented in docs/not-directly-vulnerable.md. A
+    false attribution rejects a verdict, never fabricates one, so the
+    heuristic errs toward a human decision.
+    """
+    if not component:
+        return False
+    match = _SONAME_RE.match(soname)
+    if not match:
+        return False
+    stem = match.group("base").split(".so", 1)[0]
+    prefix = f"lib{component.lower()}"
+    return stem == component.lower() or stem == prefix or stem.startswith(prefix)
+
+
 def _sonames_by_arch(build: BrewBuild | None, dep_type: int) -> dict[str, frozenset[str]]:
     names_by_arch = _build_dep_names_by_arch(build, dep_type)
     result: dict[str, frozenset[str]] = {}
@@ -333,14 +357,21 @@ def classify_dependency_consumption(
             # provides there must be satisfied in full. Without this, a
             # library keeping the bare soname but dropping a symbol version
             # would still look dynamically linked to a consumer requiring
-            # both. Requirements of OTHER libraries are not this
+            # both. A requirement completely REMOVED by the update vanishes
+            # from the fixed build's provides — including its base — so it is
+            # attributed by naming pattern (_owned_by_component) instead: a
+            # dropped sibling library cannot ride along a surviving match.
+            # Requirements of OTHER libraries are not this
             # dependency's business and never veto the verdict.
             provided_bases = {_soname_base(name) for name in provided_here}
             for required_name in sorted(required_by_arch[arch]):
-                if _soname_base(required_name) in provided_bases and required_name not in provided_here:
+                if (
+                    _soname_base(required_name) in provided_bases
+                    or _owned_by_component(required_name, dependency_component)
+                ) and required_name not in provided_here:
                     reasons.append(
                         f"consumer requires {required_name} on {arch} but the fixed "
-                        "dependency no longer provides that capability"
+                        "dependency no longer provides it"
                     )
                     return LinkModeEvidence(LinkMode.UNKNOWN, reasons=tuple(reasons))
             linked |= match
@@ -367,7 +398,10 @@ def classify_dependency_consumption(
     required = signals.declared_sonames
     provided_bases = {_soname_base(name) for name in provided}
     dropped = sorted(
-        name for name in required if _soname_base(name) in provided_bases and name not in provided
+        name
+        for name in required
+        if (_soname_base(name) in provided_bases or _owned_by_component(name, dependency_component))
+        and name not in provided
     )
     if dropped:
         reasons.append(

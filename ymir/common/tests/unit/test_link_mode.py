@@ -459,7 +459,7 @@ def test_bare_match_cannot_mask_dropped_capability(tmp_path):
         consumer_build=_build("consumer-1.0-1.el9", 2),
     )
     assert evidence.mode == LinkMode.UNKNOWN
-    assert any("no longer provides that capability" in reason for reason in evidence.reasons)
+    assert any("libssl.so.3(FOO_1.2)(64bit)" in reason for reason in evidence.reasons)
 
 
 def test_other_libraries_requirements_do_not_veto_a_match(tmp_path):
@@ -470,7 +470,8 @@ def test_other_libraries_requirements_do_not_veto_a_match(tmp_path):
         required_by_arch={
             "x86_64": {
                 "libssl.so.3()(64bit)",
-                # Required from a library the fixed dependency does not provide.
+                # Required from libraries the fixed dependency does not provide
+                # and whose names bear no relation to the "dep" component.
                 "libother.so.1(OTHER_2)(64bit)",
             }
         },
@@ -483,6 +484,87 @@ def test_other_libraries_requirements_do_not_veto_a_match(tmp_path):
         consumer_build=_build("consumer-1.0-1.el9", 2),
     )
     assert evidence.mode == LinkMode.DYNAMIC
+
+
+def test_removed_sibling_library_cannot_ride_along_a_match(tmp_path):
+    """An update dropping one of the component's libraries is not compatible.
+
+    The consumer requires two libraries of the dependency component; the
+    fixed build keeps one (the surviving match) but removed the other
+    entirely. The capability check alone cannot see the removed library —
+    its base is gone from the provides too — so naming-pattern attribution
+    must reject the update instead of recommending it.
+    """
+    spec = _write_spec(tmp_path, BASE_SPEC)
+    _mock_brew_sonames(
+        provided_by_arch={"x86_64": {"libdep.so.3()(64bit)"}},
+        required_by_arch={"x86_64": {"libdep.so.3()(64bit)", "libdep-extra.so.1()(64bit)"}},
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="dep",
+        dependency_build=_build("dep-2-2.el9", 3),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+    assert any("libdep-extra.so.1()(64bit)" in reason for reason in evidence.reasons)
+
+
+def test_spec_declared_removed_library_is_unknown(tmp_path):
+    """The spec-only path applies the same attribution without a consumer build."""
+    spec = _write_spec(
+        tmp_path,
+        """
+        Name:           consumer
+        Version:        1.0
+        Release:        1%{?dist}
+        Summary:        Consumer package
+        License:        MIT
+        Source0:        consumer-1.0.tar.gz
+
+        Requires:       libdep.so.3()(64bit)
+        Requires:       libdep-extra.so.1()(64bit)
+
+        %description
+        Consumer package.
+
+        %files
+        """,
+    )
+    _mock_brew_sonames(provided={"libdep.so.3()(64bit)"}, required=frozenset())
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="dep",
+        dependency_build=_build("dep-2-2.el9", 3),
+        consumer_build=None,
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+    assert any("libdep-extra.so.1()(64bit)" in reason for reason in evidence.reasons)
+
+
+def test_attributed_soname_only_needs_no_base_in_provides(tmp_path):
+    """A version-suffixed stem (nss-style naming) is attributed too.
+
+    libnss3.so keeps no libnss-so-anything base in the provides of a build
+    that removed it; the prefix rule still attributes it to the nss
+    component.
+    """
+    spec = _write_spec(tmp_path, BASE_SPEC)
+    _mock_brew_sonames(
+        provided_by_arch={"x86_64": {"libnssutil3.so.0()(64bit)"}},
+        required_by_arch={"x86_64": {"libnssutil3.so.0()(64bit)", "libnss3.so()(64bit)"}},
+    )
+
+    evidence = classify_dependency_consumption(
+        spec_path=spec,
+        dependency_component="nss",
+        dependency_build=_build("nss-3.90-2.el9", 5),
+        consumer_build=_build("consumer-1.0-1.el9", 2),
+    )
+    assert evidence.mode == LinkMode.UNKNOWN
+    assert any("libnss3.so()(64bit)" in reason for reason in evidence.reasons)
 
 
 def test_spec_cannot_override_shipped_build_without_soname_requires(tmp_path):

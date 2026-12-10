@@ -34,6 +34,32 @@ class CommentData:
     comment_id: str
 
 
+def resolved_blocker_key(
+    blocker_references: list[str] | None, pending_issues: list[str] | None
+) -> str | None:
+    """Return the blocker key a sweep resolves from freshly-published fields.
+
+    Faithful to the round-trip the published comment goes through (see
+    ``parse_ymir_comment``): blocker references are rendered on one
+    ``*Blockers*`` line and re-split with surrounding whitespace stripped,
+    and the FIRST one is what the sweep acts on — even malformed (it then
+    reports an error instead of looking further). Pending issues are
+    rendered as bullet lines, and only entries that form an exact Jira key
+    survive the bullet regex — padded or malformed entries never reach a
+    sweep, so they must never decide the guard here either.
+
+    Used by the sweeps (whose inputs come from ``parse_ymir_comment``) and
+    by the triage agent's dropped-dependency-fix guard (whose inputs are the
+    raw model fields), so both sides always resolve the same tracker.
+    """
+    if blocker_references:
+        return blocker_references[0].strip()
+    for entry in pending_issues or []:
+        if _PENDING_ISSUE_RE.fullmatch(f"* {entry}"):
+            return entry
+    return None
+
+
 def parse_ymir_comment(issue: FullIssue) -> CommentData | None:
     """Extract blocker reference from the latest Ymir comment on an issue.
 

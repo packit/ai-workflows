@@ -4846,6 +4846,12 @@ async def test_finished_blocker_never_recreates_the_postponement(monkeypatch, tm
     assert "replacement" in data.additional_info_needed
 
 
+# Sentinel distinguishing an unmodified harness list from an explicit
+# override (including an explicit None/empty list that must reach the
+# PostponedData verbatim).
+_UNSET_LIST = object()
+
+
 async def _run_postponed_comment_step(
     monkeypatch,
     tmp_path,
@@ -4856,6 +4862,8 @@ async def _run_postponed_comment_step(
     dependency_drop_checked=False,
     blocker_key="RHEL-DEP",
     dependency_issue="RHEL-DEP",
+    blocker_refs=_UNSET_LIST,
+    pending_list=_UNSET_LIST,
 ):
     """Drive the nested comment_in_jira handler with a direct postponement.
 
@@ -4863,6 +4871,8 @@ async def _run_postponed_comment_step(
     comment, without performing Jira writes. ``dep_status`` /
     ``fixed_in_build`` describe the PUBLISHED blocker (``blocker_key``);
     a conflicting ``dependency_issue`` maps to a still-working tracker.
+    ``blocker_refs``/``pending_list`` override the raw published lists
+    (padding and garbage included) and default to ``[blocker_key]``.
     """
     captured = {"dep_fetches": 0, "fetched_issues": []}
 
@@ -4898,9 +4908,9 @@ async def _run_postponed_comment_step(
             resolution=Resolution.POSTPONED_DEPENDENCY,
             data=PostponedData(
                 summary="Rebuild of pkg waiting for dep to land in rhel-9.8 buildroot",
-                pending_issues=[blocker_key],
+                pending_issues=pending_list if pending_list is not _UNSET_LIST else [blocker_key],
                 jira_issue=state.jira_issue,
-                blocker_references=[blocker_key],
+                blocker_references=blocker_refs if blocker_refs is not _UNSET_LIST else [blocker_key],
                 package="pkg",
                 dependency_issue=dependency_issue,
                 dependency_component="dep",
@@ -4981,6 +4991,71 @@ async def test_published_blocker_wins_over_conflicting_dependency_issue(monkeypa
     data = state.triage_result.data
     assert isinstance(data, ClarificationNeededData)
     assert "RHEL-DEP" in data.findings
+
+
+@pytest.mark.asyncio
+async def test_padded_blocker_key_is_checked_like_the_sweep_sees_it(monkeypatch, tmp_path):
+    """A whitespace-padded blocker is resolved exactly as parsing would.
+
+    The comment parser strips Blockers-line entries; the guard must check
+    the same stripped key, not send the padded raw string to Jira (where it
+    would miss a dropped fix and let the sweep loop the ticket).
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-DEP",
+        blocker_refs=[" RHEL-DEP "],
+        dependency_issue="RHEL-DEP",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    assert "RHEL-DEP" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_guard_skips_invalid_pending_entries_like_the_comment_will(monkeypatch, tmp_path):
+    """Pending entries that never survive the bullet regex never decide.
+
+    The rendered comment drops a malformed pending entry, so the sweep acts
+    on the first VALID key — the guard must select the same one or a
+    garbage-first list would again miss a dropped fix.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        # A digit-form key: only exact Jira keys survive the pending bullet
+        # regex that the sweep parses from the rendered comment.
+        blocker_key="RHEL-67890",
+        pending_list=["garbage", "RHEL-67890"],
+        blocker_refs=None,
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-67890"]
+
+
+@pytest.mark.asyncio
+async def test_padded_pending_only_postponement_is_kept_unchecked(monkeypatch, tmp_path):
+    """Pending-only padding cannot survive rendering, so no check runs.
+
+    The sweep would fail to resolve a blocker from that comment (an error
+    asking for data cleanup), so the guard publishing the postponement is
+    safe: there is no valid tracker to have been dropped.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        pending_list=[" RHEL-DEP "],
+        blocker_refs=None,
+    )
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    assert captured["fetched_issues"] == []
 
 
 @pytest.mark.asyncio

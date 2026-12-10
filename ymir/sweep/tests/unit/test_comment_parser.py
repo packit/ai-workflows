@@ -5,7 +5,11 @@ from datetime import datetime
 import pytest
 
 from ymir.common.models import JiraComment
-from ymir.sweep.comment_parser import _YMIR_TRIAGE_AGENT_COMMENT_MARKER, parse_ymir_comment
+from ymir.sweep.comment_parser import (
+    _YMIR_TRIAGE_AGENT_COMMENT_MARKER,
+    parse_ymir_comment,
+    resolved_blocker_key,
+)
 from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
 
 
@@ -238,3 +242,65 @@ def test_latest_trusted_comment_wins_across_bot_accounts(monkeypatch):
     assert result is not None
     assert result.comment_id == "2"
     assert result.summary == "Newer reason"
+
+
+# ---------------------------------------------------------------------------
+# resolved_blocker_key — what a sweep resolves from freshly-published fields
+# ---------------------------------------------------------------------------
+
+
+def test_resolved_blocker_key_strips_padded_blocker():
+    """The Blockers line is re-split with surrounding whitespace stripped."""
+    assert resolved_blocker_key([" RHEL-67890 "], None) == "RHEL-67890"
+
+
+def test_resolved_blocker_key_takes_first_blocker_verbatim():
+    """A malformed first blocker is reported by the sweep, not skipped."""
+    assert resolved_blocker_key(["garbage", "RHEL-67890"], ["RHEL-123"]) == "garbage"
+
+
+def test_resolved_blocker_key_skips_invalid_pending_entries():
+    """Only pending entries that survive the bullet regex may be selected."""
+    assert resolved_blocker_key(None, ["garbage", "RHEL-67890"]) == "RHEL-67890"
+
+
+def test_resolved_blocker_key_rejects_padded_pending_entries():
+    """Padded pending entries never survive rendering, so never resolve."""
+    assert resolved_blocker_key(None, [" RHEL-67890 "]) is None
+    assert resolved_blocker_key(None, ["RHEL-67890 "]) is None
+
+
+def test_resolved_blocker_key_prefers_blockers_over_pending():
+    assert resolved_blocker_key(["RHEL-1"], ["RHEL-2"]) == "RHEL-1"
+
+
+def test_resolved_blocker_key_matches_the_parsed_comment():
+    """Round-trip: resolving raw fields equals what parsing the rendered
+    comment yields, for blocker and pending-only forms alike."""
+    from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
+
+    raw_cases = [
+        ([" RHEL-67890 "], [" RHEL-3 "]),
+        (None, ["garbage", "RHEL-67890"]),
+    ]
+    for blockers, pending in raw_cases:
+        comment = make_ymir_comment(
+            resolution="postponed_dependency",
+            summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+            pending_issues=pending,
+            blocker_reference=blockers[0] if blockers else None,
+        )
+        issue = make_issue(comments=[comment])
+        parsed = parse_ymir_comment(issue)
+        expected_key = resolved_blocker_key(blockers, pending)
+        swept_key = (
+            parsed.blocker_references[0]
+            if parsed.blocker_references
+            else (parsed.pending_issues[0] if parsed.pending_issues else None)
+        )
+        # The padded pending entry is dropped by parsing, so the sweep would
+        # error (None) — the resolver must agree rather than invent a key.
+        if expected_key is None or swept_key is None:
+            assert expected_key == swept_key
+        else:
+            assert expected_key == swept_key

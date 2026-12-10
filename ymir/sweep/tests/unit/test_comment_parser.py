@@ -270,6 +270,45 @@ def test_resolved_blocker_key_rejects_padded_pending_entries():
     assert resolved_blocker_key(None, ["RHEL-67890 "]) is None
 
 
+def test_resolved_blocker_key_skips_blank_blocker_entries():
+    """A comma-split Blockers line may yield blank entries (`,RHEL-123`).
+
+    Blanks were treated as absent by the pre-resolver fallback (a falsy key
+    fell through to pending issues), so they must never decide here.
+    """
+    assert resolved_blocker_key(["", "RHEL-67890"], ["RHEL-123"]) == "RHEL-67890"
+    assert resolved_blocker_key(["  "], ["RHEL-67890"]) == "RHEL-67890"
+
+
+def test_resolved_blocker_key_blank_blockers_fall_back_to_pending():
+    """All-blank blocker entries resolve like a missing Blockers line."""
+    assert resolved_blocker_key(["", "  "], ["RHEL-67890"]) == "RHEL-67890"
+
+
+def test_resolved_blocker_key_round_trips_blank_first_blocker():
+    """Render → parse must turn `,RHEL-123` into a usable blocker key.
+
+    The Blockers line starts with an empty comma-separated entry, followed
+    by a valid key, and the comment also carries a valid pending issue: the
+    resolver must pick the valid blocker entry, not the blank one and not
+    the pending key. Rendering goes through the production formatter, so
+    this pins the full model → comment → parse → sweep chain.
+    """
+    from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
+
+    comment = make_ymir_comment(
+        resolution="postponed_dependency",
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+        pending_issues=["RHEL-123"],
+        blocker_reference=",RHEL-67890",
+    )
+    issue = make_issue(comments=[comment])
+    parsed = parse_ymir_comment(issue)
+
+    assert parsed.blocker_references == ["", "RHEL-67890"]
+    assert resolved_blocker_key(parsed.blocker_references, parsed.pending_issues) == "RHEL-67890"
+
+
 def test_resolved_blocker_key_prefers_blockers_over_pending():
     assert resolved_blocker_key(["RHEL-1"], ["RHEL-2"]) == "RHEL-1"
 

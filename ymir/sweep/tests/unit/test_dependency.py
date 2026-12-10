@@ -143,6 +143,54 @@ async def test_unblocked_when_build_in_buildroot(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unblocked_with_blank_first_blocker_entry(monkeypatch):
+    """A Blockers line starting with an empty entry still resolves a key.
+
+    ``*Blockers*: ,RHEL-67890`` parses to a blank first entry (the line is
+    comma-split with blanks preserved). The blank was treated as absent by
+    the pre-resolver fallback, so the next entry — not an error, and not
+    the pending issue — must decide, or the ticket stays postponed even
+    after the fix ships.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9")
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+    monkeypatch.setattr(
+        "ymir.sweep.dependency.check_build_in_buildroot",
+        lambda *a, **kw: _async_true(),
+    )
+
+    issue = _make_issue_with_comment(blocker_ref=",RHEL-67890", pending=["RHEL-123"])
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_all_blank_blockers_fall_back_to_pending_issue(monkeypatch):
+    """Blockers with nothing but blanks resolve like a missing line.
+
+    A ``*Blockers*: ,`` line parses to blank entries only; the sweep must
+    then check the first valid pending key, as it did before the shared
+    resolver — not error out and strand the postponed ticket.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9")
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+    monkeypatch.setattr(
+        "ymir.sweep.dependency.check_build_in_buildroot",
+        lambda *a, **kw: _async_true(),
+    )
+
+    issue = _make_issue_with_comment(blocker_ref=",", pending=["RHEL-67890"])
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
 async def test_dep_component_preferred_from_summary(monkeypatch):
     """The component triage selected drives the buildroot check.
 

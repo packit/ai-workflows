@@ -23,7 +23,7 @@ from ymir.common.brew import (
 from ymir.common.config import load_rhel_config
 from ymir.common.constants import JiraLabels
 from ymir.common.jira_api import get_issue
-from ymir.common.models import FullIssue
+from ymir.common.models import FullIssue, Issue
 from ymir.common.version_utils import normalize_fix_version, parse_rhel_version
 from ymir.sweep.base import SweepResult, SweepStrategy
 from ymir.sweep.comment_parser import CommentData
@@ -31,6 +31,10 @@ from ymir.sweep.comment_parser import CommentData
 JIRA_KEY_RE = re.compile(r"^[A-Z]+-\d+$")
 # Matches "to land in c9s buildroot" or "to land in rhel-9.8.0 buildroot"
 _BRANCH_FROM_SUMMARY_RE = re.compile(r"to land in (\S+) buildroot")
+# Matches the dependency component triage recorded in the postponement
+# summary: "waiting for golang (tracked in RHEL-1)" or
+# "waiting for golang (golang-1.21.0-1.el9)".
+_COMPONENT_FROM_SUMMARY_RE = re.compile(r"waiting for ([^\s(]+) \(")
 
 
 def branch_from_fix_versions(fix_versions: list[str]) -> str | None:
@@ -61,6 +65,24 @@ def _resolve_target_branch(comment_data: CommentData, fix_versions: list[str]) -
     return branch_from_fix_versions(fix_versions)
 
 
+def _resolve_dep_component(comment_data: CommentData, blocker: Issue) -> str | None:
+    """Return the dependency component for the buildroot check.
+
+    Triage records the component it actually selected in the postponement
+    summary ("waiting for <component> (..."), which is authoritative: the
+    blocker's first Jira component can be missing (components are optional)
+    or name something other than the package the rebuild depends on, and
+    the sweep would then check the wrong buildroot forever. Comments written
+    before the summary carried the component fall back to the blocker's
+    first component, the only source they ever had.
+    """
+    if comment_data.summary:
+        m = _COMPONENT_FROM_SUMMARY_RE.search(comment_data.summary)
+        if m:
+            return m.group(1)
+    return blocker.components[0] if blocker.components else None
+
+
 class DependencySweep(SweepStrategy):
     """Checks whether the dependency's fixed build is present in the buildroot.
 
@@ -73,7 +95,8 @@ class DependencySweep(SweepStrategy):
     3. If ``fixed_in_build`` is absent → still blocked.
     4. Derives ``target_branch`` from the comment summary or issue's
        ``fix_versions`` field.
-    5. Reads ``dep_component`` from the blocker's ``components`` list.
+    5. Reads ``dep_component`` from the postponement summary (the component
+       triage selected), falling back to the blocker's ``components`` list.
     6. Calls ``check_build_in_buildroot()`` to verify availability.
     7. If the build is present → unblocks the issue.
     """
@@ -113,13 +136,16 @@ class DependencySweep(SweepStrategy):
                 detail=f"{blocker_key} has no Fixed in Build yet",
             )
 
-        if not blocker.components:
+        dep_component = _resolve_dep_component(comment_data, blocker)
+        if not dep_component:
             return SweepResult(
                 issue_key=issue.key,
                 action="error",
-                detail=f"Blocker {blocker_key} has no components — cannot determine dep_component",
+                detail=(
+                    f"Cannot determine the dependency component for {issue.key}: not in the "
+                    f"postponement summary and blocker {blocker_key} has no components"
+                ),
             )
-        dep_component = blocker.components[0]
 
         target_branch = _resolve_target_branch(comment_data, issue.fix_versions)
         if not target_branch:

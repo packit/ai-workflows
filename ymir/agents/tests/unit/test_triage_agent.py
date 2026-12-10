@@ -4193,6 +4193,80 @@ async def test_requested_rebuild_without_fixed_build_clarifies(monkeypatch, tmp_
     assert isinstance(state.triage_result.data, ClarificationNeededData)
 
 
+def _spec_clone_state():
+    return flexmock(
+        target_branch="rhel-9.8",
+        jira_issue="RHEL-REBUILD",
+        dist_git_namespace=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_rejects_traversal_package_names(monkeypatch, tmp_path):
+    """The model-supplied package name cannot steer the clone destination.
+
+    The clone tool empties the target directory before fetching, so a
+    traversal in the package name would delete another workflow's files
+    while staying inside the shared volume the tool checks.
+    """
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+    state = _spec_clone_state()
+    tools = [flexmock(name="clone_repository")]
+    flexmock(t_agent).should_receive("run_tool").never()
+
+    for bad_package in ("../other/pkg", "pkg/../..", "/abs/pkg", ".", "..", "", "pkg\x00name"):
+        assert await t_agent._clone_spec_for_link_mode(state, bad_package, tools) is None
+
+    # Nothing may have been created outside the issue's own workspace.
+    assert not (tmp_path / "applicability").exists()
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_rejects_invalid_issue_directories(monkeypatch, tmp_path):
+    """The clone destination is always derived from the issue key."""
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+    tools = [flexmock(name="clone_repository")]
+    flexmock(t_agent).should_receive("run_tool").never()
+
+    for bad_issue in ("", "..", "RHEL-1/../RHEL-2", "/abs/issue", None):
+        state = flexmock(
+            target_branch="rhel-9.8",
+            jira_issue=bad_issue,
+            dist_git_namespace=None,
+        )
+        assert await t_agent._clone_spec_for_link_mode(state, "pkg", tools) is None
+
+    assert not (tmp_path / "applicability").exists()
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_destination_stays_inside_issue_workspace(monkeypatch, tmp_path):
+    """A valid package clones into the issue's applicability workspace only."""
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+    state = _spec_clone_state()
+    captured = {}
+
+    async def fake_run_tool(name, repository=None, branch=None, clone_path=None, available_tools=None):
+        captured["repository"] = repository
+        captured["clone_path"] = clone_path
+        captured["branch"] = branch
+        clone_dir = Path(clone_path)
+        clone_dir.mkdir(parents=True, exist_ok=True)
+        (clone_dir / "pkg.spec").write_text("Name: pkg\n")
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(fake_run_tool)
+
+    spec_path = await t_agent._clone_spec_for_link_mode(state, "pkg", [flexmock(name="clone_repository")])
+
+    assert spec_path == tmp_path / "applicability" / "RHEL-REBUILD" / "pkg-spec-clone" / "pkg.spec"
+    assert (
+        Path(captured["clone_path"]).resolve().parent
+        == (tmp_path / "applicability" / "RHEL-REBUILD").resolve()
+    )
+    assert captured["repository"].endswith("/rpms/pkg")
+    assert captured["branch"] == "rhel-9.8"
+
+
 @pytest.mark.asyncio
 async def test_rebuild_verification_passes_applicability_delivery(monkeypatch, tmp_path):
     """The applicability verdict is forwarded; header exposure forces compiled-in."""

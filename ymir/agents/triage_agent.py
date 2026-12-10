@@ -443,9 +443,7 @@ async def _clone_spec_for_link_mode(state: "TriageState", package: str, availabl
     classifier has no spec to check static/vendored markers against. This
     clones just the dist-git branch — no lookaside sources, no %prep, strictly
     read-only — into the workflow-owned applicability workspace that
-    run_triage_workflow's cleanup removes. When the target branch does not
-    exist yet (e.g. a pending Z-stream branch), the CentOS Stream spec is a
-    close-enough fallback for structural markers.
+    run_triage_workflow's cleanup removes.
 
     Any failure returns None so the rebuild proceeds exactly as before —
     a spec-enriched verification must never fail the task.
@@ -456,36 +454,53 @@ async def _clone_spec_for_link_mode(state: "TriageState", package: str, availabl
     # (e.g. a reduced tool set) the rebuild simply proceeds as before.
     if not any(getattr(t, "name", None) == "clone_repository" for t in available_tools or []):
         return None
-    branches = [state.target_branch]
-    parsed = parse_rhel_version(state.target_branch)
-    if parsed:
-        fallback = f"c{parsed[0]}s"
-        if fallback != state.target_branch:
-            branches.append(fallback)
-    working_dir = (
-        Path(os.environ.get("GIT_REPO_BASEPATH", "/git-repos")) / APPLICABILITY_DIR / state.jira_issue
-    )
+    # The destination must stay inside this issue's workspace: the package
+    # name is model-supplied and the clone tool empties the target directory
+    # before fetching, so a traversal there would delete another workflow's
+    # files. Validate both path components and check the resolved containment.
+    jira_issue = state.jira_issue
+    if not jira_issue or Path(jira_issue).is_absolute() or ".." in jira_issue:
+        return None
+    package = (package or "").strip()
+    if (
+        not package
+        or package in {".", ".."}
+        or "/" in package
+        or "\x00" in package
+        or Path(package).is_absolute()
+    ):
+        logger.warning(f"Refusing spec clone for invalid package name {package!r}")
+        return None
+    working_dir = Path(os.environ.get("GIT_REPO_BASEPATH", "/git-repos")) / APPLICABILITY_DIR / jira_issue
     clone_dir = working_dir / f"{package}-spec-clone"
-    for branch in branches:
-        try:
-            namespace = tasks.resolve_dist_git_namespace(branch, state.dist_git_namespace)
-            repository = f"https://gitlab.com/redhat/{namespace}/rpms/{package}"
-            await run_tool(
-                "clone_repository",
-                repository=repository,
-                branch=branch,
-                clone_path=str(clone_dir),
-                available_tools=available_tools,
-            )
-            return clone_dir / find_spec(clone_dir, package)
-        except FileNotFoundError:
-            # The branch exists but the package ships no spec there: no point
-            # trying the fallback branch, it would differ only in packaging,
-            # not in the spec's existence.
-            logger.warning(f"{package} has no spec file in dist-git branch {branch}")
-            return None
-        except (ToolError, OSError, ValueError) as e:
-            logger.warning(f"Could not clone dist-git branch {branch} of {package} for spec analysis: {e}")
+    if clone_dir.resolve().parent != working_dir.resolve():
+        logger.warning(f"Refusing spec clone outside the workspace of {jira_issue}: {clone_dir}")
+        return None
+
+    async def _clone_branch(branch: str) -> Path:
+        namespace = tasks.resolve_dist_git_namespace(branch, state.dist_git_namespace)
+        repository = f"https://gitlab.com/redhat/{namespace}/rpms/{package}"
+        await run_tool(
+            "clone_repository",
+            repository=repository,
+            branch=branch,
+            clone_path=str(clone_dir),
+            available_tools=available_tools,
+        )
+        return clone_dir / find_spec(clone_dir, package)
+
+    try:
+        return await _clone_branch(state.target_branch)
+    except FileNotFoundError:
+        # The branch exists but the package ships no spec there: no point
+        # trying a fallback, it would differ only in packaging, not in
+        # the spec's existence.
+        logger.warning(f"{package} has no spec file in dist-git branch {state.target_branch}")
+        return None
+    except (ToolError, OSError, ValueError) as e:
+        logger.warning(
+            f"Could not clone dist-git branch {state.target_branch} of {package} for spec analysis: {e}"
+        )
     return None
 
 

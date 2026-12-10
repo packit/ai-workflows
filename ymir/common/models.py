@@ -609,6 +609,31 @@ class NotAffectedData(BaseModel):
     )
 
 
+# A single-line ELF soname or RPM shared-library capability: name characters
+# only, optionally followed by symbol-version and bitness qualifiers, e.g.
+# "libssl.so.3", "libdep.so.3(FOO_1.2)(64bit)". Whitespace, newlines and Jira
+# markup metacharacters are structurally excluded.
+_SAFE_SONAME_RE = re.compile(r"[\w.+-]+(?:\([^()]*\))*")
+
+
+def _sanitize_sonames(value: list[str]) -> list[str]:
+    """Drop entries that cannot render as literal text in a Jira comment.
+
+    The linked-soname lists are republished inside the reviewer-facing
+    recommendation. An entry carrying formatting characters, line breaks or
+    Jira markup could reflow or redraw the comment instead of displaying a
+    library name, so anything that is not a single-line soname/RPM
+    shared-library capability (or is implausibly long) is discarded rather
+    than trusted; discarding an entry never invalidates the verdict it
+    arrived with.
+    """
+    return [
+        entry
+        for entry in value
+        if isinstance(entry, str) and 0 < len(entry) <= 200 and _SAFE_SONAME_RE.fullmatch(entry)
+    ]
+
+
 class NotDirectlyVulnerableData(BaseModel):
     """Data for not-directly-vulnerable (vulnerable code is in a dynamically linked dependency)."""
 
@@ -645,6 +670,12 @@ class NotDirectlyVulnerableData(BaseModel):
         default=None,
         description="How the delivery mode was determined (spec/RPM/applicability evidence).",
     )
+
+    @field_validator("linked_sonames")
+    @classmethod
+    def _keep_safe_sonames(cls, value: list[str]) -> list[str]:
+        """Entries that cannot display as a literal library name are discarded."""
+        return _sanitize_sonames(value)
 
 
 class ConfidenceAssessment(BaseModel):
@@ -726,6 +757,17 @@ class ApplicabilityResult(BaseModel):
         "Populated when the vulnerable code lives in a linked shared library; "
         "empty otherwise.",
     )
+
+    @field_validator("linked_sonames")
+    @classmethod
+    def _keep_safe_sonames(cls, value: list[str]) -> list[str]:
+        """Entries that cannot display as a literal library name are discarded.
+
+        The list comes from free-form agent output and is republished in the
+        Jira recommendation, so only single-line sonames/RPM capabilities
+        survive; the rest is dropped without invalidating the verdict.
+        """
+        return _sanitize_sonames(value)
 
 
 class AssessedApplicabilityResult(ApplicabilityResult):

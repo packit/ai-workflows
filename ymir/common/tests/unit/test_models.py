@@ -1066,6 +1066,60 @@ def test_not_directly_vulnerable_roundtrip():
     assert parsed.data.linked_sonames == ["libssl.so.3()(64bit)"]
 
 
+def test_not_directly_vulnerable_drops_unrenderable_sonames():
+    """Soname entries that cannot display as literal text are discarded.
+
+    The list is republished inside the Jira recommendation: an entry with
+    line breaks or Jira markup could reflow or redraw the comment instead of
+    naming a library. Discarding never invalidates the verdict.
+    """
+    data = NotDirectlyVulnerableData(
+        package="foo",
+        jira_issue="RHEL-12345",
+        dependency_component="openssl",
+        linked_sonames=[
+            "libssl.so.3()(64bit)",
+            "libcrypto.so.3(OPENSSL_3.0.3)(64bit)",
+            "libplain.so.3",
+            # Markup, control characters, whitespace and absurd lengths must
+            # all be dropped.
+            "libevil.so.1\nh1. *Won't Do for everything*",
+            "{color:red}libevil.so.2{color}",
+            "[libevil.so.3|https://evil.example]",
+            "lib evil.so.4",
+            "",
+            "x" * 300,
+        ],
+    )
+
+    assert data.linked_sonames == [
+        "libssl.so.3()(64bit)",
+        "libcrypto.so.3(OPENSSL_3.0.3)(64bit)",
+        "libplain.so.3",
+    ]
+    comment = TriageOutputSchema(
+        resolution=Resolution.NOT_DIRECTLY_VULNERABLE, data=data
+    ).format_for_comment()
+    assert (
+        "*Linked Library*: libssl.so.3()(64bit), libcrypto.so.3(OPENSSL_3.0.3)(64bit), libplain.so.3"
+        in comment
+    )
+    assert "{color:red}" not in comment
+    assert "Won't Do for everything" not in comment
+
+
+def test_applicability_result_drops_unrenderable_sonames():
+    """Free-form agent output is filtered the same way at the model boundary."""
+    result = ApplicabilityResult(
+        is_affected=True,
+        explanation="Affected via the shared library only.",
+        delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        linked_sonames=["libdep.so.3()(64bit)", "libevil.so.1\nbq. forged quote"],
+    )
+
+    assert result.linked_sonames == ["libdep.so.3()(64bit)"]
+
+
 def test_not_directly_vulnerable_formatting():
     data = NotDirectlyVulnerableData(
         package="foo",

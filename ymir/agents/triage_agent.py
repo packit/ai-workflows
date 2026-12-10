@@ -1042,6 +1042,29 @@ async def _record_target_branch_existence(state: TriageState, package: str, avai
         state.target_branch_exists = state.target_branch in available_branches
 
 
+def _publishable_fixed_build(fields: object) -> str | None:
+    """Return the Fixed in Build only when it is safe to republish as enrichment.
+
+    Triage comments are visible to every Red Hat employee, but a value read
+    from the dependency issue with the service account may come from an issue
+    under a narrower security level. Where the build is the operational
+    subject of a step — the verifier's report or a postponement waiting on
+    it — the comment is that step's transcript and names it; but gratuitous
+    enrichment (the not-directly-vulnerable shortcut, which closes the
+    ticket regardless of the dependency build) republishes the build only
+    when the source issue is confirmed free of any security restriction: an
+    explicitly empty ``security`` field. A restricted issue — or security
+    metadata missing from the response, whose audience cannot be established
+    — yields None, without changing any decision.
+    """
+    if not isinstance(fields, dict) or "security" not in fields or fields["security"] is not None:
+        return None
+    value = fields.get(FIXED_IN_BUILD_CUSTOM_FIELD)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
 async def _lookup_dependency_fixed_build(
     state: TriageState, dep_issue_key: str | None, available_tools
 ) -> str | None:
@@ -1070,17 +1093,10 @@ async def _lookup_dependency_fixed_build(
         return None
     if not isinstance(dep_details, dict):
         return None
-    fields = dep_details.get("fields")
-    if not isinstance(fields, dict):
-        return None
-    # Jira returns numbers or nested objects for malformed data. Anything
-    # other than a non-blank string is treated as absent here, so that
-    # validating NotDirectlyVulnerableData cannot fail after this helper
-    # has returned — the resolution must never depend on the field's shape.
-    value = fields.get(FIXED_IN_BUILD_CUSTOM_FIELD)
-    if not isinstance(value, str) or not value.strip():
-        return None
-    return value.strip()
+    # Jira returns numbers or nested objects for malformed data; the
+    # visibility gate and shape check are shared with every other place
+    # that republishes this value in a comment.
+    return _publishable_fixed_build(dep_details.get("fields"))
 
 
 async def _record_auto_processing_policy(

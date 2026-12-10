@@ -3747,6 +3747,7 @@ async def _run_applicability_step(
     expected_step,
     dep_fixed_build="dep-2-1.el9",
     dep_lookup_error=None,
+    dep_security=None,
 ):
     """Drive the nested check_cve_applicability handler through run_workflow."""
 
@@ -3762,7 +3763,11 @@ async def _run_applicability_step(
         assert kwargs["issue_key"] == "RHEL-DEP"
         if dep_lookup_error is not None:
             raise dep_lookup_error
-        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: dep_fixed_build}}
+        fields = {}
+        if dep_security != "__absent__":
+            fields["security"] = dep_security
+        fields[FIXED_IN_BUILD_CUSTOM_FIELD] = dep_fixed_build
+        return {"fields": fields}
 
     async def run_applicability(workflow, state):
         state.target_branch = "rhel-9.8"
@@ -3914,6 +3919,50 @@ async def test_applicability_shortcut_ignores_malformed_fixed_in_build(monkeypat
         assert isinstance(data, NotDirectlyVulnerableData)
         assert data.dependency_nevr is None, bad_value
         assert "RHEL-DEP" in state.triage_result.format_for_comment()
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_omits_build_of_restricted_dependency(monkeypatch, tmp_path):
+    """A build from a security-restricted dependency issue is not republished.
+
+    The lookup runs with the service account, which can read restricted
+    issues; the comment is visible to every Red Hat employee. The build is
+    omitted (as is anything whose security metadata is missing entirely)
+    without changing the resolution.
+    """
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    for dep_security in (
+        {"id": "10000", "name": "Security Team Only", "description": "restricted"},
+        "__absent__",  # security metadata missing from the response
+    ):
+        state = await _run_applicability_step(
+            monkeypatch,
+            tmp_path,
+            triage_result=triage_result,
+            agent=agent,
+            expected_step="comment_in_jira",
+            dep_security=dep_security,
+        )
+
+        assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE, dep_security
+        data = state.triage_result.data
+        assert isinstance(data, NotDirectlyVulnerableData)
+        assert data.dependency_nevr is None, dep_security
+        comment = state.triage_result.format_for_comment()
+        assert "dep-2-1.el9" not in comment
 
 
 @pytest.mark.asyncio
@@ -4208,7 +4257,7 @@ async def _run_rebuild_verification_step(
             )
             captured["clone_repository"] = kwargs["repository"]
             return None
-        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build}}
+        return {"fields": {"security": None, FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build}}
 
     captured = {}
 

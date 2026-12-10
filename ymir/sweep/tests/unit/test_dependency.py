@@ -85,7 +85,7 @@ def test_resolve_target_branch_returns_none_when_undetermined(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _make_blocker(fixed_in_build=None, components=None):
+def _make_blocker(fixed_in_build=None, components=None, status=IssueStatus.IN_PROGRESS):
     """Build a minimal Issue representing the blocker."""
     from ymir.common.models import Issue
 
@@ -94,7 +94,7 @@ def _make_blocker(fixed_in_build=None, components=None):
         url="https://jira.example.com/browse/RHEL-67890",
         summary="Blocker issue",
         components=components if components is not None else ["golang"],
-        status=IssueStatus.IN_PROGRESS,
+        status=status,
         labels=[],
         fix_versions=["rhel-9.7.z"],
         errata_link=None,
@@ -225,6 +225,26 @@ async def test_still_blocked_when_no_fixed_in_build(monkeypatch):
     result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
 
     assert result.action == "still_blocked"
+
+
+@pytest.mark.asyncio
+async def test_closed_blocker_without_fix_unblocks_for_retriage(monkeypatch):
+    """A blocker closed without a fix hands the ticket back, not stuck forever.
+
+    A dropped dependency fix (rejected, won't do, obsolete) never produces a
+    Fixed in Build, so waiting on it can no longer be lifted by the
+    dependency: re-triage for a human decision instead of sweeping it every
+    cycle.
+    """
+    blocker = _make_blocker(fixed_in_build=None, status=IssueStatus.CLOSED)
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+
+    issue = _make_issue_with_comment()
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "was closed without a fix" in result.detail
+    assert "RHEL-67890" in result.detail
 
 
 @pytest.mark.asyncio

@@ -504,10 +504,12 @@ async def _clone_spec_for_link_mode(state: "TriageState", package: str, availabl
         return None
     except (ToolError, OSError, ValueError) as e:
         logger.warning(
-            f"Could not clone dist-git branch {state.target_branch} of {package} for spec analysis: {e}"
+            f"Could not clone dist-git branch {state.target_branch} of {package} "
+            f"for spec analysis: {e}; no substitute spec is used unless the "
+            "branch is confirmed missing"
         )
 
-    # A failed clone is NOT evidence the branch is missing: the tool can fail
+    # The failed clone is NOT evidence the branch is missing: the tool can fail
     # during initialization, fetch or checkout on a perfectly existing
     # branch. Only a CONFIRMED absence — the same branch-existence lookup the
     # applicability flow uses — justifies substituting another tree's spec;

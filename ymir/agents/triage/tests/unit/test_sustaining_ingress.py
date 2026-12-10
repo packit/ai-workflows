@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 import pytest
 from flexmock import flexmock
 
@@ -5,6 +7,18 @@ from ymir.agents.triage import ingress
 from ymir.agents.triage.client import TriageBucket, TriageIntent
 from ymir.agents.triage.publication import PublicationInputs
 from ymir.common.constants import SUSTAINING_LABEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("setting", "seconds"), [(None, 10800), ("7200", 7200)])
+async def test_triage_request_captures_configured_provision_timeout(monkeypatch, setting, seconds):
+    monkeypatch.setenv("CHAT_MODEL", "gemini-2.5-pro")
+    if setting is None:
+        monkeypatch.delenv("YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS", setting)
+    request = await ingress.prepare_triage_intent(TriageIntent("RHEL-1", "fixture", "user"))
+    assert request.provision_timeout == timedelta(seconds=seconds)
 
 
 @pytest.mark.asyncio

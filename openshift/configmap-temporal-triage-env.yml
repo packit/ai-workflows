@@ -10,3 +10,4 @@ data:
   TEMPORAL_TLS_CLIENT_CERT_PATH: /etc/temporal-tls/client.crt
   TEMPORAL_TLS_CLIENT_KEY_PATH: /etc/temporal-tls/client.key
   YMIR_TRIAGE_MAX_ACTIVE_PODS: "6"
+  YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS: "10800"

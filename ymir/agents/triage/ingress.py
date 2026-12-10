@@ -14,6 +14,7 @@ from ymir.agents.triage.analysis import TriageAnalysisRequest
 from ymir.agents.triage.client import TriageBucket, TriageIntent, triage_issue_workflow_id
 from ymir.agents.triage.coordination_findings import has_pending_finding, load_sponsored_sibling_finding
 from ymir.agents.triage.package_coordination import PackageStreamActivities
+from ymir.agents.triage.provisioning import configured_triage_provision_timeout
 from ymir.agents.triage.publication import (
     POD_CLEANUP_FAILED,
     REQUEST_ALREADY_STARTED,
@@ -76,6 +77,7 @@ async def prepare_triage_intent(intent: TriageIntent) -> TriagePublicationReques
         enqueue_reproducer=intent.bucket == TriageBucket.STANDARD
         and os.getenv("TRIAGE_ENQUEUE_REPRODUCER", "true").lower() == "true",
         max_attempts=max(1, int(os.getenv("MAX_RETRIES", "3"))),
+        provision_timeout=configured_triage_provision_timeout(),
     )
 
 

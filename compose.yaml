@@ -276,6 +276,7 @@ services:
     environment: &triage-podman-env
       <<: *beeai-env
       YMIR_PODMAN_URL: unix:///run/ymir-podman.sock
+      YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS: ${YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS:-10800}
       MOCK_JIRA: ${MOCK_JIRA:-false}
     volumes:
       - ./ymir:/home/beeai/ymir:ro,z

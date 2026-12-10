@@ -52,6 +52,7 @@ class WorkerPod:
     dry_run: bool
     sustaining: bool = False
     priority: bool = False
+    deadline_seconds: int | None = None
 
     @property
     def task_queue(self) -> str:
@@ -493,7 +494,9 @@ class OpenShiftPodProvisioner:
         labels = metadata.setdefault("labels", {})
         labels.update(app=f"ymir-temporal-{self.config.workflow}", **{self.config.execution_label: pod.name})
         spec = manifest["spec"]
-        spec["activeDeadlineSeconds"] = self.config.deadline_seconds
+        spec["activeDeadlineSeconds"] = (
+            pod.deadline_seconds if pod.deadline_seconds is not None else self.config.deadline_seconds
+        )
         for container in spec["containers"]:
             env = {"GIT_REPO_BASEPATH": WORKSPACE}
             if container["name"] == "worker":

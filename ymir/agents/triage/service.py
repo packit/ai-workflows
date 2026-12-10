@@ -13,7 +13,11 @@ from ymir.agents.temporal_worker import connect_worker_client
 from ymir.agents.temporal_worker_pods import InClusterPodAPI, PodmanPodProvisioner
 from ymir.agents.triage.client import CONTROL_QUEUE
 from ymir.agents.triage.health import HEARTBEAT_INTERVAL_SECONDS, controller_heartbeat_path
-from ymir.agents.triage.provisioning import TRIAGE_WORKER_POD, OpenShiftTriagePodProvisioner
+from ymir.agents.triage.provisioning import (
+    TRIAGE_WORKER_POD,
+    OpenShiftTriagePodProvisioner,
+    configured_triage_provision_timeout,
+)
 from ymir.agents.triage.worker import create_triage_control_worker
 
 
@@ -46,6 +50,7 @@ async def _heartbeat_until_stopped(worker: Worker, stop: asyncio.Event, heartbea
 async def main() -> None:
     heartbeat = controller_heartbeat_path()
     heartbeat.unlink(missing_ok=True)
+    configured_triage_provision_timeout()
     address = os.environ["TEMPORAL_ADDRESS"]
     queue = os.getenv("TEMPORAL_TRIAGE_CONTROL_QUEUE", CONTROL_QUEUE)
     client = await connect_worker_client(

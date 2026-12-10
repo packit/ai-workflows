@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 from datetime import timedelta
 
 from aiohttp import ClientError
@@ -27,14 +28,29 @@ from ymir.agents.triage.admission import (
 )
 
 TRIAGE_PROVISION_TIMEOUT = timedelta(hours=3)
+TRIAGE_POD_DEADLINE_GRACE = timedelta(minutes=50)
 logger = logging.getLogger(__name__)
+
+
+def configured_triage_provision_timeout() -> timedelta:
+    """Read the controller's provisioning budget for a new request."""
+    setting = "YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS"
+    default = str(int(TRIAGE_PROVISION_TIMEOUT.total_seconds()))
+    try:
+        seconds = int(os.getenv(setting, default))
+        if seconds > 0:
+            return timedelta(seconds=seconds)
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError(f"{setting} must be a positive integer number of seconds")
+
 
 TRIAGE_WORKER_POD = WorkerPodConfig(
     workflow="triage",
     module="ymir.agents.triage.worker",
     image="beeai-agent:c10s",
     jira_issue_env="YMIR_TRIAGE_ISSUE",
-    deadline_seconds=int((TRIAGE_PROVISION_TIMEOUT + timedelta(minutes=50)).total_seconds()),
+    deadline_seconds=int((TRIAGE_PROVISION_TIMEOUT + TRIAGE_POD_DEADLINE_GRACE).total_seconds()),
 )
 
 

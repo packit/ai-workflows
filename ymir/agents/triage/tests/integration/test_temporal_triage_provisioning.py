@@ -190,16 +190,19 @@ async def test_podman_capacity_wait_returns_control_to_triage_admission():
 
 
 @pytest.mark.parametrize("sustaining", [False, True])
-def test_openshift_triage_pod_manifest(sustaining):
+@pytest.mark.parametrize("deadline_seconds", [None, 10200])
+def test_openshift_triage_pod_manifest(sustaining, deadline_seconds):
     backend = OpenShiftTriagePodProvisioner(
         "testing", POD_TEMPLATE, "temporal.testing:7233", "testing", TRIAGE_WORKER_POD
     )
-    pod = WorkerPod("ymir-triage-fixture", "RHEL-987654", True, sustaining=sustaining)
+    pod = WorkerPod(
+        "ymir-triage-fixture", "RHEL-987654", True, sustaining=sustaining, deadline_seconds=deadline_seconds
+    )
     manifest = backend.manifest(pod)
     assert manifest["metadata"]["labels"]["ymir-triage-execution"] == pod.name
     assert manifest["metadata"]["namespace"] == "testing"
     assert manifest["spec"]["automountServiceAccountToken"] is False
-    assert manifest["spec"]["activeDeadlineSeconds"] == (3 * 60 + 50) * 60
+    assert manifest["spec"]["activeDeadlineSeconds"] == (deadline_seconds or (3 * 60 + 50) * 60)
     assert {"name": "workspace", "emptyDir": {}} in manifest["spec"]["volumes"]
 
     containers = {container["name"]: container for container in manifest["spec"]["containers"]}
@@ -280,9 +283,13 @@ def test_shared_template_accepts_workflow_specific_settings():
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not ADDRESS, reason="Set TEMPORAL_TEST_ADDRESS to a local Temporal server")
-@pytest.mark.parametrize("failure", ["startup", "cancel", "lost", "capacity"])
-async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
+@pytest.mark.parametrize(
+    ("failure", "timeout_seconds"),
+    [("startup", 10800), ("cancel", 10800), ("lost", 10800), ("capacity", 7200)],
+)
+async def test_provisioning_cleans_up_after_failure(failure, timeout_seconds, monkeypatch):
     monkeypatch.setenv("CHAT_MODEL", "test")
+    monkeypatch.setenv("YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS", str(timeout_seconds))
     monkeypatch.delenv("CHAT_MODEL_TRIAGE", raising=False)
     created = asyncio.Event()
     started = []
@@ -332,6 +339,7 @@ async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
     [pod] = removed
     assert started == [pod] * (2 if failure == "capacity" else 1)
     assert pod.dry_run and pod.jira_issue == intent.issue
+    assert pod.deadline_seconds == timeout_seconds + 50 * 60
     scheduled = (
         event.activity_task_scheduled_event_attributes
         for event in history.events
@@ -344,8 +352,8 @@ async def test_provisioning_cleans_up_after_failure(failure, monkeypatch):
         if event.HasField("activity_task_scheduled_event_attributes")
         and event.activity_task_scheduled_event_attributes.activity_type.name == "provision_triage_pod"
     ]
-    assert provision.start_to_close_timeout.seconds == 3 * 3600
-    assert provision.schedule_to_close_timeout.seconds == 3 * 3600
+    assert provision.start_to_close_timeout.seconds == timeout_seconds
+    assert provision.schedule_to_close_timeout.seconds == timeout_seconds
     assert activity_queues["provision_triage_pod"] == activity_queues["delete_triage_pod"] == queue
     if failure in {"lost", "capacity"}:
         assert activity_queues["watch_triage_pod"] == queue

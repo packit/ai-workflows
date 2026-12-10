@@ -32,7 +32,11 @@ from ymir.agents.triage.analysis import (
     _gateway,
 )
 from ymir.agents.triage.client import TriageBucket, triage_issue_workflow_id
-from ymir.agents.triage.provisioning import TRIAGE_PROVISION_TIMEOUT, TriagePodActivities
+from ymir.agents.triage.provisioning import (
+    TRIAGE_POD_DEADLINE_GRACE,
+    TRIAGE_PROVISION_TIMEOUT,
+    TriagePodActivities,
+)
 from ymir.common.base_utils import fix_await, redis_client, resolve_dist_git_namespace
 from ymir.common.config import rhel_config_override
 from ymir.common.constants import JiraLabels, RedisQueues
@@ -79,6 +83,7 @@ class TriagePublicationRequest:
     dry_run: bool = True
     enqueue_reproducer: bool = False
     max_attempts: int = 3
+    provision_timeout: timedelta = TRIAGE_PROVISION_TIMEOUT
 
     def operation_id(self, step: str) -> str:
         identity = ["ymir-triage-v1", self.analysis.jira_issue.upper(), self.request_id, step]
@@ -576,6 +581,7 @@ async def execute_triage_request(
             request.dry_run,
             sustaining=request.analysis.bucket == TriageBucket.SUSTAINING,
             priority=priority,
+            deadline_seconds=int((request.provision_timeout + TRIAGE_POD_DEADLINE_GRACE).total_seconds()),
         )
         publication_started = False
 
@@ -593,7 +599,7 @@ async def execute_triage_request(
                 run_timeout=timedelta(minutes=43),
                 cleanup_retry_policy=WRITE_RETRY,
                 cleanup_error_type=POD_CLEANUP_FAILED,
-                provision_timeout=TRIAGE_PROVISION_TIMEOUT,
+                provision_timeout=request.provision_timeout,
             )
         except FailureError as error:
             if publication_started or attempt >= max_attempts or not _retryable_triage_attempt(error):

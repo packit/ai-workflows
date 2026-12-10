@@ -573,8 +573,11 @@ Production and staging also share the cluster's quota for pods with an active
 deadline. The shared Temporal admission workflow gives waiting requests from
 an authorized `ymir_todo` label first access to a free pod slot. Requests in
 the same priority tier keep their order while retrying for capacity, and active
-pods finish normally. The three-hour provisioning deadline covers the wait
-for capacity, pod scheduling, and initial readiness.
+pods finish normally. The provisioning timeout covers the wait for capacity,
+pod scheduling, and initial readiness. It defaults to three hours. Set
+`YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS` to a positive integer in the
+`temporal-triage-env` ConfigMap and restart the controller for new requests.
+For local Compose, set the same variable before starting the controller.
 [Worker-pod template](openshift/templates/temporal-worker-pod.yml)
 
 An admitted live request clears stale Ymir outcome labels and sets

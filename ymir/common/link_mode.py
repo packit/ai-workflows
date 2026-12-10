@@ -42,7 +42,23 @@ _SONAME_RE = re.compile(
 )
 _VENDOR_TARBALL_RE = re.compile(r"vendor.*\.(tar|tgz|tar\.(gz|xz|bz2))$", re.IGNORECASE)
 
+# Macro constructs RPM expands by EXECUTING code: ``%(... )`` runs a shell,
+# ``%{lua:...}`` evaluates Lua, ``%{expand:...}`` re-expands its argument at
+# use time (and can chain into the others), ``%{load:...}`` loads and
+# evaluates an arbitrary macro file, and ``%include`` pulls in another file
+# whose contents this raw-text scan would not see. Specs are read in-process
+# in the agent worker — where the shared clone volume and credentials are
+# mounted — so repository-controlled specs are scanned for these constructs
+# before any macro expansion happens. A spec using them is never parsed
+# (skipping %prep is not a security boundary): the classifier returns
+# UNKNOWN and the ticket goes to a human.
+_UNSAFE_SPEC_MACRO_RE = re.compile(r"%\(|%\{lua[:}]|%\{expand[:}]|%\{load[:}]|%include\s")
+
 _BREW_LOOKUP_TIMEOUT_SECONDS = 10
+
+
+class UnsafeSpecMacrosError(Exception):
+    """A spec uses macro constructs whose expansion would execute code."""
 
 
 class LinkMode(StrEnum):
@@ -83,11 +99,24 @@ def parse_spec_signals(spec_path: Path, dependency_component: str) -> SpecSignal
     """Read delivery-relevant signals from a spec file.
 
     Returns None when the spec cannot be parsed, so the caller can fall back to
-    UNKNOWN instead of silently rebuilding or silently closing.
+    UNKNOWN instead of silently rebuilding or silently closing. Raises
+    UnsafeSpecMacrosError when the spec uses macro constructs the classifier
+    refuses to expand in-process (see _UNSAFE_SPEC_MACRO_RE).
     """
     dep = dependency_component.lower()
     bundled = vendored = static_br = devel_br = False
     sonames: set[str] = set()
+
+    try:
+        raw_text = spec_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    unsafe = _UNSAFE_SPEC_MACRO_RE.search(raw_text)
+    if unsafe:
+        raise UnsafeSpecMacrosError(
+            f"{spec_path.name} uses {unsafe.group(0).strip()!r}, a macro construct RPM expands "
+            "by executing code; refusing in-process analysis of this spec"
+        )
 
     try:
         # Path-based is the codebase convention for specs on disk; the clone is
@@ -230,7 +259,12 @@ def classify_dependency_consumption(
 ) -> LinkModeEvidence:
     """Classify how a package consumes a dependency (see module docstring)."""
     reasons: list[str] = []
-    signals = parse_spec_signals(spec_path, dependency_component) if spec_path else None
+    try:
+        signals = parse_spec_signals(spec_path, dependency_component) if spec_path else None
+    except UnsafeSpecMacrosError as error:
+        # Repository-controlled macro expansion must not run in the worker:
+        # treat the consumption as unverified rather than parsing the spec.
+        return LinkModeEvidence(LinkMode.UNKNOWN, reasons=(str(error),))
 
     if signals:
         if signals.bundled:

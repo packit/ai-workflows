@@ -23,7 +23,7 @@ from ymir.common.brew import (
 from ymir.common.config import load_rhel_config
 from ymir.common.constants import JiraLabels
 from ymir.common.jira_api import get_issue
-from ymir.common.models import FullIssue, Issue
+from ymir.common.models import FullIssue, Issue, IssueStatus
 from ymir.common.version_utils import normalize_fix_version, parse_rhel_version
 from ymir.sweep.base import SweepResult, SweepStrategy
 from ymir.sweep.comment_parser import CommentData
@@ -92,7 +92,9 @@ class DependencySweep(SweepStrategy):
        line (or the first ``*Waiting for*:`` entry).
     2. Fetches the blocker issue via the shared Jira client and reads
        its ``fixed_in_build`` field.
-    3. If ``fixed_in_build`` is absent → still blocked.
+    3. If ``fixed_in_build`` is absent → still blocked, unless the blocker was
+       closed without a fix, which re-triages the issue (the wait can never
+       be lifted by the dependency).
     4. Derives ``target_branch`` from the comment summary or issue's
        ``fix_versions`` field.
     5. Reads ``dep_component`` from the postponement summary (the component
@@ -130,6 +132,20 @@ class DependencySweep(SweepStrategy):
             )
 
         if not blocker.fixed_in_build:
+            if blocker.status == IssueStatus.CLOSED:
+                # The blocker finished without ever getting a fix — the
+                # dependency fix was dropped (rejected, won't do or
+                # obsolete). The wait can no longer end by itself, so hand
+                # the ticket back for a fresh decision instead of sweeping
+                # it forever.
+                return SweepResult(
+                    issue_key=issue.key,
+                    action="unblocked",
+                    detail=(
+                        f"Blocker {blocker_key} was closed without a fix (no Fixed in Build); "
+                        "the postponement can no longer be lifted by the dependency. Re-triaging."
+                    ),
+                )
             return SweepResult(
                 issue_key=issue.key,
                 action="still_blocked",

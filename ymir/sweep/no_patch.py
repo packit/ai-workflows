@@ -16,6 +16,8 @@ Guardrails:
 
 import os
 
+from temporalio.client import Client
+
 from ymir.common.constants import JiraLabels
 from ymir.common.models import FullIssue
 from ymir.sweep.base import SweepResult, SweepStrategy
@@ -40,7 +42,7 @@ class NoPatchSweep(SweepStrategy):
         # Not used — run() is overridden.
         raise NotImplementedError("NoPatchSweep overrides run() directly")
 
-    async def run(self, temporal_client) -> dict[str, int]:
+    async def run(self, temporal_client: Client) -> dict[str, int]:
         """Re-queue eligible no-patch issues for fresh triage.
 
         Issues already in triage (``ymir_triage_in_progress`` label) are

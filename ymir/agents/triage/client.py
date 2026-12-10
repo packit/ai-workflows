@@ -81,14 +81,16 @@ class TriageIntent:
         return f"{'preview' if self.dry_run else 'publish'}:{self.request_id}"
 
 
-async def connect_triage_ingress():
+async def connect_triage_ingress() -> temporal_client.Client:
     address = os.environ["TEMPORAL_ADDRESS"]
     return await temporal_client.Client.connect(
         address, namespace=os.getenv("TEMPORAL_NAMESPACE", "default"), tls=temporal_tls_config()
     )
 
 
-async def submit_triage_admission(client, intent: TriageIntent, *, receipt_workflow_id: str) -> dict:
+async def submit_triage_admission(
+    client: temporal_client.Client, intent: TriageIntent, *, receipt_workflow_id: str
+) -> dict[str, Any]:
     """Submit and await admission, recovering the original update after a lost response.
 
     The request receipt stores the ingress run that owns the request. Looking it
@@ -123,13 +125,13 @@ async def submit_triage_admission(client, intent: TriageIntent, *, receipt_workf
 
 
 async def submit_triage_intent(
-    client,
+    client: temporal_client.Client,
     intent: TriageIntent,
     *,
     task_queue: str | None = None,
     wait: bool = False,
     retain_result: bool = False,
-) -> str | dict:
+) -> str | dict[str, Any]:
     """Submit an intent and await triage when wait is true.
 
     Set retain_result to enable later retrieval for a detached submission.

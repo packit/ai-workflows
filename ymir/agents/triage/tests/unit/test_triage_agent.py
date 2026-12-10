@@ -1,18 +1,21 @@
 import json
 import re
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 from flexmock import flexmock
 from pydantic import BaseModel
 from pydantic_ai.messages import ModelResponse, RetryPromptPart, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
+from specfile.utils import NEVR
 
 from ymir.agents import (
     tasks as agent_tasks,
 )
 from ymir.agents.constants import JIRA_COMMENT_TEMPLATE
 from ymir.agents.triage import agent as t_agent
-from ymir.agents.triage import pydantic_agent
+from ymir.agents.triage import analysis, pydantic_agent
 from ymir.agents.triage.agent import (
     TriageState,
     _build_reproducer_input,
@@ -24,11 +27,13 @@ from ymir.agents.triage.agent import (
     render_prompt,
     validate_triage_output,
 )
+from ymir.common.build_verification import VerificationOutcome, VerificationVerdict
 from ymir.common.constants import YMIR_COMMENT_MARKER, JiraLabels
 from ymir.common.models import (
     AssessedApplicabilityResult,
     AutoProcessingMode,
     BackportData,
+    ClarificationNeededData,
     ConfidenceAssessment,
     CVEEligibilityResult,
     NotAffectedData,
@@ -775,12 +780,6 @@ def test_pending_dependencies_maps_to_postponed_y_stream():
 async def test_manual_branch_hold_uses_final_resolution(
     initial_resolution, is_affected, in_buildroot, final_resolution
 ):
-    from types import SimpleNamespace
-
-    from specfile.utils import NEVR
-
-    from ymir.common.build_verification import VerificationOutcome, VerificationVerdict
-
     common = {"package": "bash", "jira_issue": "RHEL-99999", "fix_version": "rhel-10.3.z"}
     if initial_resolution == Resolution.BACKPORT:
         data = BackportData(**common, patch_urls=[], justification="Apply upstream fix")
@@ -1090,8 +1089,6 @@ def test_validate_triage_output_pr_pending_requires_blocker_references():
 
 
 def test_dependency_cve_clarification_routes_to_applicability():
-    from ymir.common.models import ClarificationNeededData
-
     state = TriageState(jira_issue="RHEL-1")
     state.cve_eligibility_result = _cve_eligibility(needs_internal_fix=False)
     state.triage_result = TriageOutputSchema(
@@ -1226,10 +1223,6 @@ async def test_rebuild_bad_fixed_build_requires_clarification():
 
 @pytest.mark.asyncio
 async def test_coordinator_buildroot_resolves_jira_build_to_nevr():
-    from types import SimpleNamespace
-
-    from specfile.utils import NEVR
-
     fixed_nevr = NEVR.from_string("openssl-3.0-1.el10")
     state = TriageState(
         jira_issue="RHEL-1",
@@ -1267,10 +1260,6 @@ async def test_coordinator_buildroot_resolves_jira_build_to_nevr():
     "defer, expected", [(True, Resolution.REBUILD), (False, Resolution.POSTPONED_DEPENDENCY)]
 )
 async def test_verified_rebuild_preserves_coordinator_barrier(defer, expected):
-    from contextlib import asynccontextmanager
-
-    from ymir.agents.triage import analysis
-
     state = TriageState(
         jira_issue="RHEL-1",
         triage_result=TriageOutputSchema(

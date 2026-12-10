@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal
 
+from temporalio.client import Client
+
 from ymir.agents.triage.client import TriageBucket, TriageIntent, submit_triage_intent
 from ymir.common.base_utils import fix_await
 from ymir.common.constants import JiraLabels, is_sustaining_issue
@@ -105,7 +107,7 @@ class SweepStrategy(ABC):
                 comment.
         """
 
-    async def on_unblock(self, issue: FullIssue, temporal_client, comment: str | None = None) -> None:
+    async def on_unblock(self, issue: FullIssue, temporal_client: Client, comment: str | None = None) -> None:
         """Submit the retry and let the workflow consume the postponement label."""
         revision = ":".join(sorted(item.id for item in issue.comments))
         event = sha256(f"{self.label.value}:{revision}".encode()).hexdigest()
@@ -156,7 +158,7 @@ class SweepStrategy(ABC):
             return None
         return transition()
 
-    async def run(self, temporal_client) -> dict[str, int]:
+    async def run(self, temporal_client: Client) -> dict[str, int]:
         """Execute a full sweep: fetch issues, check each, handle results.
 
         This is the shared orchestration logic.  It handles comment

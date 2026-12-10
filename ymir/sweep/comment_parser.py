@@ -48,12 +48,20 @@ def resolved_blocker_key(
     survive the bullet regex — padded or malformed entries never reach a
     sweep, so they must never decide the guard here either.
 
+    Blank blocker entries parse out of comma-split Blockers lines that start
+    with (or contain only) separators, e.g. ``*Blockers*: ,RHEL-123``. The
+    pre-sweep fallback treated them as absent (a falsy key fell through to
+    the pending issues), so they must never decide here either: the first
+    NONEMPTY stripped entry wins; a nonempty malformed one still does (the
+    sweep then reports an error instead of looking further).
+
     Used by the sweeps (whose inputs come from ``parse_ymir_comment``) and
     by the triage agent's dropped-dependency-fix guard (whose inputs are the
     raw model fields), so both sides always resolve the same tracker.
     """
-    if blocker_references:
-        return blocker_references[0].strip()
+    for entry in blocker_references or []:
+        if entry.strip():
+            return entry.strip()
     for entry in pending_issues or []:
         if _PENDING_ISSUE_RE.fullmatch(f"* {entry}"):
             return entry

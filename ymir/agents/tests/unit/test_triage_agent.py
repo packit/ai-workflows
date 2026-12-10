@@ -5059,6 +5059,50 @@ async def test_padded_pending_only_postponement_is_kept_unchecked(monkeypatch, t
 
 
 @pytest.mark.asyncio
+async def test_blank_blocker_entries_never_decide_the_guard(monkeypatch, tmp_path):
+    """Blank first blockers are skipped, matching the sweep's parse.
+
+    A model list like ["", "RHEL-DEP"] renders as ``*Blockers*: ,RHEL-DEP``,
+    which the sweep parses back with the blank dropped from consideration;
+    the guard must check the same surviving entry or a dropped fix behind
+    it would loop the ticket.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-DEP",
+        blocker_refs=["", "RHEL-DEP"],
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    assert "RHEL-DEP" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_all_blank_blockers_fall_back_to_pending_in_the_guard(monkeypatch, tmp_path):
+    """Wholly blank blockers resolve like absent ones — pending decides.
+
+    The rendered ``*Blockers*`` line carries nothing usable, so the sweep
+    would wait on the first valid pending key; the guard must check that
+    same key, not skip the check entirely.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-67890",
+        blocker_refs=[" "],
+        pending_list=["RHEL-67890"],
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-67890"]
+    assert "RHEL-67890" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
 async def test_direct_postponement_on_pending_dependency_is_published(monkeypatch, tmp_path):
     """A dependency still working on the fix keeps its postponement."""
     state, _captured = await _run_postponed_comment_step(monkeypatch, tmp_path, dep_status="In Progress")

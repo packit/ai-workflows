@@ -610,10 +610,12 @@ class NotAffectedData(BaseModel):
 
 
 # A single-line ELF soname or RPM shared-library capability: name characters
-# only, optionally followed by symbol-version and bitness qualifiers, e.g.
-# "libssl.so.3", "libdep.so.3(FOO_1.2)(64bit)". Whitespace, newlines and Jira
-# markup metacharacters are structurally excluded.
-_SAFE_SONAME_RE = re.compile(r"[\w.+-]+(?:\([^()]*\))*")
+# only, optionally followed by symbol-version and bitness qualifiers whose
+# content is also restricted to name characters, e.g. "libssl.so.3",
+# "libdep.so.3(FOO_1.2)(64bit)", "libdep.so.3()(64bit)". Whitespace,
+# newlines and Jira markup metacharacters are structurally excluded — inside
+# the parenthesized qualifiers just as much as in the soname itself.
+_SAFE_SONAME_RE = re.compile(r"[\w.+-]+(?:\([\w.+-]*\))*")
 
 
 def _sanitize_sonames(value: list[str]) -> list[str]:

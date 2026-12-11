@@ -236,6 +236,19 @@ found after HEAD-filtering. Each successful consolidation marks 2 MRs as
 reducing the eligible count by 1. The workflow only requeues when `count - 2 >= 1`,
 i.e., when 3+ MRs were present.
 
+## Leftover MR Cleanup
+
+Source MRs, including intermediate consolidated MRs produced by chained
+consolidation runs, remain open for review and reference after consolidation.
+The `mr-cleanup` job (`openshift/cronjob-mr-cleanup.yml`) is scheduled daily
+at 04:00 UTC. It closes an open MR from a configured bot account when its
+commit messages contain at least one `RHEL-*` key on a `Resolves:` line and
+all matching issues are `Closed` in Jira. MRs without matching Jira
+references are skipped. Cleanup runs independently of when the consolidated MR
+is merged.
+
+The consolidation agent adds the cleanup notice before the shared MR footer.
+
 ## Per-Package Configuration
 
 Consolidation is enabled by default for all packages. The backport agent reads

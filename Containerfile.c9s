@@ -69,6 +69,8 @@ RUN dnf -y install --allowerasing \
       libloader \
       xmvn-tools \
       xmlto \
+      gobject-introspection-devel \
+      intltool \
       ${EXTRA_PACKAGES} \
     && dnf clean all
 

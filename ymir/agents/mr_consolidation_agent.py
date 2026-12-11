@@ -327,6 +327,21 @@ _CONSOLIDATION_MR_LABELS = ["ymir_backport", "ymir_rebuild"]
 
 _MR_TYPE_PRIORITY = {"backport": 0, "rebuild": 1}
 
+# Cleanup notice included in every consolidated MR description. The text
+# hardcodes the cleanup schedule and closure condition — keep it in sync
+# with openshift/cronjob-mr-cleanup.yml and ymir/mr_cleanup/mr_cleanup.py.
+_SOURCE_MR_CLEANUP_NOTICE = (
+    "### Cleanup of Source Merge Requests\n"
+    "The source MRs listed above, including intermediate consolidated MRs, "
+    "remain open for reference after consolidation.\n"
+    "\n"
+    "Ymir's cleanup job runs daily at **04:00 UTC** and closes open MRs "
+    "authored by the Ymir bot accounts it scans once all RHEL Jira issues listed "
+    "on `Resolves` lines in their commit messages are Closed. The job skips MRs "
+    "without matching Jira references. Cleanup runs independently of when this "
+    "MR is merged.\n"
+)
+
 
 def _mr_type_from_labels(mr: dict) -> str:
     """Determine if an MR is a backport or rebuild from its GitLab labels."""
@@ -1913,6 +1928,8 @@ def _build_consolidated_description(
             sanitized = strip_resolves_from_mr_text(description)
             if sanitized:
                 parts.append(f"<details><summary>Original description</summary>\n\n{sanitized}\n</details>\n")
+
+    parts.append(_SOURCE_MR_CLEANUP_NOTICE)
 
     parts.append(mr_description_footer(package, trace_url=trace_url))
     return "\n".join(parts)

@@ -288,6 +288,15 @@ class RebuildOutputSchema(BaseModel):
 # ============================================================================
 
 
+class DeliveryMode(StrEnum):
+    """How a package consumes a dependency that carries vulnerable code."""
+
+    RUNTIME_SHARED_LIBRARY = "runtime_shared_library"
+    COMPILED_IN = "compiled_in"
+    BUNDLED_PREBUILT = "bundled_prebuilt"
+    UNKNOWN = "unknown"
+
+
 class Resolution(Enum):
     """Triage resolution types."""
 
@@ -298,6 +307,10 @@ class Resolution(Enum):
     OPEN_ENDED_ANALYSIS = "open-ended-analysis"
     NOT_AFFECTED = "not-affected"
     ALREADY_FIXED = "already-fixed"  # Build already contains fix, needs errata processing
+    # Vulnerable code is in a dynamically linked dependency, not in this package.
+    # Internal verified outcome set by the workflow (like already-fixed), never
+    # emitted directly by the LLM.
+    NOT_DIRECTLY_VULNERABLE = "not-directly-vulnerable"
     ERROR = "error"
     # Postponement resolutions, broken down by the reason for postponing.
     # The reason is carried by the resolution itself (there is no separate
@@ -454,6 +467,12 @@ class RebuildData(BaseModel):
         description="Name of the dependency component that triggered the rebuild (e.g., 'golang', 'openssl')",
         default=None,
     )
+    rebuild_requested: bool = Field(
+        default=False,
+        description="True ONLY when the issue text (summary, description or comments) explicitly "
+        "requests a rebuild of this package (e.g. 'please rebuild foo against the new bar'). "
+        "Leave False when the rebuild was inferred from the CVE/dependency analysis alone.",
+    )
     fix_version: str | None = Field(description="Fix version in Jira (e.g., 'rhel-9.8')", default=None)
     side_tag: str | None = Field(
         description="Koji build side-tag name from the Jira issue, if specified (older z-streams only)",
@@ -505,6 +524,12 @@ class ClarificationNeededData(BaseModel):
         default=None,
         description="Dependency component name for a rebuild CVE (e.g. 'golang')",
     )
+    rebuild_requested: bool = Field(
+        default=False,
+        description="True ONLY when the issue text (summary, description or comments) explicitly "
+        "requests a rebuild of this package — set it the same way as for the rebuild resolution, "
+        "so an explicitly requested rebuild is never closed without asking the requester.",
+    )
 
 
 class OpenEndedAnalysisData(BaseModel):
@@ -551,6 +576,12 @@ class PostponedData(BaseModel):
         default=None,
         description="Dependency component name (for rebuild postponements)",
     )
+    rebuild_requested: bool = Field(
+        default=False,
+        description="True ONLY when the issue text (summary, description or comments) explicitly "
+        "requests a rebuild of this package — set it the same way as for the rebuild resolution, "
+        "so an explicitly requested rebuild is never closed without asking the requester.",
+    )
 
 
 class NotAffectedData(BaseModel):
@@ -576,6 +607,77 @@ class NotAffectedData(BaseModel):
         default=None,
         description="Upstream patch URLs when known (e.g. from a prior backport resolution)",
     )
+
+
+# A single-line ELF soname or RPM shared-library capability: name characters
+# only, optionally followed by symbol-version and bitness qualifiers whose
+# content is also restricted to name characters, e.g. "libssl.so.3",
+# "libdep.so.3(FOO_1.2)(64bit)", "libdep.so.3()(64bit)". Whitespace,
+# newlines and Jira markup metacharacters are structurally excluded — inside
+# the parenthesized qualifiers just as much as in the soname itself.
+_SAFE_SONAME_RE = re.compile(r"[\w.+-]+(?:\([\w.+-]*\))*")
+
+
+def _sanitize_sonames(value: list[str]) -> list[str]:
+    """Drop entries that cannot render as literal text in a Jira comment.
+
+    The linked-soname lists are republished inside the reviewer-facing
+    recommendation. An entry carrying formatting characters, line breaks or
+    Jira markup could reflow or redraw the comment instead of displaying a
+    library name, so anything that is not a single-line soname/RPM
+    shared-library capability (or is implausibly long) is discarded rather
+    than trusted; discarding an entry never invalidates the verdict it
+    arrived with.
+    """
+    return [
+        entry
+        for entry in value
+        if isinstance(entry, str) and 0 < len(entry) <= 200 and _SAFE_SONAME_RE.fullmatch(entry)
+    ]
+
+
+class NotDirectlyVulnerableData(BaseModel):
+    """Data for not-directly-vulnerable (vulnerable code is in a dynamically linked dependency)."""
+
+    package: str = Field(description="Package name")
+    jira_issue: str = Field(description="Jira issue identifier")
+    dependency_component: str = Field(
+        description="Dependency component that carries the vulnerable code (e.g. 'openssl')"
+    )
+    cve_id: str | None = Field(
+        default=None,
+        description="CVE identifier(s); include ALL CVE IDs when the issue covers multiple CVEs",
+    )
+    fix_version: str | None = Field(default=None, description="Fix version in Jira (e.g., 'rhel-9.8')")
+    dependency_issue: str | None = Field(
+        default=None, description="Jira issue of the dependency that carries the fix"
+    )
+    dependency_nevr: str | None = Field(
+        default=None, description="Fixed build of the dependency, when known (e.g. 'openssl-3.2.2-1.el9')"
+    )
+    delivery: DeliveryMode = Field(
+        default=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        description="How the package consumes the dependency",
+    )
+    linked_sonames: list[str] = Field(
+        default_factory=list,
+        description="Shared-library sonames the package links (e.g. 'libssl.so.3()(64bit)')",
+    )
+    justification: str | None = Field(
+        default=None,
+        description="Reviewer-facing rationale: why this package is not directly vulnerable. "
+        "Do NOT include investigation narrative here.",
+    )
+    evidence: str | None = Field(
+        default=None,
+        description="How the delivery mode was determined (spec/RPM/applicability evidence).",
+    )
+
+    @field_validator("linked_sonames")
+    @classmethod
+    def _keep_safe_sonames(cls, value: list[str]) -> list[str]:
+        """Entries that cannot display as a literal library name are discarded."""
+        return _sanitize_sonames(value)
 
 
 class ConfidenceAssessment(BaseModel):
@@ -636,6 +738,38 @@ class ApplicabilityResult(BaseModel):
     confidence: ConfidenceAssessment | None = Field(
         default=None, description="Applicability evidence strength"
     )
+    delivery: DeliveryMode = Field(
+        default=DeliveryMode.UNKNOWN,
+        description="How the package consumes the dependency carrying the vulnerable code",
+    )
+    header_or_abi_exposure: bool | None = Field(
+        default=None,
+        description="True if the fix touches installed headers/inline code, generated code, "
+        "or an ABI/soname change that requires rebuilding the consumer. "
+        "False only when explicitly assessed as absent; None when not assessed.",
+    )
+    delivery_evidence: str | None = Field(
+        default=None,
+        description="Source-level evidence for the delivery classification",
+    )
+    linked_sonames: list[str] = Field(
+        default_factory=list,
+        description="Shared-library sonames the package directly links, as observed in "
+        "ELF DT_NEEDED entries or RPM Requires (e.g. 'libdep.so.3()(64bit)'). "
+        "Populated when the vulnerable code lives in a linked shared library; "
+        "empty otherwise.",
+    )
+
+    @field_validator("linked_sonames")
+    @classmethod
+    def _keep_safe_sonames(cls, value: list[str]) -> list[str]:
+        """Entries that cannot display as a literal library name are discarded.
+
+        The list comes from free-form agent output and is republished in the
+        Jira recommendation, so only single-line sonames/RPM capabilities
+        survive; the rest is dropped without invalidating the verdict.
+        """
+        return _sanitize_sonames(value)
 
 
 class AssessedApplicabilityResult(ApplicabilityResult):
@@ -697,6 +831,7 @@ _RESOLUTION_DATA_MAP: dict[Resolution, type[BaseModel]] = {
     Resolution.OPEN_ENDED_ANALYSIS: OpenEndedAnalysisData,
     Resolution.ALREADY_FIXED: AlreadyFixedData,
     Resolution.NOT_AFFECTED: NotAffectedData,
+    Resolution.NOT_DIRECTLY_VULNERABLE: NotDirectlyVulnerableData,
     Resolution.ERROR: ErrorData,
     Resolution.POSTPONED_DEPENDENCY: PostponedData,
     Resolution.POSTPONED_Y_STREAM: PostponedData,
@@ -722,6 +857,7 @@ class TriageOutputSchema(BaseModel):
         | PostponedData
         | AlreadyFixedData
         | NotAffectedData
+        | NotDirectlyVulnerableData
         | ErrorData
     ) = Field(description="Associated data")
     confidence: ConfidenceAssessment | None = Field(
@@ -909,6 +1045,29 @@ class TriageOutputSchema(BaseModel):
                 return (
                     f"*Recommendation: Not a Bug / {category}*\n\n"
                     f"{self.data.explanation}{vex_guide}{confidence_text}{TRIAGE_DISCLAIMER}"
+                )
+
+            case NotDirectlyVulnerableData():
+                dep = self.data.dependency_component
+                ref = ""
+                if self.data.dependency_issue or self.data.dependency_nevr:
+                    ref_bits = [b for b in (self.data.dependency_nevr, self.data.dependency_issue) if b]
+                    ref = f" ({', '.join(ref_bits)})"
+                sonames = (
+                    f"\n*Linked Library*: {', '.join(self.data.linked_sonames)}"
+                    if self.data.linked_sonames
+                    else ""
+                )
+                # The evidence (spec/RPM/applicability source reference) is what
+                # backs the verdict; reviewers must see it, not just the summary.
+                evidence = f"\n\n*Evidence*: {self.data.evidence}" if self.data.evidence else ""
+                justification = f"\n\n{self.data.justification}" if self.data.justification else ""
+                return (
+                    f"*Recommendation: Won't Do / Not a {self.data.package} vulnerability*\n\n"
+                    f"*Vulnerability Component*: {dep}{ref}"
+                    f"{sonames}{justification}{evidence}\n\n"
+                    f"No rebuild of {self.data.package} is required; the fix ships with {dep}."
+                    f"{confidence_text}{TRIAGE_DISCLAIMER}"
                 )
 
             case AlreadyFixedData():

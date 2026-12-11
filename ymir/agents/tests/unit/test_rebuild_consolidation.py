@@ -137,6 +137,78 @@ async def test_rebuild_sibling_missing_fixed_in_build_is_excluded(monkeypatch):
     assert "dependency has no valid Fixed in Build" in summary
 
 
+def _stub_sibling_applicability_agent(monkeypatch, result):
+    class ApplicabilityAgent:
+        async def run(self, *_args, **_kwargs):
+            return flexmock(last_message=flexmock(text=result.model_dump_json()))
+
+    monkeypatch.setattr(
+        rebuild_consolidation, "create_applicability_agent", lambda *_args, **_kwargs: ApplicabilityAgent()
+    )
+    monkeypatch.setattr(rebuild_consolidation, "get_agent_execution_config", dict)
+
+
+@pytest.mark.asyncio
+async def test_sibling_applicability_excludes_runtime_shared_library(monkeypatch, tmp_path):
+    """A runtime-only sibling keeps its own triage instead of being rebuilt."""
+    from ymir.common.models import ApplicabilityResult, DeliveryMode
+
+    _stub_sibling_applicability_agent(
+        monkeypatch,
+        ApplicabilityResult(
+            is_affected=True,
+            explanation="Affected via the shared library only.",
+            delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+            header_or_abi_exposure=False,
+        ),
+    )
+
+    exclusion = await rebuild_consolidation._check_sibling_applicability(
+        candidate_key="RHEL-200",
+        cve_id="CVE-2026-1234",
+        package="git-lfs",
+        target_branch="rhel-9.8",
+        dep_component="golang",
+        dep_issue_key="RHEL-DEP",
+        local_clone=tmp_path,
+        unpacked_sources=tmp_path,
+        available_tools=[],
+    )
+
+    assert exclusion is not None
+    assert "runtime shared library" in exclusion
+
+
+@pytest.mark.asyncio
+async def test_sibling_applicability_includes_compiled_in_consumer(monkeypatch, tmp_path):
+    """A compiled-in (or unclassified) affected sibling joins the rebuild."""
+    from ymir.common.models import ApplicabilityResult, DeliveryMode
+
+    _stub_sibling_applicability_agent(
+        monkeypatch,
+        ApplicabilityResult(
+            is_affected=True,
+            explanation="Affected: the dependency is compiled in.",
+            delivery=DeliveryMode.COMPILED_IN,
+            header_or_abi_exposure=False,
+        ),
+    )
+
+    exclusion = await rebuild_consolidation._check_sibling_applicability(
+        candidate_key="RHEL-200",
+        cve_id="CVE-2026-1234",
+        package="git-lfs",
+        target_branch="rhel-9.8",
+        dep_component="golang",
+        dep_issue_key="RHEL-DEP",
+        local_clone=tmp_path,
+        unpacked_sources=tmp_path,
+        available_tools=[],
+    )
+
+    assert exclusion is None
+
+
 @pytest.mark.asyncio
 async def test_rebuild_sibling_transient_dependency_verification_propagates(monkeypatch):
     data = _stub_sibling_candidate(monkeypatch, fixed_in_build="golang-1.22-1.el9")

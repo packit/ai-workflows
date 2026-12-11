@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from string import Template
@@ -57,6 +58,51 @@ JIRA_SEARCH_PATH = "rest/api/3/search/jql"
 # (ymir.agents, which embeds it in JIRA_COMMENT_TEMPLATE) and the consumer
 # (ymir.sweep, which parses it).
 YMIR_COMMENT_MARKER = Template("Output from Ymir $AGENT_TYPE Agent")
+
+# A pending issue is published as a "* <key>" bullet line, and the sweep
+# comment parsers only recognize bullets forming an EXACT Jira-shaped key.
+# Only entries matching this shape can therefore survive publication and
+# decide any sweep behavior — padded or otherwise-malformed entries cannot.
+PENDING_ISSUE_KEY_RE = re.compile(r"[A-Z]+-\d+")
+
+
+def resolved_blocker_key(
+    blocker_references: list[str] | None, pending_issues: list[str] | None
+) -> str | None:
+    """Return the blocker key a sweep resolves from freshly-published fields.
+
+    Faithful to the round-trip the published comment goes through between
+    ``PostponedData.format_for_comment()`` (the producer) and the sweep
+    comment parser (the consumer): blocker references are rendered on one
+    comma-joined ``*Blockers*`` line and re-split on the same commas with
+    surrounding whitespace stripped, so a comma GLUED INTO a raw entry —
+    e.g. ``",RHEL-123"`` — survives to the sweep as its own first token;
+    resolve raw entries with the same comma split or the two sides can act
+    on different trackers. The FIRST token is what the sweep acts on —
+    even malformed (it then reports an error instead of looking further).
+    Pending issues are rendered as bullet lines, and only entries forming
+    an exact key survive the bullet regex — padded or malformed entries
+    never reach a sweep, so they must never decide the guard here either.
+    Blank tokens parse out of comma-split Blockers lines that start with
+    (or contain only) separators, e.g. ``*Blockers*: ,RHEL-123``; they are
+    treated as absent, never selected.
+
+    This is the shared comment protocol between the triage agent (whose
+    inputs are the raw model fields) and the sweeps (whose inputs come
+    from parsing the published comment), so both sides always resolve the
+    same tracker. It lives in ``ymir.common`` because the agent container
+    images ship only ``ymir/{agents,common,tools}`` — an import from
+    ``ymir.sweep`` would break the agent inside the image.
+    """
+    for entry in blocker_references or []:
+        for token in entry.split(","):
+            if token.strip():
+                return token.strip()
+    for entry in pending_issues or []:
+        if PENDING_ISSUE_KEY_RE.fullmatch(entry):
+            return entry
+    return None
+
 
 # Compares correctly - all our dates are tz-aware
 DATETIME_MIN_UTC = datetime.min.replace(tzinfo=UTC)
@@ -432,6 +478,7 @@ class JiraLabels(Enum):
 
     TRIAGED_NOT_AFFECTED = "ymir_triaged_not_affected"
     TRIAGED_ALREADY_FIXED = "ymir_triaged_already_fixed"
+    TRIAGED_NOT_DIRECTLY_VULNERABLE = "ymir_triaged_not_directly_vulnerable"
 
     RETRY_NEEDED = "ymir_retry_needed"
 

@@ -9,13 +9,16 @@ from ymir.common.models import (
     TRIAGE_DISCLAIMER,
     AlreadyFixedData,
     ApplicabilityResult,
+    AssessedApplicabilityResult,
     BackportData,
     ClarificationNeededData,
     ConfidenceAssessment,
     ConsolidatedIssue,
+    DeliveryMode,
     ErrorData,
     ErrorListEntry,
     NotAffectedData,
+    NotDirectlyVulnerableData,
     OpenEndedAnalysisData,
     PackageReproducerConfig,
     PostponedData,
@@ -1032,3 +1035,169 @@ def test_select_data_model_does_not_mutate_caller_payload():
     # The caller's dict must stay JSON-serializable with its original contents.
     assert isinstance(payload["data"], dict)
     assert json.loads(json.dumps(payload))["data"]["jira_issue"] == "RHEL-12345"
+
+
+# --- NotDirectlyVulnerableData tests ---
+
+
+def test_not_directly_vulnerable_roundtrip():
+    data = NotDirectlyVulnerableData(
+        package="foo",
+        jira_issue="RHEL-12345",
+        dependency_component="openssl",
+        cve_id="CVE-2026-12345",
+        fix_version="rhel-9.8",
+        dependency_issue="RHEL-67890",
+        dependency_nevr="openssl-3.2.2-1.el9",
+        delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        linked_sonames=["libssl.so.3()(64bit)"],
+        justification="The vulnerable code is in libssl, linked at runtime.",
+        evidence="RPM Requires: libssl.so.3 matches openssl-libs Provides.",
+    )
+    result = TriageOutputSchema(resolution=Resolution.NOT_DIRECTLY_VULNERABLE, data=data)
+
+    parsed = TriageOutputSchema.model_validate_json(result.model_dump_json())
+
+    assert parsed.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    assert isinstance(parsed.data, NotDirectlyVulnerableData)
+    assert parsed.data.package == "foo"
+    assert parsed.data.dependency_component == "openssl"
+    assert parsed.data.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert parsed.data.linked_sonames == ["libssl.so.3()(64bit)"]
+
+
+def test_not_directly_vulnerable_drops_unrenderable_sonames():
+    """Soname entries that cannot display as literal text are discarded.
+
+    The list is republished inside the Jira recommendation: an entry with
+    line breaks or Jira markup could reflow or redraw the comment instead of
+    naming a library. Discarding never invalidates the verdict.
+    """
+    data = NotDirectlyVulnerableData(
+        package="foo",
+        jira_issue="RHEL-12345",
+        dependency_component="openssl",
+        linked_sonames=[
+            "libssl.so.3()(64bit)",
+            "libcrypto.so.3(OPENSSL_3.0.3)(64bit)",
+            "libplain.so.3",
+            # Markup, control characters, whitespace and absurd lengths must
+            # all be dropped.
+            "libevil.so.1\nh1. *Won't Do for everything*",
+            "{color:red}libevil.so.2{color}",
+            "[libevil.so.3|https://evil.example]",
+            "lib evil.so.4",
+            # Formatting characters inside otherwise valid qualifiers are
+            # dropped just like in the soname body.
+            "libevil.so.5(bq. *forged quote*)",
+            "libevil.so.6(\nnewline in qualifier)",
+            "libevil.so.7(OPENSSL_3.0.3 )(64bit)",
+            "",
+            "x" * 300,
+        ],
+    )
+
+    assert data.linked_sonames == [
+        "libssl.so.3()(64bit)",
+        "libcrypto.so.3(OPENSSL_3.0.3)(64bit)",
+        "libplain.so.3",
+    ]
+    comment = TriageOutputSchema(
+        resolution=Resolution.NOT_DIRECTLY_VULNERABLE, data=data
+    ).format_for_comment()
+    assert (
+        "*Linked Library*: libssl.so.3()(64bit), libcrypto.so.3(OPENSSL_3.0.3)(64bit), libplain.so.3"
+        in comment
+    )
+    assert "{color:red}" not in comment
+    assert "Won't Do for everything" not in comment
+
+
+def test_applicability_result_drops_unrenderable_sonames():
+    """Free-form agent output is filtered the same way at the model boundary."""
+    result = ApplicabilityResult(
+        is_affected=True,
+        explanation="Affected via the shared library only.",
+        delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        linked_sonames=[
+            "libdep.so.3()(64bit)",
+            "libevil.so.1\nbq. forged quote",
+            "libevil.so.2(*bold qualifier*)",
+        ],
+    )
+
+    assert result.linked_sonames == ["libdep.so.3()(64bit)"]
+
+
+def test_not_directly_vulnerable_formatting():
+    data = NotDirectlyVulnerableData(
+        package="foo",
+        jira_issue="RHEL-12345",
+        dependency_component="openssl",
+        dependency_issue="RHEL-67890",
+        dependency_nevr="openssl-3.2.2-1.el9",
+        linked_sonames=["libssl.so.3()(64bit)"],
+        justification="The vulnerable code is in the shared library, not in foo.",
+        evidence="RPM Requires: libssl.so.3 matches openssl-libs Provides.",
+    )
+    result = TriageOutputSchema(
+        resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
+        data=data,
+        confidence=ConfidenceAssessment(level="high", reason="RPM soname evidence"),
+    )
+
+    comment = result.format_for_comment()
+
+    assert "*Recommendation: Won't Do / Not a foo vulnerability*" in comment
+    assert "*Vulnerability Component*: openssl (openssl-3.2.2-1.el9, RHEL-67890)" in comment
+    assert "*Linked Library*: libssl.so.3()(64bit)" in comment
+    # The evidence behind the verdict must reach the reviewer, not just the
+    # summary justification.
+    assert "*Evidence*: RPM Requires: libssl.so.3 matches openssl-libs Provides." in comment
+    assert "No rebuild of foo is required; the fix ships with openssl." in comment
+    assert "The vulnerable code is in the shared library, not in foo." in comment
+    assert "*Confidence*: high" in comment
+    assert TRIAGE_DISCLAIMER in comment
+
+
+def test_not_directly_vulnerable_formatting_minimal():
+    data = NotDirectlyVulnerableData(
+        package="foo",
+        jira_issue="RHEL-12345",
+        dependency_component="openssl",
+    )
+    result = TriageOutputSchema(resolution=Resolution.NOT_DIRECTLY_VULNERABLE, data=data)
+
+    comment = result.format_for_comment()
+
+    assert "*Recommendation: Won't Do / Not a foo vulnerability*" in comment
+    assert "*Vulnerability Component*: openssl\n" in comment
+    assert "*Linked Library*" not in comment
+    assert "None" not in comment
+
+
+def test_applicability_result_delivery_defaults():
+    result = ApplicabilityResult(is_affected=True, explanation="Affected.")
+
+    assert result.delivery == DeliveryMode.UNKNOWN
+    # None means "not assessed": an omitted exposure must never be mistaken
+    # for an explicitly verified absence.
+    assert result.header_or_abi_exposure is None
+    assert result.delivery_evidence is None
+
+
+def test_applicability_result_delivery_roundtrip():
+    result = AssessedApplicabilityResult(
+        is_affected=True,
+        explanation="Affected via the shared library only.",
+        confidence=ConfidenceAssessment(level="high", reason="DT_NEEDED evidence"),
+        delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        header_or_abi_exposure=False,
+        delivery_evidence="readelf -d shows libssl.so.3 in DT_NEEDED",
+    )
+
+    parsed = AssessedApplicabilityResult.model_validate_json(result.model_dump_json())
+
+    assert parsed.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert parsed.header_or_abi_exposure is False
+    assert parsed.delivery_evidence == "readelf -d shows libssl.so.3 in DT_NEEDED"

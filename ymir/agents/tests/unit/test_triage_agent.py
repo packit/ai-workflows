@@ -53,6 +53,7 @@ from ymir.common.build_verification import (
 )
 from ymir.common.constants import FIXED_IN_BUILD_CUSTOM_FIELD, YMIR_COMMENT_MARKER, JiraLabels
 from ymir.common.models import (
+    POSTPONED_RESOLUTIONS,
     AlreadyFixedData,
     AssessedApplicabilityResult,
     AutoProcessingMode,
@@ -61,7 +62,9 @@ from ymir.common.models import (
     ConfidenceAssessment,
     ConsolidatedIssue,
     CVEEligibilityResult,
+    DeliveryMode,
     NotAffectedData,
+    NotDirectlyVulnerableData,
     PackageAutoProcessingConfig,
     PostponedData,
     RebaseData,
@@ -3649,3 +3652,1584 @@ def test_validate_triage_output_rejects_dependency_flavored_already_fixed():
 
     with pytest.raises(ValueError, match="internal verified outcome"):
         validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
+
+
+# --- not-directly-vulnerable (dynamic dependency) tests ---
+
+
+def test_validate_triage_output_rejects_direct_not_directly_vulnerable():
+    """The resolution is internal: the LLM must not emit it directly."""
+    answer = {
+        "resolution": "not-directly-vulnerable",
+        "data": {
+            "package": "foo",
+            "jira_issue": "RHEL-1",
+            "dependency_component": "openssl",
+        },
+    }
+
+    with pytest.raises(ValueError, match="set by the workflow"):
+        validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
+
+
+def test_not_directly_vulnerable_maps_to_terminal_label():
+    assert (
+        t_agent._RESOLUTION_TO_LABEL[Resolution.NOT_DIRECTLY_VULNERABLE]
+        == JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE
+    )
+
+
+def test_not_directly_vulnerable_label_is_terminal():
+    """The terminal label must block duplicate re-triage like other outcomes."""
+    assert _terminal_ymir_labels([JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE.value]) == [
+        JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE.value
+    ]
+
+
+def test_not_directly_vulnerable_comment_is_always_posted():
+    """Without a comment the invisible no-rebuild result would never be seen."""
+    assert _should_update_jira(resolution=Resolution.NOT_DIRECTLY_VULNERABLE, user_triggered=False) is True
+
+
+def test_not_directly_vulnerable_is_not_dispatched_or_reproduced():
+    """No downstream queue and no reproducer exist for the resolution."""
+    assert Resolution.NOT_DIRECTLY_VULNERABLE not in t_agent._REPRODUCER_ELIGIBLE_RESOLUTIONS
+    assert Resolution.NOT_DIRECTLY_VULNERABLE not in POSTPONED_RESOLUTIONS
+    # The main dispatch tuple (REBASE/BACKPORT/REBUILD/CLARIFICATION/OPEN_ENDED)
+    # does not include the resolution, so no queue is selected for it.
+    assert Resolution.NOT_DIRECTLY_VULNERABLE not in (
+        Resolution.REBASE,
+        Resolution.BACKPORT,
+        Resolution.REBUILD,
+        Resolution.CLARIFICATION_NEEDED,
+        Resolution.OPEN_ENDED_ANALYSIS,
+    )
+
+
+def _applicability_response_json(**overrides):
+    payload = {
+        "is_affected": True,
+        "explanation": "The vulnerable code is in libdep's shared object, loaded at runtime.",
+        "confidence": {"level": "high", "reason": "DT_NEEDED evidence"},
+        "delivery": "runtime_shared_library",
+        "header_or_abi_exposure": False,
+        "delivery_evidence": "readelf -d shows libdep.so.3 in DT_NEEDED",
+        "linked_sonames": ["libdep.so.3()(64bit)"],
+    }
+    payload.update(overrides)
+    return json.dumps(payload)
+
+
+def _fake_applicability_agent(response_json):
+    async def agent_run(*_args, **_kwargs):
+        return flexmock(last_message=flexmock(text=response_json))
+
+    agent = flexmock()
+    agent.should_receive("run").replace_with(agent_run)
+    return agent
+
+
+def _failing_applicability_agent():
+    async def agent_run(*_args, **_kwargs):
+        raise RuntimeError("applicability agent failed")
+
+    agent = flexmock()
+    agent.should_receive("run").replace_with(agent_run)
+    return agent
+
+
+async def _run_applicability_step(
+    monkeypatch,
+    tmp_path,
+    *,
+    triage_result,
+    agent,
+    expected_step,
+    dep_fixed_build="dep-2-1.el9",
+    dep_lookup_error=None,
+    dep_security=None,
+):
+    """Drive the nested check_cve_applicability handler through run_workflow."""
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    async def clone(**_kwargs):
+        return (tmp_path / "clone", tmp_path / "src", True, None)
+
+    async def _mock_run_tool(name, **kwargs):
+        assert name == "get_jira_details"
+        assert kwargs["issue_key"] == "RHEL-DEP"
+        if dep_lookup_error is not None:
+            raise dep_lookup_error
+        fields = {}
+        if dep_security != "__absent__":
+            fields["security"] = dep_security
+        fields[FIXED_IN_BUILD_CUSTOM_FIELD] = dep_fixed_build
+        return {"fields": fields}
+
+    async def run_applicability(workflow, state):
+        state.target_branch = "rhel-9.8"
+        state.target_branch_exists = True
+        state.triage_result = triage_result(jira_issue=state.jira_issue)
+        next_step = await workflow.steps["check_cve_applicability"].handler(state)
+        assert next_step == expected_step
+        return flexmock(state=state)
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(agent_tasks).should_receive("clone_and_prep_sources").replace_with(clone)
+    flexmock(t_agent).should_receive("create_applicability_agent").and_return(agent)
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_applicability)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    return await run_workflow("RHEL-DYNAMIC", True, lambda *_: flexmock())
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_dependency_converts_rebuild(monkeypatch, tmp_path):
+    """A dynamic consumer resolves as not-directly-vulnerable, no rebuild queued."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.package == "pkg"
+    assert data.dependency_component == "dep"
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.cve_id == "CVE-2026-12345"
+    assert data.fix_version == "rhel-9.8.z"
+    assert data.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert "shared object" in data.justification
+    assert data.evidence == "readelf -d shows libdep.so.3 in DT_NEEDED"
+    # This path returns straight to comment_in_jira, so the fixed build and
+    # the linked sonames must already be recorded: the published comment has
+    # to name both.
+    assert data.dependency_nevr == "dep-2-1.el9"
+    assert data.linked_sonames == ["libdep.so.3()(64bit)"]
+    comment = state.triage_result.format_for_comment()
+    assert "dep-2-1.el9" in comment
+    assert "*Linked Library*: libdep.so.3()(64bit)" in comment
+    # The applicability verdict and sonames were recorded on the state.
+    assert state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert state.applicability_header_exposure is False
+    assert state.applicability_linked_sonames == ["libdep.so.3()(64bit)"]
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_enrichment_is_best_effort(monkeypatch, tmp_path):
+    """A failing fixed-build lookup or absent sonames never blocks resolution.
+
+    The comment enrichment (fixed build, linked sonames) is informative only:
+    a Jira outage during the lookup must still resolve the ticket, and the
+    comment simply references the dependency issue without either detail.
+    """
+    from beeai_framework.tools import ToolError
+
+    agent = _fake_applicability_agent(_applicability_response_json(linked_sonames=[]))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+        dep_lookup_error=ToolError("jira unavailable"),
+    )
+
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.dependency_nevr is None
+    assert data.linked_sonames == []
+    comment = state.triage_result.format_for_comment()
+    assert "RHEL-DEP" in comment
+    assert "*Linked Library*" not in comment
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_ignores_malformed_fixed_in_build(monkeypatch, tmp_path):
+    """A malformed Fixed in Build value is treated as absent, never fatal.
+
+    Jira returns numbers or nested objects for malformed data; the comment
+    enrichment must degrade to an unnamed build rather than failing
+    validation of the terminal result before it is posted.
+    """
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    for bad_value in (12345, ["dep-2-1.el9"], {"nvr": "dep-2-1.el9"}, "   "):
+        state = await _run_applicability_step(
+            monkeypatch,
+            tmp_path,
+            triage_result=triage_result,
+            agent=agent,
+            expected_step="comment_in_jira",
+            dep_fixed_build=bad_value,
+        )
+
+        assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE, bad_value
+        data = state.triage_result.data
+        assert isinstance(data, NotDirectlyVulnerableData)
+        assert data.dependency_nevr is None, bad_value
+        assert "RHEL-DEP" in state.triage_result.format_for_comment()
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_omits_build_of_restricted_dependency(monkeypatch, tmp_path):
+    """A build from a security-restricted dependency issue is not republished.
+
+    The lookup runs with the service account, which can read restricted
+    issues; the comment is visible to every Red Hat employee. The build is
+    omitted (as is anything whose security metadata is missing entirely)
+    without changing the resolution.
+    """
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    for dep_security in (
+        {"id": "10000", "name": "Security Team Only", "description": "restricted"},
+        "__absent__",  # security metadata missing from the response
+    ):
+        state = await _run_applicability_step(
+            monkeypatch,
+            tmp_path,
+            triage_result=triage_result,
+            agent=agent,
+            expected_step="comment_in_jira",
+            dep_security=dep_security,
+        )
+
+        assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE, dep_security
+        data = state.triage_result.data
+        assert isinstance(data, NotDirectlyVulnerableData)
+        assert data.dependency_nevr is None, dep_security
+        comment = state.triage_result.format_for_comment()
+        assert "dep-2-1.el9" not in comment
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_dependency_with_requested_rebuild_clarifies(monkeypatch, tmp_path):
+    """An explicitly requested rebuild is confirmed by a human, never silently closed."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+                rebuild_requested=True,
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
+    assert "explicitly requests a rebuild" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_applicability_header_exposure_keeps_rebuild(monkeypatch, tmp_path):
+    """Header/ABI exposure requires a rebuild even for a dynamically linked library."""
+    agent = _fake_applicability_agent(_applicability_response_json(header_or_abi_exposure=True))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_header_exposure is True
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_requires_delivery_evidence(monkeypatch, tmp_path):
+    """Without recorded delivery evidence the verdict falls through to the verifier."""
+    agent = _fake_applicability_agent(_applicability_response_json(delivery_evidence=None))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+
+
+@pytest.mark.asyncio
+async def test_applicability_shortcut_requires_explicit_header_assessment(monkeypatch, tmp_path):
+    """An omitted header/ABI exposure (None) must not read as "verified absent"."""
+    agent = _fake_applicability_agent(_applicability_response_json(header_or_abi_exposure=None))
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_header_exposure is None
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_postponed_dependency_resolves_immediately(monkeypatch, tmp_path):
+    """A dynamic consumer does not wait for the dependency build to ship."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.POSTPONED_DEPENDENCY,
+            data=PostponedData(
+                summary="Rebuild of pkg waiting for dep to ship",
+                pending_issues=["RHEL-DEP"],
+                jira_issue=jira_issue,
+                blocker_references=["RHEL-DEP"],
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    assert isinstance(state.triage_result.data, NotDirectlyVulnerableData)
+    assert state.triage_result.data.dependency_component == "dep"
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_postponed_with_requested_rebuild_clarifies(monkeypatch, tmp_path):
+    """An explicit rebuild request carried by a postponement is confirmed, not closed."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.POSTPONED_DEPENDENCY,
+            data=PostponedData(
+                summary="Rebuild of pkg waiting for dep to ship",
+                pending_issues=["RHEL-DEP"],
+                jira_issue=jira_issue,
+                blocker_references=["RHEL-DEP"],
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+                rebuild_requested=True,
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
+    assert "explicitly requests a rebuild" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_applicability_dynamic_clarification_with_requested_rebuild_clarifies(monkeypatch, tmp_path):
+    """An explicit rebuild request carried by a clarification is confirmed, not closed."""
+    agent = _fake_applicability_agent(_applicability_response_json())
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.CLARIFICATION_NEEDED,
+            data=ClarificationNeededData(
+                findings="The dependency tracker could not be verified.",
+                additional_info_needed="Confirm the dependency issue key.",
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_component="dep",
+                rebuild_requested=True,
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="comment_in_jira",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
+    # The clarification was rewritten to ask about the rebuild request.
+    assert "explicitly requests a rebuild" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_applicability_failure_keeps_rebuild_path(monkeypatch, tmp_path):
+    """Without an applicability verdict the resolution is not converted."""
+    agent = _failing_applicability_agent()
+
+    def triage_result(jira_issue):
+        return TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+
+    state = await _run_applicability_step(
+        monkeypatch,
+        tmp_path,
+        triage_result=triage_result,
+        agent=agent,
+        expected_step="verify_rebuild_buildroot",
+    )
+
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert state.applicability_check_skipped is True
+    assert state.applicability_delivery is None
+
+
+async def _run_rebuild_verification_step(
+    monkeypatch,
+    tmp_path,
+    *,
+    applicability_delivery=None,
+    applicability_header_exposure=False,
+    applicability_delivery_evidence=None,
+    applicability_linked_sonames=(),
+    fixed_in_build="dep-1-1.el9",
+    dep_status="In Progress",
+    verdict,
+    buildroot_in_buildroot=True,
+    rebuild_requested=False,
+    clone_error=None,
+    failed_clone_branches=None,
+    target_branch="rhel-9.8",
+    target_branch_exists=None,
+):
+    """Drive the nested verify_rebuild_buildroot handler through run_workflow."""
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield [flexmock(name="clone_repository")]
+
+    async def details(*args, **kwargs):
+        if args and args[0] == "clone_repository":
+            captured.setdefault("clone_branches", []).append(kwargs.get("branch"))
+            if clone_error is not None:
+                raise clone_error
+            if failed_clone_branches and kwargs.get("branch") in failed_clone_branches:
+                raise ToolError(f"clone failed: branch {kwargs.get('branch')} not found")
+            # Simulate the gateway-side clone: materialize a minimal spec into
+            # the clone path and record the repository/branch asked for.
+            clone_path = Path(kwargs["clone_path"])
+            clone_path.mkdir(parents=True, exist_ok=True)
+            (clone_path / "pkg.spec").write_text(
+                "Name: pkg\nVersion: 1.0\nRelease: 1%{?dist}\nSummary: s\nLicense: MIT\n\n"
+                "%description\ns\n\n%files\n"
+            )
+            captured["clone_repository"] = kwargs["repository"]
+            return None
+        return {
+            "fields": {
+                "security": None,
+                "status": {"name": dep_status},
+                FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build,
+            }
+        }
+
+    captured = {}
+
+    async def check(request):
+        captured["delivery"] = request.delivery
+        captured["dependency_component"] = request.dependency_component
+        captured["spec_path"] = request.spec_path
+        captured["applicability_header_exposure"] = request.applicability_header_exposure
+        return verdict(request)
+
+    async def run_verification(workflow, state):
+        state.raw_downstream_component = None
+        state.target_branch = target_branch
+        state.target_branch_exists = target_branch_exists
+        state.applicability_delivery = applicability_delivery
+        state.applicability_header_exposure = applicability_header_exposure
+        state.applicability_delivery_evidence = applicability_delivery_evidence
+        state.applicability_linked_sonames = list(applicability_linked_sonames)
+        state.triage_result = TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            data=RebuildData(
+                jira_issue=state.jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                cve_id="CVE-2026-12345",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+                rebuild_requested=rebuild_requested,
+            ),
+        )
+        next_step = await workflow.steps["verify_rebuild_buildroot"].handler(state)
+        captured["next_step"] = next_step
+        return flexmock(state=state)
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    flexmock(t_agent).should_receive("verify_package_built_with_fixed_dependency").replace_with(check)
+
+    async def buildroot(*_args, **_kwargs):
+        return buildroot_in_buildroot
+
+    flexmock(t_agent).should_receive("check_build_in_buildroot").replace_with(buildroot)
+
+    async def resolve(_nvr):
+        return _brew_build("dep-1-1.el9")
+
+    monkeypatch.setattr(t_agent, "resolve_brew_build", resolve)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-REBUILD", True, lambda *_: flexmock())
+    return state, captured
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_dynamic_verdict_resolves_not_directly_vulnerable(monkeypatch, tmp_path):
+    """The verifier's dynamic verdict converts the rebuild without queueing it."""
+
+    def verdict(request):
+        return VerificationOutcome(
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            request.fixed_dependency,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+            details=VerificationDetails(linked_sonames=("libdep.so.3()(64bit)",)),
+            report=VerificationReport(references=(), fixed_dependency=request.fixed_dependency),
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch, tmp_path, verdict=verdict, buildroot_in_buildroot=False
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    # No applicability verdict: the request carries UNKNOWN and the verifier
+    # computed the structural link mode itself.
+    assert captured["delivery"] == DeliveryMode.UNKNOWN
+    assert captured["dependency_component"] == "dep"
+    # No applicability clone exists (non-CVE path), so the spec comes from the
+    # dist-git clone performed for the link-mode classifier.
+    assert captured["spec_path"] is not None
+    assert captured["spec_path"].name == "pkg.spec"
+    assert "rpms/pkg" in captured["clone_repository"]
+    assert captured["clone_branches"] == ["rhel-9.8"]
+    # The tri-state header exposure from the state reaches the verifier.
+    assert captured["applicability_header_exposure"] is False
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.package == "pkg"
+    assert data.dependency_component == "dep"
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.dependency_nevr == "dep-1-1.el9"
+    assert data.cve_id == "CVE-2026-12345"
+    assert data.linked_sonames == ["libdep.so.3()(64bit)"]
+    assert "dynamically linked" in data.justification
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_pending_zstream_falls_back_to_centos_stream(monkeypatch, tmp_path):
+    """A missing current-stream branch falls back to the CentOS Stream spec."""
+
+    async def not_older(*_args):
+        return False
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", not_older)
+
+    def verdict(request):
+        assert request.spec_path is not None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=False,
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # The pending z-stream branch falls back to current CentOS Stream packaging.
+    assert captured["clone_branches"] == ["rhel-9.8", "c9s"]
+    assert "rpms/pkg" in captured["clone_repository"]
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_older_zstream_uses_historical_base_commit(monkeypatch, tmp_path):
+    """An old z-stream never analyzes today's Stream spec.
+
+    The historical base commit comes from the latest candidate build, the
+    same rule the applicability path uses when the target branch is missing.
+    """
+    import os
+    import subprocess
+
+    async def older(*_args):
+        return True
+
+    async def fake_latest_candidate(package, branch):
+        # Build the "repository" the clone mock will leave in place: a real
+        # git repo whose HEAD is the historical base the helper must check out.
+        repo_dir = Path(os.environ["GIT_REPO_BASEPATH"]) / "applicability" / "RHEL-REBUILD" / "pkg-spec-clone"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        (repo_dir / "pkg.spec").write_text(
+            "Name: pkg\nVersion: 1.0\nRelease: 1%{?dist}\nSummary: s\nLicense: MIT\n\n"
+            "%description\ns\n\n%files\n"
+        )
+        for cmd in (
+            ["git", "init", "-q"],
+            ["git", "config", "user.email", "test@example.com"],
+            ["git", "config", "user.name", "Test"],
+            ["git", "add", "pkg.spec"],
+            ["git", "commit", "-q", "-m", "spec"],
+        ):
+            subprocess.run(cmd, cwd=repo_dir, check=True)
+        sha = (
+            subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True)
+            .stdout.decode()
+            .strip()
+        )
+        return None, sha
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", older)
+    monkeypatch.setattr(t_agent, "get_latest_candidate_build", fake_latest_candidate)
+
+    def verdict(request):
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=False,
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # Target branch missing + older z-stream: all refs fetched (no branch),
+    # never the current c9s packaging, and the base commit was checked out.
+    assert captured["clone_branches"] == ["rhel-9.8", None]
+    assert captured["spec_path"] is not None
+    assert captured["spec_path"].name == "pkg.spec"
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_older_zstream_without_base_commit_degrades(monkeypatch, tmp_path):
+    """Without a resolvable historical base the linkage stays unverified."""
+
+    async def older(*_args):
+        return True
+
+    async def fake_latest_candidate(_package, _branch):
+        return None, None
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", older)
+    monkeypatch.setattr(t_agent, "get_latest_candidate_build", fake_latest_candidate)
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=False,
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # The target branch failed and no Stream branch may be tried: only one
+    # clone attempt for an older z-stream without a historical base.
+    assert captured["clone_branches"] == ["rhel-9.8"]
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_spec_clone_failure_degrades(monkeypatch, tmp_path):
+    """A failed dist-git clone keeps the normal rebuild verification path."""
+    from beeai_framework.tools import ToolError
+
+    async def not_older(*_args):
+        return False
+
+    monkeypatch.setattr(t_agent, "is_older_zstream", not_older)
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        clone_error=ToolError("clone failed: repository not found"),
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert captured["next_step"] in ("consolidate_rebuild_siblings", "comment_in_jira")
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_fetch_error_on_existing_branch_never_substitutes(monkeypatch, tmp_path):
+    """A transient fetch failure must not substitute a different tree's spec.
+
+    The clone tool can fail during fetch or checkout on an existing branch;
+    treating that as absence would let a substitute spec's missing
+    static/vendored markers drive a terminal no-rebuild decision for a tree
+    that was never analyzed.
+    """
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+        target_branch_exists=True,
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    # Exactly one attempt: neither the historical base nor the CentOS Stream
+    # fallback may run while the branch is known to exist.
+    assert captured["clone_branches"] == ["rhel-9.8"]
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_unknown_branch_existence_does_not_substitute(monkeypatch, tmp_path):
+    """Without a confirmed absence no substitute spec is used either."""
+
+    async def failing_record(_state, _package, _tools):
+        raise RuntimeError("branch lookup unavailable")
+
+    monkeypatch.setattr(t_agent, "_record_target_branch_existence", failing_record)
+
+    def verdict(request):
+        assert request.spec_path is None
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+        failed_clone_branches={"rhel-9.8"},
+    )
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert captured["clone_branches"] == ["rhel-9.8"]
+
+
+@pytest.mark.asyncio
+async def test_requested_rebuild_dynamic_verdict_clarifies(monkeypatch, tmp_path):
+    """An explicitly requested rebuild is confirmed by a human, never silently closed."""
+
+    def verdict(request):
+        return VerificationOutcome(
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            request.fixed_dependency,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+            details=VerificationDetails(linked_sonames=("libdep.so.3()(64bit)",)),
+            report=VerificationReport(references=(), fixed_dependency=request.fixed_dependency),
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+        rebuild_requested=True,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert "explicitly requests a rebuild" in data.findings
+    assert "libdep.so.3()(64bit)" in data.findings
+
+
+@pytest.mark.asyncio
+async def test_unassessed_header_exposure_clarification_asks_the_right_question(monkeypatch, tmp_path):
+    """The unassessed-exposure outcome gets dedicated guidance, not the generic one."""
+
+    def verdict(request):
+        return VerificationOutcome(
+            VerificationVerdict.CLARIFICATION,
+            request.fixed_dependency,
+            reason=VerificationReason.HEADER_EXPOSURE_NOT_ASSESSED,
+            details=VerificationDetails(linked_sonames=("libdep.so.3()(64bit)",)),
+            report=VerificationReport(references=(), fixed_dependency=request.fixed_dependency),
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch, tmp_path, verdict=verdict, buildroot_in_buildroot=False
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    # The linkage evidence is quoted...
+    assert "libdep.so.3()(64bit)" in data.findings
+    assert "headers" in data.findings
+    # ...and the reviewer is asked the exposure question, not about builds.
+    assert "unhandled outcome" not in data.findings
+    assert "existing builds" not in data.additional_info_needed
+    assert "Won't Do" in data.additional_info_needed
+
+
+@pytest.mark.asyncio
+async def test_requested_rebuild_without_fixed_build_clarifies(monkeypatch, tmp_path):
+    """A dynamic consumer whose rebuild was explicitly requested confirms first."""
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_delivery_evidence="spec Requires: libdep.so.3",
+        fixed_in_build=None,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+        rebuild_requested=True,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert isinstance(state.triage_result.data, ClarificationNeededData)
+
+
+def _spec_clone_state():
+    return flexmock(
+        target_branch="rhel-9.8",
+        jira_issue="RHEL-REBUILD",
+        dist_git_namespace=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_rejects_traversal_package_names(monkeypatch, tmp_path):
+    """The model-supplied package name cannot steer the clone destination.
+
+    The clone tool empties the target directory before fetching, so a
+    traversal in the package name would delete another workflow's files
+    while staying inside the shared volume the tool checks.
+    """
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+    state = _spec_clone_state()
+    tools = [flexmock(name="clone_repository")]
+    flexmock(t_agent).should_receive("run_tool").never()
+
+    for bad_package in ("../other/pkg", "pkg/../..", "/abs/pkg", ".", "..", "", "pkg\x00name"):
+        assert await t_agent._clone_spec_for_link_mode(state, bad_package, tools) is None
+
+    # Nothing may have been created outside the issue's own workspace.
+    assert not (tmp_path / "applicability").exists()
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_rejects_invalid_issue_directories(monkeypatch, tmp_path):
+    """The clone destination is always derived from the issue key."""
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+    tools = [flexmock(name="clone_repository")]
+    flexmock(t_agent).should_receive("run_tool").never()
+
+    for bad_issue in ("", "..", "RHEL-1/../RHEL-2", "/abs/issue", None):
+        state = flexmock(
+            target_branch="rhel-9.8",
+            jira_issue=bad_issue,
+            dist_git_namespace=None,
+        )
+        assert await t_agent._clone_spec_for_link_mode(state, "pkg", tools) is None
+
+    assert not (tmp_path / "applicability").exists()
+
+
+@pytest.mark.asyncio
+async def test_spec_clone_destination_stays_inside_issue_workspace(monkeypatch, tmp_path):
+    """A valid package clones into the issue's applicability workspace only."""
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+    state = _spec_clone_state()
+    captured = {}
+
+    async def fake_run_tool(name, repository=None, branch=None, clone_path=None, available_tools=None):
+        captured["repository"] = repository
+        captured["clone_path"] = clone_path
+        captured["branch"] = branch
+        clone_dir = Path(clone_path)
+        clone_dir.mkdir(parents=True, exist_ok=True)
+        (clone_dir / "pkg.spec").write_text("Name: pkg\n")
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(fake_run_tool)
+
+    spec_path = await t_agent._clone_spec_for_link_mode(state, "pkg", [flexmock(name="clone_repository")])
+
+    assert spec_path == tmp_path / "applicability" / "RHEL-REBUILD" / "pkg-spec-clone" / "pkg.spec"
+    assert (
+        Path(captured["clone_path"]).resolve().parent
+        == (tmp_path / "applicability" / "RHEL-REBUILD").resolve()
+    )
+    assert captured["repository"].endswith("/rpms/pkg")
+    assert captured["branch"] == "rhel-9.8"
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_passes_applicability_delivery(monkeypatch, tmp_path):
+    """The applicability verdict is forwarded; header exposure forces compiled-in."""
+
+    def verdict(request):
+        assert request.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+        return VerificationOutcome(
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            request.fixed_dependency,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+        )
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["delivery"] == DeliveryMode.RUNTIME_SHARED_LIBRARY
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_header_exposure_forces_compiled_in(monkeypatch, tmp_path):
+    """Header/ABI exposure overrides a dynamic applicability verdict."""
+
+    def verdict(request):
+        assert request.delivery == DeliveryMode.COMPILED_IN
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_header_exposure=True,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+    )
+
+    assert captured["delivery"] == DeliveryMode.COMPILED_IN
+    assert captured["next_step"] == "consolidate_rebuild_siblings"
+    assert state.triage_result.resolution == Resolution.REBUILD
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_static_dependency_keeps_rebuild(monkeypatch, tmp_path):
+    """A compiled-in consumer keeps the rebuild resolution and queueing."""
+
+    def verdict(request):
+        return VerificationOutcome(VerificationVerdict.REBUILD_NEEDED, request.fixed_dependency)
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.COMPILED_IN,
+        verdict=verdict,
+        buildroot_in_buildroot=True,
+    )
+
+    assert captured["delivery"] == DeliveryMode.COMPILED_IN
+    assert captured["next_step"] == "consolidate_rebuild_siblings"
+    assert state.triage_result.resolution == Resolution.REBUILD
+    assert isinstance(state.triage_result.data, RebuildData)
+
+
+@pytest.mark.asyncio
+async def test_rebuild_postponed_when_dependency_has_no_fixed_build(monkeypatch, tmp_path):
+    """An unshipped dependency fix postpones the rebuild instead of queueing it.
+
+    A rebuild against an unfixed buildroot cannot pick up the fix, so the
+    pre-dynamic-analysis behavior (postponed_dependency) is restored whenever
+    the delivery mode was not confirmed as runtime_shared_library.
+    """
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        fixed_in_build=None,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    data = state.triage_result.data
+    assert isinstance(data, PostponedData)
+    assert data.pending_issues == ["RHEL-DEP"]
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.dependency_component == "dep"
+    assert data.package == "pkg"
+    # The dependency sweep parses the selected target branch out of the
+    # summary ("to land in <branch> buildroot"); shipping the postponement
+    # without it makes the sweep fall back to CentOS Stream.
+    assert "to land in rhel-9.8 buildroot" in data.summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["Done", "Closed"])
+async def test_finished_blocker_never_recreates_the_postponement(monkeypatch, tmp_path, terminal_status):
+    """A rebuild against a finished, fix-less dependency asks a human, not waits.
+
+    The dependency sweep re-triages consumers whose blocker finished without
+    a Fixed in Build. If this re-triage re-validated the same rebuild against
+    that dependency and postponed on it again, the sweep would requeue the
+    ticket forever. The dropped fix can never lift the wait, so the verifier
+    must break the loop and request a replacement.
+    """
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        fixed_in_build=None,
+        dep_status=terminal_status,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert not isinstance(data, PostponedData)
+    assert f"finished ({terminal_status}) without ever getting a Fixed in Build" in data.findings
+    assert "replacement" in data.additional_info_needed
+
+
+# Sentinel distinguishing an unmodified harness list from an explicit
+# override (including an explicit None/empty list that must reach the
+# PostponedData verbatim).
+_UNSET_LIST = object()
+
+
+async def _run_postponed_comment_step(
+    monkeypatch,
+    tmp_path,
+    *,
+    dep_status="In Progress",
+    fixed_in_build=None,
+    dep_lookup_error=None,
+    dependency_drop_checked=False,
+    blocker_key="RHEL-DEP",
+    dependency_issue="RHEL-DEP",
+    blocker_refs=_UNSET_LIST,
+    pending_list=_UNSET_LIST,
+):
+    """Drive the nested comment_in_jira handler with a direct postponement.
+
+    dry_run is on so the step stops right after the guard and the formatted
+    comment, without performing Jira writes. ``dep_status`` /
+    ``fixed_in_build`` describe the PUBLISHED blocker (``blocker_key``);
+    a conflicting ``dependency_issue`` maps to a still-working tracker.
+    ``blocker_refs``/``pending_list`` override the raw published lists
+    (padding and garbage included) and default to ``[blocker_key]``.
+    """
+    captured = {"dep_fetches": 0, "fetched_issues": []}
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    async def details(name, **kwargs):
+        assert name == "get_jira_details"
+        captured["dep_fetches"] += 1
+        issue_key = kwargs["issue_key"]
+        captured["fetched_issues"].append(issue_key)
+        if dep_lookup_error is not None:
+            raise dep_lookup_error
+        if issue_key != blocker_key:
+            # A conflicting dependency_issue: some other, still-working tracker.
+            return {
+                "fields": {
+                    "status": {"name": "In Progress"},
+                    FIXED_IN_BUILD_CUSTOM_FIELD: None,
+                }
+            }
+        return {
+            "fields": {
+                "status": {"name": dep_status},
+                FIXED_IN_BUILD_CUSTOM_FIELD: fixed_in_build,
+            }
+        }
+
+    async def run_comment(workflow, state):
+        state.dependency_drop_checked = dependency_drop_checked
+        state.triage_result = TriageOutputSchema(
+            resolution=Resolution.POSTPONED_DEPENDENCY,
+            data=PostponedData(
+                summary="Rebuild of pkg waiting for dep to land in rhel-9.8 buildroot",
+                pending_issues=pending_list if pending_list is not _UNSET_LIST else [blocker_key],
+                jira_issue=state.jira_issue,
+                blocker_references=blocker_refs if blocker_refs is not _UNSET_LIST else [blocker_key],
+                package="pkg",
+                dependency_issue=dependency_issue,
+                dependency_component="dep",
+            ),
+        )
+        next_step = await workflow.steps["comment_in_jira"].handler(state)
+        captured["next_step"] = next_step
+        return flexmock(state=state)
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_comment)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-REBUILD", True, lambda *_: flexmock())
+    return state, captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["Done", "Closed"])
+async def test_direct_postponement_on_dropped_fix_is_converted(monkeypatch, tmp_path, terminal_status):
+    """A model-emitted postponement on a dropped fix never restores the wait.
+
+    The rebuild verifier checks its own results, but the triage model can
+    return postponed_dependency directly for the same finished blocker. The
+    sweep would requeue the ticket on that blocker forever, so the comment
+    step applies the same terminal check before publishing.
+    """
+    state, _captured = await _run_postponed_comment_step(monkeypatch, tmp_path, dep_status=terminal_status)
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert not isinstance(data, PostponedData)
+    assert f"finished ({terminal_status}) without ever getting a Fixed in Build" in data.findings
+    assert "replacement" in data.additional_info_needed
+    assert state.dependency_drop_checked is True
+
+
+@pytest.mark.asyncio
+async def test_dropped_fix_checked_without_dependency_issue(monkeypatch, tmp_path):
+    """The published blocker is checked even when dependency_issue is omitted.
+
+    The sweep resolves the blocker from the published blocker reference (or
+    the first pending issue), never from the optional dependency_issue — the
+    guard must do the same or a model output omitting the field would
+    re-postpone on a dropped fix and loop again.
+    """
+    state, _captured = await _run_postponed_comment_step(
+        monkeypatch, tmp_path, dep_status="Done", dependency_issue=None
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert "finished (Done) without ever getting a Fixed in Build" in data.findings
+    assert "RHEL-DEP" in data.findings
+
+
+@pytest.mark.asyncio
+async def test_published_blocker_wins_over_conflicting_dependency_issue(monkeypatch, tmp_path):
+    """A dependency_issue pointing elsewhere never redirects the check.
+
+    The published blocker decides what the sweep waits on, so it — not a
+    conflicting, unpublished dependency_issue — is the tracker that must not
+    have been dropped.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        dependency_issue="RHEL-OTHER",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    data = state.triage_result.data
+    assert isinstance(data, ClarificationNeededData)
+    assert "RHEL-DEP" in data.findings
+
+
+@pytest.mark.asyncio
+async def test_padded_blocker_key_is_checked_like_the_sweep_sees_it(monkeypatch, tmp_path):
+    """A whitespace-padded blocker is resolved exactly as parsing would.
+
+    The comment parser strips Blockers-line entries; the guard must check
+    the same stripped key, not send the padded raw string to Jira (where it
+    would miss a dropped fix and let the sweep loop the ticket).
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-DEP",
+        blocker_refs=[" RHEL-DEP "],
+        dependency_issue="RHEL-DEP",
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    assert "RHEL-DEP" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_guard_skips_invalid_pending_entries_like_the_comment_will(monkeypatch, tmp_path):
+    """Pending entries that never survive the bullet regex never decide.
+
+    The rendered comment drops a malformed pending entry, so the sweep acts
+    on the first VALID key — the guard must select the same one or a
+    garbage-first list would again miss a dropped fix.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        # A digit-form key: only exact Jira keys survive the pending bullet
+        # regex that the sweep parses from the rendered comment.
+        blocker_key="RHEL-67890",
+        pending_list=["garbage", "RHEL-67890"],
+        blocker_refs=None,
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-67890"]
+
+
+@pytest.mark.asyncio
+async def test_padded_pending_only_postponement_is_kept_unchecked(monkeypatch, tmp_path):
+    """Pending-only padding cannot survive rendering, so no check runs.
+
+    The sweep would fail to resolve a blocker from that comment (an error
+    asking for data cleanup), so the guard publishing the postponement is
+    safe: there is no valid tracker to have been dropped.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        pending_list=[" RHEL-DEP "],
+        blocker_refs=None,
+    )
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    assert captured["fetched_issues"] == []
+
+
+@pytest.mark.asyncio
+async def test_blank_blocker_entries_never_decide_the_guard(monkeypatch, tmp_path):
+    """Blank first blockers are skipped, matching the sweep's parse.
+
+    A model list like ["", "RHEL-DEP"] renders as ``*Blockers*: ,RHEL-DEP``,
+    which the sweep parses back with the blank dropped from consideration;
+    the guard must check the same surviving entry or a dropped fix behind
+    it would loop the ticket.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-DEP",
+        blocker_refs=["", "RHEL-DEP"],
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    assert "RHEL-DEP" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_comma_glued_blocker_entry_is_split_like_the_comment(monkeypatch, tmp_path):
+    """A comma inside a raw entry is split exactly as rendering will make it.
+
+    The Blockers line is comma-joined from the raw list and comma-split
+    again during parsing, so [",RHEL-DEP"] publishes ['', 'RHEL-DEP']
+    downstream. The guard must select the same surviving token as the
+    sweep, or the glued-up string would be checked instead of the real
+    tracker, and a dropped fix behind it would loop the ticket.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-DEP",
+        blocker_refs=[",RHEL-DEP"],
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    assert "RHEL-DEP" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_all_blank_blockers_fall_back_to_pending_in_the_guard(monkeypatch, tmp_path):
+    """Wholly blank blockers resolve like absent ones — pending decides.
+
+    The rendered ``*Blockers*`` line carries nothing usable, so the sweep
+    would wait on the first valid pending key; the guard must check that
+    same key, not skip the check entirely.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-67890",
+        blocker_refs=[" "],
+        pending_list=["RHEL-67890"],
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-67890"]
+    assert "RHEL-67890" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_direct_postponement_on_pending_dependency_is_published(monkeypatch, tmp_path):
+    """A dependency still working on the fix keeps its postponement."""
+    state, _captured = await _run_postponed_comment_step(monkeypatch, tmp_path, dep_status="In Progress")
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    assert isinstance(state.triage_result.data, PostponedData)
+
+
+@pytest.mark.asyncio
+async def test_direct_postponement_with_failing_status_lookup_is_kept(monkeypatch, tmp_path):
+    """A Jira outage does not block the postponement; the sweep retries."""
+    from beeai_framework.tools import ToolError
+
+    state, _captured = await _run_postponed_comment_step(
+        monkeypatch, tmp_path, dep_lookup_error=ToolError("jira unavailable")
+    )
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+
+
+@pytest.mark.asyncio
+async def test_verifier_checked_postponements_skip_the_second_lookup(monkeypatch, tmp_path):
+    """The verifier already fetched and checked these blockers."""
+    state, captured = await _run_postponed_comment_step(monkeypatch, tmp_path, dependency_drop_checked=True)
+
+    assert state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+    assert captured["dep_fetches"] == 0
+
+
+@pytest.mark.asyncio
+async def test_dynamic_consumer_resolves_without_fixed_build(monkeypatch, tmp_path):
+    """A confirmed runtime-shared-library consumer needs no dependency build."""
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run without a fixed dependency build")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_delivery_evidence="spec Requires: libdep.so.3",
+        applicability_linked_sonames=("libdep.so.3()(64bit)",),
+        fixed_in_build=None,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    data = state.triage_result.data
+    assert isinstance(data, NotDirectlyVulnerableData)
+    assert data.dependency_issue == "RHEL-DEP"
+    assert data.dependency_nevr is None  # no fixed build exists yet
+    # The sonames the applicability agent observed still name the linkage,
+    # even though no build exists to reference.
+    assert data.linked_sonames == ["libdep.so.3()(64bit)"]
+    assert "*Linked Library*: libdep.so.3()(64bit)" in state.triage_result.format_for_comment()
+    assert data.evidence == "spec Requires: libdep.so.3"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_consumer_resolution_survives_a_finished_blocker(monkeypatch, tmp_path):
+    """The verified runtime-only decision stands even when the fix is dropped.
+
+    A confirmed runtime-shared-library consumer resolves without needing the
+    dependency build regardless of the dependency's fate: the ticket's own
+    conclusion (not a vulnerability of this package) does not hinge on the
+    dependency ever shipping, so a finished blocker must not turn it into a
+    clarification.
+    """
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run for a runtime-only consumer")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.RUNTIME_SHARED_LIBRARY,
+        applicability_delivery_evidence="spec Requires: libdep.so.3",
+        fixed_in_build=None,
+        dep_status="Closed",
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.NOT_DIRECTLY_VULNERABLE
+    assert isinstance(state.triage_result.data, NotDirectlyVulnerableData)
+
+
+@pytest.mark.asyncio
+async def test_rebuild_bundled_prebuilt_requests_clarification(monkeypatch, tmp_path):
+    """A re-shipped pre-built artifact cannot be fixed by a rebuild."""
+
+    def verdict(request):  # pragma: no cover - must not be reached
+        raise AssertionError("verifier must not run for a bundled pre-built artifact")
+
+    state, captured = await _run_rebuild_verification_step(
+        monkeypatch,
+        tmp_path,
+        applicability_delivery=DeliveryMode.BUNDLED_PREBUILT,
+        verdict=verdict,
+        buildroot_in_buildroot=False,
+    )
+
+    assert captured["next_step"] == "comment_in_jira"
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED

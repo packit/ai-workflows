@@ -49,6 +49,8 @@ from ymir.agents.utils import (
     run_tool,
 )
 from ymir.common.base_utils import (
+    check_subprocess,
+    find_spec,
     fix_await,
     install_shutdown_handler,
     redis_client,
@@ -78,6 +80,7 @@ from ymir.common.constants import (
     YMIR_COMMENT_MARKER,
     JiraLabels,
     RedisQueues,
+    resolved_blocker_key,
 )
 from ymir.common.cve import extract_cve_ids
 from ymir.common.delayed_queue import promote_due_tasks, schedule_task
@@ -94,10 +97,12 @@ from ymir.common.models import (
     ClarificationNeededData,
     ConfidenceAssessment,
     CVEEligibilityResult,
+    DeliveryMode,
     ErrorData,
     ErrorListEntry,
     IssueStatus,
     NotAffectedData,
+    NotDirectlyVulnerableData,
     OpenEndedAnalysisData,
     PostponedData,
     RebaseData,
@@ -173,6 +178,7 @@ def _should_update_jira(
         return True
     return resolution in (
         Resolution.NOT_AFFECTED,
+        Resolution.NOT_DIRECTLY_VULNERABLE,
         Resolution.ALREADY_FIXED,
         Resolution.OPEN_ENDED_ANALYSIS,
         Resolution.CLARIFICATION_NEEDED,
@@ -218,6 +224,7 @@ _RESOLUTION_TO_LABEL: dict[Resolution, JiraLabels] = {
     Resolution.OPEN_ENDED_ANALYSIS: JiraLabels.TRIAGED,
     Resolution.NOT_AFFECTED: JiraLabels.TRIAGED_NOT_AFFECTED,
     Resolution.ALREADY_FIXED: JiraLabels.TRIAGED_ALREADY_FIXED,
+    Resolution.NOT_DIRECTLY_VULNERABLE: JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE,
     Resolution.ERROR: JiraLabels.TRIAGE_ERRORED,
     Resolution.POSTPONED_DEPENDENCY: JiraLabels.YMIR_POSTPONED_DEPENDENCY,
     Resolution.POSTPONED_NO_PATCH: JiraLabels.YMIR_POSTPONED_NO_PATCH,
@@ -418,6 +425,170 @@ async def run_sibling_discovery(state, gateway_tools, user_triggered: bool, dry_
         user_triggered=user_triggered,
         downstream_component=state.raw_downstream_component,
     )
+
+
+def _find_distgit_spec(local_clone: Path | None, package: str | None) -> Path | None:
+    """Return the clone's spec path for the link-mode classifier, or None."""
+    if local_clone is None or not package:
+        return None
+    try:
+        return local_clone / find_spec(local_clone, package)
+    except (FileNotFoundError, OSError):
+        return None
+
+
+async def _clone_spec_for_link_mode(state: "TriageState", package: str, available_tools) -> Path | None:
+    """Clone the package's dist-git branch and return its spec path.
+
+    Rebuild requests that skipped the CVE applicability path (non-CVE
+    tickets) have no source clone, and with it the deterministic link-mode
+    classifier has no spec to check static/vendored markers against. This
+    clones just the dist-git branch — no lookaside sources, no %prep, strictly
+    read-only — into the workflow-owned applicability workspace that
+    run_triage_workflow's cleanup removes. When the target branch does not
+    exist (yet), the closest spec is chosen the same way the applicability
+    path chooses its source: an older z-stream gets the historical base
+    commit of the latest candidate build, a pending current z-stream gets
+    the CentOS Stream branch.
+
+    Any failure returns None so the rebuild proceeds exactly as before —
+    a spec-enriched verification must never fail the task.
+    """
+    if not state.target_branch:
+        return None
+    # Only possible when the workflow actually has the clone tool: without it
+    # (e.g. a reduced tool set) the rebuild simply proceeds as before.
+    if not any(getattr(t, "name", None) == "clone_repository" for t in available_tools or []):
+        return None
+    # The destination must stay inside this issue's workspace: the package
+    # name is model-supplied and the clone tool empties the target directory
+    # before fetching, so a traversal there would delete another workflow's
+    # files. Validate both path components and check the resolved containment.
+    jira_issue = state.jira_issue
+    if not jira_issue or Path(jira_issue).is_absolute() or ".." in jira_issue:
+        return None
+    package = (package or "").strip()
+    if (
+        not package
+        or package in {".", ".."}
+        or "/" in package
+        or "\x00" in package
+        or Path(package).is_absolute()
+    ):
+        logger.warning(f"Refusing spec clone for invalid package name {package!r}")
+        return None
+    working_dir = Path(os.environ.get("GIT_REPO_BASEPATH", "/git-repos")) / APPLICABILITY_DIR / jira_issue
+    clone_dir = working_dir / f"{package}-spec-clone"
+    if clone_dir.resolve().parent != working_dir.resolve():
+        logger.warning(f"Refusing spec clone outside the workspace of {jira_issue}: {clone_dir}")
+        return None
+
+    async def _clone_branch(branch: str) -> Path:
+        namespace = tasks.resolve_dist_git_namespace(branch, state.dist_git_namespace)
+        repository = f"https://gitlab.com/redhat/{namespace}/rpms/{package}"
+        await run_tool(
+            "clone_repository",
+            repository=repository,
+            branch=branch,
+            clone_path=str(clone_dir),
+            available_tools=available_tools,
+        )
+        return clone_dir / find_spec(clone_dir, package)
+
+    try:
+        return await _clone_branch(state.target_branch)
+    except FileNotFoundError:
+        # The branch exists but the package ships no spec there: no point
+        # trying a fallback, it would differ only in packaging, not in
+        # the spec's existence.
+        logger.warning(f"{package} has no spec file in dist-git branch {state.target_branch}")
+        return None
+    except (ToolError, OSError, ValueError) as e:
+        logger.warning(
+            f"Could not clone dist-git branch {state.target_branch} of {package} "
+            f"for spec analysis: {e}; no substitute spec is used unless the "
+            "branch is confirmed missing"
+        )
+
+    # The failed clone is NOT evidence the branch is missing: the tool can fail
+    # during initialization, fetch or checkout on a perfectly existing
+    # branch. Only a CONFIRMED absence — the same branch-existence lookup the
+    # applicability flow uses — justifies substituting another tree's spec;
+    # a transient fetch error must never drive terminal decisions from a
+    # different tree's packaging. When existence cannot be confirmed (or the
+    # lookup itself fails), keep the linkage unverified.
+    if state.target_branch_exists is None:
+        try:
+            await _record_target_branch_existence(state, package, available_tools)
+        except Exception as e:
+            logger.warning(f"Could not check whether branch {state.target_branch} exists: {e}")
+    if state.target_branch_exists is not False:
+        return None
+
+    # The branch is confirmed missing. Choose the closest spec the same way
+    # the applicability path chooses its source: a pending current z-stream
+    # branch uses CentOS Stream packaging, but an OLDER z-stream must not —
+    # today's Stream spec can differ enough from the historical base to
+    # wrongly rule out static or vendored use in the old target. Resolve that
+    # historical base from the latest candidate build and keep the linkage
+    # unverified when it cannot be read.
+    parsed = parse_rhel_version(state.target_branch)
+    if not parsed:
+        return None
+    try:
+        older_zstream = await is_older_zstream(state.target_branch)
+    except Exception as e:
+        logger.warning(f"Could not determine the era of {state.target_branch} for spec analysis: {e}")
+        older_zstream = None
+    if older_zstream is True:
+        try:
+            _, base_ref = await get_latest_candidate_build(package, state.target_branch)
+        except Exception as e:
+            logger.warning(f"Could not resolve a historical base commit of {package}: {e}")
+            return None
+        if not base_ref:
+            logger.warning(f"No candidate build to derive a historical base commit of {package} from")
+            return None
+        try:
+            # All refs: the base commit predates the branch layout of the
+            # current fork view, so it is checked out explicitly after the
+            # clone instead of cloning a branch.
+            namespace = tasks.resolve_dist_git_namespace(state.target_branch, state.dist_git_namespace)
+            repository = f"https://gitlab.com/redhat/{namespace}/rpms/{package}"
+            await run_tool(
+                "clone_repository",
+                repository=repository,
+                clone_path=str(clone_dir),
+                available_tools=available_tools,
+            )
+            await check_subprocess(["git", "checkout", base_ref], cwd=clone_dir)
+            return clone_dir / find_spec(clone_dir, package)
+        except FileNotFoundError:
+            logger.warning(f"{package} has no spec file at its historical base commit")
+            return None
+        except Exception as e:
+            logger.warning(
+                f"Could not clone {package} at its historical base commit {base_ref} for spec analysis: {e}"
+            )
+            return None
+    if older_zstream is False:
+        fallback_branch = f"c{parsed[0]}s"
+        if fallback_branch == state.target_branch:
+            return None
+        try:
+            logger.info(
+                f"Branch {state.target_branch} not found for {package}, "
+                f"using {fallback_branch} for spec analysis"
+            )
+            return await _clone_branch(fallback_branch)
+        except FileNotFoundError:
+            logger.warning(f"{package} has no spec file in dist-git branch {fallback_branch}")
+            return None
+        except (ToolError, OSError, ValueError) as e:
+            logger.warning(
+                f"Could not clone dist-git branch {fallback_branch} of {package} for spec analysis: {e}"
+            )
+    return None
 
 
 _REPRODUCER_ELIGIBLE_RESOLUTIONS = frozenset(
@@ -780,6 +951,40 @@ class TriageState(BaseModel):
             "confirmed affected; surfaced in the Jira comment."
         ),
     )
+    applicability_delivery: DeliveryMode | None = Field(
+        default=None,
+        description=(
+            "Delivery mode the applicability agent classified for a dependency fix "
+            "(how the package consumes the vulnerable dependency). None means the "
+            "applicability agent did not run or returned no verdict."
+        ),
+    )
+    applicability_header_exposure: bool | None = Field(
+        default=None,
+        description="True when the applicability agent found header/inline/ABI exposure "
+        "that requires rebuilding the consumer despite dynamic linkage. "
+        "False only when explicitly assessed as absent; None when not assessed.",
+    )
+    applicability_delivery_evidence: str | None = Field(
+        default=None,
+        description="Source-level evidence behind the applicability delivery classification.",
+    )
+    applicability_linked_sonames: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Sonames the applicability agent observed the package directly linking "
+            "(ELF DT_NEEDED / RPM Requires); carried into the Jira comment so the "
+            "reviewer sees which shared libraries were assessed."
+        ),
+    )
+    dependency_drop_checked: bool = Field(
+        default=False,
+        description=(
+            "True once the current result was already checked against the "
+            "dropped-dependency-fix rule (the rebuild verifier does it inline). "
+            "Prevents the comment step from fetching the same blocker again."
+        ),
+    )
     rebase_waiting_for_siblings: bool = Field(
         default=False,
         description=(
@@ -844,6 +1049,125 @@ async def _record_target_branch_existence(state: TriageState, package: str, avai
     )
     if isinstance(available_branches, list):
         state.target_branch_exists = state.target_branch in available_branches
+
+
+def _publishable_fixed_build(fields: object) -> str | None:
+    """Return the Fixed in Build only when it is safe to republish as enrichment.
+
+    Triage comments are visible to every Red Hat employee, but a value read
+    from the dependency issue with the service account may come from an issue
+    under a narrower security level. Where the build is the operational
+    subject of a step — the verifier's report or a postponement waiting on
+    it — the comment is that step's transcript and names it; but gratuitous
+    enrichment (the not-directly-vulnerable shortcut, which closes the
+    ticket regardless of the dependency build) republishes the build only
+    when the source issue is confirmed free of any security restriction: an
+    explicitly empty ``security`` field. A restricted issue — or security
+    metadata missing from the response, whose audience cannot be established
+    — yields None, without changing any decision.
+    """
+    if not isinstance(fields, dict) or "security" not in fields or fields["security"] is not None:
+        return None
+    value = fields.get(FIXED_IN_BUILD_CUSTOM_FIELD)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def _blocker_finished_without_fix(dep_details: object) -> str | None:
+    """Return the blocker's terminal status when it has no Fixed in Build.
+
+    A dependency fix dropped in either terminal status (Done or Closed)
+    never produces a build, so nothing the consumer does can ever lift a
+    wait on it. Also guards against malformed payloads.
+    """
+    fields = dep_details.get("fields") if isinstance(dep_details, dict) else None
+    if not isinstance(fields, dict) or fields.get(FIXED_IN_BUILD_CUSTOM_FIELD):
+        return None
+    status_name = (fields.get("status") or {}).get("name")
+    if isinstance(status_name, str) and status_name in (IssueStatus.DONE.value, IssueStatus.CLOSED.value):
+        return status_name
+    return None
+
+
+def _clarify_dropped_dependency_fix(
+    state: TriageState,
+    package: str | None,
+    dep_component: str | None,
+    dep_issue_key: str,
+    finished_status: str,
+) -> None:
+    """Replace the current result with a question about a replacement fix.
+
+    Shared by the rebuild verifier and the comment step, so the wording of
+    the clarification is identical wherever the dropped fix is discovered.
+    """
+    _request_clarification(
+        state,
+        (
+            f"The dependency {dep_component} (issue {dep_issue_key}) finished "
+            f"({finished_status}) without ever getting a Fixed in Build — the fix "
+            f"was dropped, so a rebuild of {package} can no longer pick it up and "
+            "a postponement on this dependency would never be lifted."
+        ),
+        (
+            "Please provide a replacement to build against (another issue "
+            "carrying the fix, or a direct fix for this package), or close this "
+            "issue as Won't Do if the rebuild is no longer wanted."
+        ),
+    )
+
+
+async def _check_dropped_dependency_fix(dep_issue_key: str, available_tools) -> str | None:
+    """Best-effort terminal-status check for a dependency with no build.
+
+    A Jira lookup failure yields None — the result under review is kept and
+    the sweep (which also needs Jira) deals with the next round.
+    """
+    try:
+        dep_details = await run_tool(
+            "get_jira_details",
+            available_tools=available_tools,
+            issue_key=dep_issue_key,
+        )
+    except Exception as e:
+        logger.warning(f"Could not check the status of dependency issue {dep_issue_key}: {e}")
+        return None
+    return _blocker_finished_without_fix(dep_details)
+
+
+async def _lookup_dependency_fixed_build(
+    state: TriageState, dep_issue_key: str | None, available_tools
+) -> str | None:
+    """Read the dependency issue's Fixed in Build, purely to enrich the comment.
+
+    The not-directly-vulnerable resolution is independent of whether the
+    dependency build has shipped — the fix reaches the consumer whenever it
+    does — so this lookup never gates anything: every failure (missing key,
+    tool error, unexpected payload) just leaves the field unset and the
+    comment references the dependency issue alone. Decisions that actually
+    depend on the build's existence stay in verify_rebuild_buildroot.
+    """
+    if not dep_issue_key:
+        return None
+    try:
+        dep_details = await run_tool(
+            "get_jira_details",
+            available_tools=available_tools,
+            issue_key=dep_issue_key,
+        )
+    except Exception as e:
+        logger.warning(
+            f"Could not read the Fixed in Build of dependency issue {dep_issue_key} "
+            f"to include it in {state.jira_issue}'s comment: {e}"
+        )
+        return None
+    if not isinstance(dep_details, dict):
+        return None
+    # Jira returns numbers or nested objects for malformed data; the
+    # visibility gate and shape check are shared with every other place
+    # that republishes this value in a comment.
+    return _publishable_fixed_build(dep_details.get("fields"))
 
 
 async def _record_auto_processing_policy(
@@ -999,6 +1323,7 @@ _RESOLUTION_DATA_MODELS: dict[Resolution, type[BaseModel]] = {
     Resolution.OPEN_ENDED_ANALYSIS: OpenEndedAnalysisData,
     Resolution.ALREADY_FIXED: AlreadyFixedData,
     Resolution.NOT_AFFECTED: NotAffectedData,
+    Resolution.NOT_DIRECTLY_VULNERABLE: NotDirectlyVulnerableData,
     Resolution.ERROR: ErrorData,
     Resolution.POSTPONED_DEPENDENCY: PostponedData,
     Resolution.POSTPONED_NO_PATCH: PostponedData,
@@ -1053,6 +1378,12 @@ def validate_triage_output(
             "action: rebase with existing_build_nvr/existing_build_issue_key only when the "
             "issue satisfies the rebase criteria; rebuild for dependency fixes; or backport/"
             "clarification-needed for targeted patches."
+        )
+    if resolution == Resolution.NOT_DIRECTLY_VULNERABLE:
+        raise ValueError(
+            "not-directly-vulnerable is set by the workflow after verifying how the "
+            "dependency is consumed, not by triage. For a dependency fix, return rebuild "
+            "(the workflow verifies dynamic linkage) or clarification-needed."
         )
 
     data = payload.get("data")
@@ -1703,6 +2034,7 @@ async def run_workflow(
             if state.triage_result.resolution in [
                 Resolution.OPEN_ENDED_ANALYSIS,
                 Resolution.NOT_AFFECTED,
+                Resolution.NOT_DIRECTLY_VULNERABLE,
             ]:
                 return "comment_in_jira"
             if state.triage_result.resolution in POSTPONED_RESOLUTIONS:
@@ -2109,6 +2441,10 @@ async def run_workflow(
                 )
                 applicability = AssessedApplicabilityResult.model_validate_json(response.last_message.text)
                 state.triage_result.confidence = applicability.confidence
+                state.applicability_delivery = applicability.delivery
+                state.applicability_header_exposure = applicability.header_or_abi_exposure
+                state.applicability_delivery_evidence = applicability.delivery_evidence
+                state.applicability_linked_sonames = list(applicability.linked_sonames or [])
 
                 if not applicability.is_affected:
                     logger.info(
@@ -2154,6 +2490,81 @@ async def run_workflow(
                 if _clarify_existing_rebase_if_applicability_unavailable(state):
                     return "comment_in_jira"
 
+            # A consumer whose only exposure is a dynamically linked dependency
+            # is not directly vulnerable: the fix reaches it at runtime through
+            # the dependency's rebuilt shared object, so resolve immediately
+            # (independent of the dependency's build availability) instead of
+            # queueing a rebuild or postponing. The state fields are only set
+            # when the applicability agent actually returned a verdict.
+            prior = state.triage_result.data
+            is_dependency_fix = bool(dep_component) and state.triage_result.resolution in (
+                Resolution.REBUILD,
+                *POSTPONED_RESOLUTIONS,
+                Resolution.CLARIFICATION_NEEDED,
+            )
+            if (
+                is_dependency_fix
+                and getattr(prior, "package", None)
+                and state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+                # Only an explicitly assessed absence of header/ABI exposure
+                # (False, not the None default of an omitted field) and a
+                # recorded delivery evidence line justify closing the ticket
+                # without the deterministic verifier.
+                and state.applicability_header_exposure is False
+                and state.applicability_delivery_evidence
+            ):
+                if getattr(prior, "rebuild_requested", False):
+                    # A human explicitly asked for this rebuild — never convert
+                    # their request into a terminal Won't Do without asking.
+                    logger.info(
+                        f"{state.jira_issue}: rebuild was explicitly requested — asking for "
+                        "confirmation instead of resolving as not-directly-vulnerable"
+                    )
+                    _request_clarification(
+                        state,
+                        (
+                            f"The issue explicitly requests a rebuild of {getattr(prior, 'package', None)}, "
+                            f"but the applicability analysis found that {dep_component} is consumed "
+                            f"as a runtime shared library only ({state.applicability_delivery_evidence}). "
+                            f"The fix reaches {getattr(prior, 'package', None)} at runtime when "
+                            f"{dep_component} is updated, so a rebuild would not change the outcome "
+                            "of this CVE."
+                        ),
+                        (
+                            "Confirm whether the rebuild should still proceed (e.g. it is needed for "
+                            "other reasons), or resolve this issue as Won't Do / not a vulnerability "
+                            "of this package."
+                        ),
+                    )
+                    return "comment_in_jira"
+                logger.info(
+                    f"{state.jira_issue}: {package} consumes {dep_component} as a runtime "
+                    "shared library — resolving as not-directly-vulnerable"
+                )
+                state.triage_result = OutputSchema(
+                    resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
+                    confidence=state.triage_result.confidence,
+                    data=NotDirectlyVulnerableData(
+                        package=getattr(prior, "package", None),
+                        jira_issue=state.jira_issue,
+                        dependency_component=dep_component,
+                        cve_id=getattr(prior, "cve_id", None),
+                        fix_version=getattr(prior, "fix_version", None),
+                        dependency_issue=dep_issue_key,
+                        # Best-effort enrichment: this path returns straight to
+                        # comment_in_jira, so verify_rebuild_buildroot never
+                        # fills the fixed build in — look it up here, with any
+                        # failure simply leaving it unnamed.
+                        dependency_nevr=await _lookup_dependency_fixed_build(
+                            state, dep_issue_key, gateway_tools
+                        ),
+                        linked_sonames=list(state.applicability_linked_sonames),
+                        justification=applicability.explanation,
+                        evidence=state.applicability_delivery_evidence,
+                    ),
+                )
+                return "comment_in_jira"
+
             if state.triage_result.resolution == Resolution.REBUILD:
                 return "verify_rebuild_buildroot"
             if state.triage_result.resolution == Resolution.REBASE:
@@ -2195,6 +2606,7 @@ async def run_workflow(
             data = state.triage_result.data
             dep_issue_key = getattr(data, "dependency_issue", None)
             dep_component = getattr(data, "dependency_component", None)
+            package = getattr(data, "package", None)
 
             if not dep_issue_key or not dep_component or not state.target_branch:
                 logger.info("Missing dependency info or target branch — skipping buildroot check")
@@ -2230,8 +2642,116 @@ async def run_workflow(
                 ) from error
             fixed_in_build = dep_details.get("fields", {}).get(FIXED_IN_BUILD_CUSTOM_FIELD)
             if not fixed_in_build:
-                logger.warning(f"Dependency {dep_issue_key} has no Fixed in Build — skipping buildroot check")
-                return "consolidate_rebuild_siblings"
+                # A confirmed runtime-shared-library consumer does not depend
+                # on the dependency's fixed build: the fix reaches it whenever
+                # the dependency ships, so resolve immediately.
+                if (
+                    state.applicability_delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+                    and state.applicability_header_exposure is False
+                ):
+                    if getattr(data, "rebuild_requested", False):
+                        # A human asked for this rebuild — confirm before
+                        # converting their request into a terminal Won't Do.
+                        logger.info(
+                            f"{state.jira_issue}: rebuild was explicitly requested — asking for "
+                            "confirmation instead of resolving as not-directly-vulnerable"
+                        )
+                        _request_clarification(
+                            state,
+                            (
+                                f"The issue explicitly requests a rebuild of {package}, but the "
+                                f"applicability analysis found that {dep_component} is consumed "
+                                "as a runtime shared library only. The fix reaches "
+                                f"{package} at runtime when {dep_component} is updated, so a "
+                                "rebuild would not change the outcome of this issue. The "
+                                f"dependency's fixed build is still pending ({dep_issue_key})."
+                            ),
+                            (
+                                "Confirm whether the rebuild should still proceed (e.g. it is "
+                                "needed for other reasons), or resolve this issue as Won't Do / "
+                                "not a vulnerability of this package."
+                            ),
+                        )
+                        return comment_result()
+                    logger.info(
+                        f"{state.jira_issue}: {package} consumes {dep_component} as a runtime "
+                        "shared library — resolving as not-directly-vulnerable"
+                    )
+                    state.triage_result = OutputSchema(
+                        resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
+                        confidence=state.triage_result.confidence,
+                        data=NotDirectlyVulnerableData(
+                            package=getattr(data, "package", None),
+                            jira_issue=state.jira_issue,
+                            dependency_component=dep_component,
+                            cve_id=getattr(data, "cve_id", None),
+                            fix_version=getattr(data, "fix_version", None),
+                            dependency_issue=dep_issue_key,
+                            linked_sonames=list(state.applicability_linked_sonames),
+                            justification=(
+                                f"The vulnerable code is in {dep_component}, which "
+                                f"{getattr(data, 'package', None)} consumes as a dynamically "
+                                "linked shared library. Updating the dependency fixes this "
+                                "package at runtime; no rebuild is required."
+                            ),
+                            evidence=state.applicability_delivery_evidence,
+                        ),
+                    )
+                    return comment_result()
+                # A blocker that FINISHED without ever getting a Fixed in
+                # Build can never lift this wait: restoring the postponement
+                # would send this ticket around the loop forever (sweep
+                # re-triage → same rebuild → same postponement). Ask a human
+                # for a replacement fix instead. The flag tells the comment
+                # step this result was already checked, so model-direct
+                # postponements get the (Jira-fetching) check there while
+                # verifier-produced ones do not fetch twice.
+                state.dependency_drop_checked = True
+                finished_status = _blocker_finished_without_fix(dep_details)
+                if finished_status:
+                    logger.info(
+                        f"{state.jira_issue}: dependency {dep_issue_key} finished without a "
+                        "Fixed in Build — asking for a replacement instead of postponing"
+                    )
+                    _clarify_dropped_dependency_fix(
+                        state,
+                        package,
+                        dep_component,
+                        dep_issue_key,
+                        finished_status,
+                    )
+                    return comment_result()
+                # Otherwise the rebuild cannot pick up the fix yet: postpone
+                # (the pre-dynamic-analysis behavior) instead of queueing a
+                # rebuild against an unfixed buildroot.
+                logger.info(
+                    f"Dependency {dep_issue_key} has no Fixed in Build — postponing rebuild "
+                    "until the dependency ships"
+                )
+                state.triage_result = OutputSchema(
+                    resolution=Resolution.POSTPONED_DEPENDENCY,
+                    confidence=state.triage_result.confidence,
+                    data=PostponedData(
+                        # The dependency sweep recovers the selected target
+                        # branch from this summary ("to land in <branch>
+                        # buildroot"); without it, it falls back to CentOS
+                        # Stream and can wait on a buildroot the rebuild does
+                        # not need.
+                        summary=(
+                            f"Rebuild of {package} is waiting for {dep_component} "
+                            f"(tracked in {dep_issue_key}) to land in {state.target_branch} buildroot"
+                        ),
+                        pending_issues=[dep_issue_key],
+                        jira_issue=state.jira_issue,
+                        blocker_references=[dep_issue_key],
+                        package=package,
+                        fix_version=getattr(data, "fix_version", None),
+                        cve_id=getattr(data, "cve_id", None),
+                        dependency_issue=dep_issue_key,
+                        dependency_component=dep_component,
+                    ),
+                )
+                return comment_result()
 
             try:
                 fixed_dep_build = await resolve_brew_build(fixed_in_build)
@@ -2303,7 +2823,48 @@ async def run_workflow(
                 return comment_result()
             # fix_version is already normalized by run_triage_analysis (e.g. rhel-9.8 → rhel-9.8.z)
             fix_version = getattr(data, "fix_version", None) or ""
-            package = getattr(data, "package", None)
+
+            # The applicability agent's delivery verdict wins when available;
+            # header/ABI exposure forces the compiled-in path regardless of how
+            # the library is linked. Without a verdict the verifier computes the
+            # structural link mode itself from the spec and the selected
+            # consumer build's RPM Requires.
+            delivery = DeliveryMode.UNKNOWN
+            if state.applicability_delivery is not None:
+                delivery = state.applicability_delivery
+                if state.applicability_header_exposure:
+                    delivery = DeliveryMode.COMPILED_IN
+
+            if delivery == DeliveryMode.BUNDLED_PREBUILT:
+                # A re-shipped pre-built artifact is not refreshed by a rebuild
+                # against the system dependency: the shipped artifact itself
+                # must be updated, which a rebuild cannot do.
+                logger.info(
+                    f"{state.jira_issue}: {package} re-ships a pre-built {dep_component} "
+                    "artifact — requesting clarification instead of rebuilding"
+                )
+                _request_clarification(
+                    state,
+                    (
+                        f"The applicability analysis found that {package} re-ships a pre-built "
+                        f"{dep_component} artifact. A rebuild would not update the bundled "
+                        "artifact, so the rebuild resolution cannot fix the vulnerability."
+                    ),
+                    (
+                        "Please re-triage with the appropriate resolution: either a backport "
+                        "that updates the bundled artifact, or not-affected if the vulnerable "
+                        "code is not reachable in the shipped artifact."
+                    ),
+                )
+                return comment_result()
+            spec_path = _find_distgit_spec(state.applicability_local_clone, package)
+            if spec_path is None and package and dep_component:
+                # Non-CVE rebuild requests skip the applicability path, so
+                # there is no source clone to read the spec from. Clone just
+                # the dist-git branch so the deterministic link-mode
+                # classifier can check static/vendored markers; on any
+                # failure the rebuild proceeds unchanged.
+                spec_path = await _clone_spec_for_link_mode(state, package, gateway_tools)
 
             # Check if package was already built with the fixed dependency by inspecting installed_pkgs.log
             if package and fix_version:
@@ -2316,8 +2877,93 @@ async def run_workflow(
                             available_tools=tuple(gateway_tools),
                             jira_issue=state.jira_issue,
                             downstream_component=state.raw_downstream_component,
+                            delivery=delivery,
+                            applicability_header_exposure=state.applicability_header_exposure,
+                            dependency_component=dep_component,
+                            spec_path=spec_path,
                         )
                     )
+                    if outcome.verdict == VerificationVerdict.NOT_DIRECTLY_VULNERABLE:
+                        if getattr(data, "rebuild_requested", False):
+                            # A human asked for this rebuild — confirm before
+                            # converting their request into a terminal Won't Do.
+                            logger.info(
+                                f"{state.jira_issue}: rebuild of {package} was explicitly "
+                                "requested — asking for confirmation instead of resolving "
+                                "as not-directly-vulnerable"
+                            )
+                            _request_clarification(
+                                state,
+                                (
+                                    f"The issue explicitly requests a rebuild of {package}, but "
+                                    f"build verification found that {package} only links "
+                                    f"{dep_component} as a runtime shared library"
+                                    + (
+                                        f" ({', '.join(outcome.details.linked_sonames)})"
+                                        if outcome.details.linked_sonames
+                                        else ""
+                                    )
+                                    + f". Updating {dep_component} fixes {package} at runtime, "
+                                    "so a rebuild would not change the outcome of this issue."
+                                ),
+                                (
+                                    "Confirm whether the rebuild should still proceed (e.g. it is "
+                                    "needed for other reasons), or resolve this issue as Won't Do / "
+                                    "not a vulnerability of this package."
+                                ),
+                            )
+                            if outcome.report:
+                                # Jira rejects oversized comments: budget the
+                                # appended report against the complete comment.
+                                findings_data = state.triage_result.data
+                                base_length = len(state.triage_result.format_for_comment())
+                                remaining = _JIRA_COMMENT_MAX_CHARS - base_length - 2
+                                if remaining >= _JIRA_COMMENT_MIN_REPORT_CHARS:
+                                    findings_data.findings = (
+                                        (getattr(findings_data, "findings", "") or "")
+                                        + "\n\n"
+                                        + outcome.report.describe(max_chars=remaining)
+                                    )
+                            return comment_result()
+                        # The consumer only links the dependency's shared object:
+                        # the fix reaches it at runtime, so no rebuild is needed.
+                        logger.info(
+                            f"{package} only dynamically links {dep_component} "
+                            f"({fixed_in_build}) — resolving as NOT_DIRECTLY_VULNERABLE"
+                        )
+                        sonames_text = ", ".join(outcome.details.linked_sonames)
+                        state.triage_result = OutputSchema(
+                            resolution=Resolution.NOT_DIRECTLY_VULNERABLE,
+                            confidence=state.triage_result.confidence,
+                            data=NotDirectlyVulnerableData(
+                                package=package,
+                                jira_issue=state.jira_issue,
+                                dependency_component=dep_component,
+                                cve_id=getattr(data, "cve_id", None),
+                                fix_version=fix_version or None,
+                                dependency_issue=dep_issue_key,
+                                dependency_nevr=fixed_in_build,
+                                linked_sonames=list(outcome.details.linked_sonames),
+                                justification=(
+                                    f"The vulnerable code is in {dep_component}, which {package} "
+                                    f"consumes as a dynamically linked shared library"
+                                    + (f" ({sonames_text})" if sonames_text else "")
+                                    + f". Updating {dep_component} fixes {package} at runtime "
+                                    "through the shared object; no rebuild or change of the "
+                                    "package is required."
+                                ),
+                                evidence="; ".join(
+                                    bit
+                                    for bit in (
+                                        state.applicability_delivery_evidence,
+                                        outcome.report.describe() if outcome.report else None,
+                                    )
+                                    if bit
+                                )
+                                or None,
+                            ),
+                        )
+                        return comment_result()
                     already_fixed = outcome.verdict == VerificationVerdict.ALREADY_FIXED
                     needs_clarification = outcome.verdict == VerificationVerdict.CLARIFICATION
                     pkg_issue_key = outcome.selected_issue_key
@@ -2658,6 +3304,43 @@ async def run_workflow(
                                 ),
                             )
                             return comment_result()
+                        if reason == VerificationReason.HEADER_EXPOSURE_NOT_ASSESSED:
+                            # The spec's sonames show a runtime link, but no
+                            # source-level assessment ruled out header, inline
+                            # or ABI-bar exposure: hand the linkage evidence
+                            # to a human with the question they actually need
+                            # to answer, not the generic build-history one.
+                            sonames_text = ", ".join(outcome.details.linked_sonames)
+                            logger.info(
+                                f"{package} links {dep_component} dynamically "
+                                f"({sonames_text or 'unspecified sonames'}) but header/ABI "
+                                "exposure was not assessed; requesting clarification"
+                            )
+                            _request_clarification(
+                                state,
+                                (
+                                    f"The spec of {package} declares runtime Requires on "
+                                    f"{dep_component}'s shared libraries"
+                                    + (f" ({sonames_text})" if sonames_text else "")
+                                    + f", so the fix shipped in {dep_component} "
+                                    f"(Fixed in Build: {fixed_in_build}) would reach "
+                                    f"{package} at runtime without a rebuild. However, no "
+                                    "source-level analysis assessed whether the "
+                                    "vulnerability is also exposed through installed "
+                                    "headers or inline code used at build time, or "
+                                    "through an ABI/soname change in "
+                                    f"{dep_component}."
+                                ),
+                                (
+                                    f"Please check whether {package} uses the vulnerable "
+                                    f"code out of {dep_component}'s headers (directly, "
+                                    "inline, or through templates/macros), or depends "
+                                    "on the changed ABI. If it does not, resolve this "
+                                    f"issue as Won't Do / not a vulnerability of "
+                                    f"{package}. If it does, proceed with the rebuild."
+                                ),
+                            )
+                            return comment_result()
                         # Any other None result carries a reason we do not
                         # specifically handle. Never default to a rebuild
                         # verdict from an unhandled outcome.
@@ -2841,6 +3524,49 @@ async def run_workflow(
             return "comment_in_jira"
 
         async def comment_in_jira(state):
+            # A dropped dependency fix can never lift the wait it would be
+            # posted under: the sweep re-triages consumers whose blocker
+            # finished without a build, so publishing this postponement —
+            # including one emitted directly by the triage model, which
+            # bypasses the rebuild verifier — would loop the ticket through
+            # triage forever. Convert it to a replacement-fix question
+            # instead. The verifier already ran this check for its own
+            # results (dependency_drop_checked), so only model-direct
+            # postponements fetch the blocker here. A failed or
+            # non-conclusive check keeps the postponement as published.
+            if (
+                state.triage_result.resolution == Resolution.POSTPONED_DEPENDENCY
+                and not state.dependency_drop_checked
+            ):
+                postponement_data = state.triage_result.data
+                state.dependency_drop_checked = True
+                # The sweep resolves the blocker from the fields AS RENDERED
+                # and re-parsed (comma-split Blockers line tokens with the
+                # surrounding whitespace stripped; pending entries only when
+                # they survive the bullet regex). Resolve with the sweep's
+                # own function so padding, comma-glued or malformed entries
+                # cannot make this guard check a different tracker than the
+                # one the sweep will wait on — the optional, unpublished
+                # dependency_issue never participates.
+                dep_issue_key = resolved_blocker_key(
+                    getattr(postponement_data, "blocker_references", None),
+                    getattr(postponement_data, "pending_issues", None),
+                )
+                if dep_issue_key:
+                    finished_status = await _check_dropped_dependency_fix(dep_issue_key, gateway_tools)
+                    if finished_status:
+                        logger.info(
+                            f"{state.jira_issue}: dependency {dep_issue_key} finished "
+                            f"({finished_status}) without a Fixed in Build — asking for a "
+                            "replacement instead of publishing the postponement"
+                        )
+                        _clarify_dropped_dependency_fix(
+                            state,
+                            getattr(postponement_data, "package", None),
+                            getattr(postponement_data, "dependency_component", None),
+                            dep_issue_key,
+                            finished_status,
+                        )
             comment_text = state.triage_result.format_for_comment(
                 auto_chain=auto_chain,
                 triage_only=_defers_fix(state.triage_result.resolution, state.triage_only),

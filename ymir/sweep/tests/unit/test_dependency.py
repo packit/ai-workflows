@@ -85,7 +85,7 @@ def test_resolve_target_branch_returns_none_when_undetermined(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _make_blocker(fixed_in_build=None, components=None):
+def _make_blocker(fixed_in_build=None, components=None, status=IssueStatus.IN_PROGRESS):
     """Build a minimal Issue representing the blocker."""
     from ymir.common.models import Issue
 
@@ -94,7 +94,7 @@ def _make_blocker(fixed_in_build=None, components=None):
         url="https://jira.example.com/browse/RHEL-67890",
         summary="Blocker issue",
         components=components if components is not None else ["golang"],
-        status=IssueStatus.IN_PROGRESS,
+        status=status,
         labels=[],
         fix_versions=["rhel-9.7.z"],
         errata_link=None,
@@ -143,8 +143,190 @@ async def test_unblocked_when_build_in_buildroot(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_whitespace_only_blockers_fall_back_to_pending_issue(monkeypatch):
+    """A single whitespace-only blocker renders an empty Blockers field.
+
+    The field is followed by the postponement note on the next line; the
+    block regex must not cross the line break, or the sweep would reject
+    the note instead of checking the valid pending tracker.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9")
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+    monkeypatch.setattr(
+        "ymir.sweep.dependency.check_build_in_buildroot",
+        lambda *a, **kw: _async_true(),
+    )
+
+    issue = _make_issue_with_comment(blocker_ref=" ", pending=["RHEL-67890"])
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_unblocked_with_blank_first_blocker_entry(monkeypatch):
+    """A Blockers line starting with an empty entry still resolves a key.
+
+    ``*Blockers*: ,RHEL-67890`` parses to a blank first entry (the line is
+    comma-split with blanks preserved). The blank was treated as absent by
+    the pre-resolver fallback, so the next entry — not an error, and not
+    the pending issue — must decide, or the ticket stays postponed even
+    after the fix ships.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9")
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+    monkeypatch.setattr(
+        "ymir.sweep.dependency.check_build_in_buildroot",
+        lambda *a, **kw: _async_true(),
+    )
+
+    issue = _make_issue_with_comment(blocker_ref=",RHEL-67890", pending=["RHEL-123"])
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_all_blank_blockers_fall_back_to_pending_issue(monkeypatch):
+    """Blockers with nothing but blanks resolve like a missing line.
+
+    A ``*Blockers*: ,`` line parses to blank entries only; the sweep must
+    then check the first valid pending key, as it did before the shared
+    resolver — not error out and strand the postponed ticket.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9")
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+    monkeypatch.setattr(
+        "ymir.sweep.dependency.check_build_in_buildroot",
+        lambda *a, **kw: _async_true(),
+    )
+
+    issue = _make_issue_with_comment(blocker_ref=",", pending=["RHEL-67890"])
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
+async def test_dep_component_preferred_from_summary(monkeypatch):
+    """The component triage selected drives the buildroot check.
+
+    The blocker's first Jira component is a project-management label: it can
+    name something other than the package the rebuild depends on ("Security
+    Response"), so the sweep must prefer the component recorded in the
+    postponement summary over guessing from the blocker's components.
+    """
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9", components=["Security Response"])
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+
+    captured = {}
+
+    async def _check_build(branch, dep_component, nevr, **kw):
+        captured["branch"] = branch
+        captured["dep_component"] = dep_component
+        return True
+
+    monkeypatch.setattr("ymir.sweep.dependency.check_build_in_buildroot", _check_build)
+
+    issue = _make_issue_with_comment(
+        summary="Rebuild of pkg is waiting for golang (tracked in RHEL-67890) to land in c9s buildroot",
+    )
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    # The summary's component and branch, not the blocker's Jira components.
+    assert captured["dep_component"] == "golang"
+    assert captured["branch"] == "c9s"
+
+
+@pytest.mark.asyncio
+async def test_dep_component_falls_back_to_blocker_components(monkeypatch):
+    """Older summaries without the component keep using the blocker's first."""
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9", components=["golang"])
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+    monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
+
+    captured = {}
+
+    async def _check_build(branch, dep_component, nevr, **kw):
+        captured["dep_component"] = dep_component
+        return True
+
+    monkeypatch.setattr("ymir.sweep.dependency.check_build_in_buildroot", _check_build)
+
+    # No parenthesised reference after the component: written before the
+    # summary format carried it.
+    issue = _make_issue_with_comment(
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+    )
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert captured["dep_component"] == "golang"
+
+
+@pytest.mark.asyncio
+async def test_error_when_component_nowhere_to_be_found(monkeypatch):
+    """Neither summary nor blocker components → error, not a wrong check."""
+    blocker = _make_blocker(fixed_in_build="golang-1.21.0-1.el9", components=[])
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+
+    issue = _make_issue_with_comment(
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+    )
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "error"
+    assert "Cannot determine the dependency component" in result.detail
+
+
+@pytest.mark.asyncio
 async def test_still_blocked_when_no_fixed_in_build(monkeypatch):
     blocker = _make_blocker(fixed_in_build=None)
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+
+    issue = _make_issue_with_comment()
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "still_blocked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", [IssueStatus.CLOSED, IssueStatus.DONE])
+async def test_finished_blocker_without_fix_unblocks_for_retriage(monkeypatch, terminal_status):
+    """A blocker finished without a fix hands the ticket back, not stuck forever.
+
+    A dropped dependency fix (rejected, won't do, obsolete) never produces a
+    Fixed in Build, and RHEL trackers finish in either Done or Closed — both
+    are terminal, so waiting can no longer be lifted by the dependency: re-
+    triage for a human decision instead of sweeping it every cycle.
+    """
+    blocker = _make_blocker(fixed_in_build=None, status=terminal_status)
+    monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
+
+    issue = _make_issue_with_comment()
+    result = await DependencySweep().is_unblocked(issue, _parse_comment(issue))
+
+    assert result.action == "unblocked"
+    assert "was closed without a fix" in result.detail
+    assert terminal_status.value in result.detail
+    assert "RHEL-67890" in result.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "open_status", [IssueStatus.NEW, IssueStatus.IN_PROGRESS, IssueStatus.RELEASE_PENDING]
+)
+async def test_unfinished_blocker_without_fix_stays_blocked(monkeypatch, open_status):
+    """Only the terminal statuses end the wait; work in progress still waits."""
+    blocker = _make_blocker(fixed_in_build=None, status=open_status)
     monkeypatch.setattr("ymir.sweep.dependency.get_issue", lambda key, full=False: blocker)
 
     issue = _make_issue_with_comment()

@@ -77,6 +77,7 @@ flowchart TD
 | `ymir_triaged_deferred_rebase` | Triage resolves as rebase while the package sets `auto_processing.mode: triage_only` | On retry (all labels cleared) | Terminal; no fix task queued. Add `ymir_todo` to run the full pipeline. |
 | `ymir_triaged_deferred_rebuild` | Triage resolves as rebuild while the package sets `auto_processing.mode: triage_only` | On retry (all labels cleared) | Terminal; no fix task queued. Add `ymir_todo` to run the full pipeline. |
 | `ymir_triaged_not_affected` | Triage resolves as not-affected | On retry (all labels cleared) | Terminal; also enqueues reproducer under AUTO_CHAIN |
+| `ymir_triaged_not_directly_vulnerable` | Triage resolves as not-directly-vulnerable (vulnerable code is in a dynamically linked dependency; fix ships with the dependency) | On retry (all labels cleared) | Terminal; no rebuild queued, no reproducer enqueued |
 | `ymir_triaged` | Triage resolves as open-ended-analysis | On retry (all labels cleared) | Terminal state |
 | `ymir_rebased` | Rebase success | On retry (all labels cleared) | `ymir_merged` |
 | `ymir_backported` | Backport success | On retry (all labels cleared) | `ymir_merged` |

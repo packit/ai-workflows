@@ -691,6 +691,18 @@ class TestTriageTemplate:
         assert "Exception: a dependency issue" not in result
         assert 'fixVersion in ("<fixVersion>", "<fixVersion>.z")' in result
 
+    def test_renders_dependency_delivery_taxonomy(self):
+        result = render_template("triage/prompt.j2", TriageInputSchema(issue="RHEL-12345"))
+        # collapse line wrapping so assertions are independent of where the
+        # template breaks lines
+        flattened = " ".join(result.split())
+        assert "Statically linked / vendored / compiled from source into the package" in flattened
+        assert "Dynamically linked against a system shared library provided by the dependency" in flattened
+        assert "not-directly-vulnerable" in flattened
+        assert 'Do NOT use "postponed_dependency" for a dynamic dependency' in flattened
+        assert "changes the soname/ABI, the consumer still needs a rebuild" in flattened
+        assert "statically linked, vendored, compiled-in, or exposed" in flattened
+
 
 # Lightweight stand-in models to avoid importing modules with heavy deps (nitrate)
 

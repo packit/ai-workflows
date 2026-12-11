@@ -155,6 +155,13 @@ Note: Use this when you find a relevant upstream fix in an unmerged GitLab merge
 Note: When the Jira issue covers multiple CVEs, include ALL CVE IDs in `cve_id`, e.g.:
 `"cve_id": "CVE-1234-98765 CVE-1234-98766"`
 
+Internal resolutions you must never emit directly:
+`already-fixed` and `not-directly-vulnerable` are set by the workflow after
+verifying build or linkage evidence. For a dependency fix that only dynamically
+links the vulnerable library, return `rebuild` with `dependency_issue` and
+`dependency_component` — the workflow verifies the linkage and may resolve the
+issue as not-directly-vulnerable itself.
+
 Not-affected resolution (CVE does not apply):
 ```json
 {

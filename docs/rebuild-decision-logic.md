@@ -85,12 +85,42 @@ timeout failures are transient and retry.
 Build order alone never proves that the fixed dependency was available in the
 buildroot.
 
+## Dependency Delivery Mode
+
+Before the buildroot comparison runs, Ymir determines HOW the consumer package
+receives the vulnerable code from the dependency:
+
+| Delivery | Meaning | Verdict |
+|----------|---------|---------|
+| `runtime_shared_library` | The consumer dynamically links a shared object provided by the dependency; the vulnerable code is in the shared object, not in installed headers/inline code. | `not_directly_vulnerable` (no rebuild) |
+| `compiled_in` | Static link, vendored/compiled source, or header/inline/ABI exposure. | existing `already_fixed`/`rebuild_needed`/`clarification` flow |
+| `unknown` | Cannot determine. | fall back to the deterministic classifier; still unknown → existing flow |
+
+Two layers produce the delivery mode:
+
+1. The CVE applicability agent classifies it from the prepared source tree
+   (`delivery`, `header_or_abi_exposure`). `header_or_abi_exposure=True` always
+   forces the compiled-in path.
+2. When no applicability verdict exists, the deterministic classifier
+   (`ymir/common/link_mode.py`) cross-checks the spec (via `specfile`) and Brew
+   RPM metadata: a `Requires` soname of the consumer that matches a `Provides`
+   soname of the fixed dependency establishes `runtime_shared_library`.
+   Bundled/vendored markers are checked before soname matching so a vendored
+   source tarball is never misclassified as dynamic.
+
+`installed_pkgs.log` is buildroot evidence: it proves which packages were
+present at build time, not how the consumer links them at runtime. For a
+dynamic consumer it is deliberately bypassed — the fix ships with the
+dependency's rebuilt shared object, so the consumer needs no rebuild of its
+own.
+
 ## Result Contract
 
 `verify_package_built_with_fixed_dependency()` returns an immutable
 `VerificationOutcome` containing:
 
-- `verdict`: `already_fixed`, `rebuild_needed`, or `clarification`
+- `verdict`: `already_fixed`, `rebuild_needed`, `not_directly_vulnerable`, or
+  `clarification`
 - selected Jira reference and authoritative Brew build
 - required dependency build
 - dependency NEVR actually observed in build logs, when available

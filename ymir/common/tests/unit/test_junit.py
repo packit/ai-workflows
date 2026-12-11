@@ -58,3 +58,18 @@ def test_stream_parser_does_not_cut_long_messages():
 def test_parse_junit_text_raises_on_a_file_cut_short():
     with pytest.raises(ParseError):
         parse_junit_text(_RESULTS[: _RESULTS.index('<testcase name="/b">') + 30])
+
+
+def test_parser_keeps_classname_and_bounds_retained_testcases():
+    cases = "".join(
+        f'<testcase classname="C{i % 2}" name="t"><failure message="{"m" * 50}"/></testcase>'
+        for i in range(6)
+    )
+    parser = JunitStreamParser(offset=1, limit=2, max_message_chars=10)
+    parser.feed(f'<testsuites><testsuite name="/p">{cases}</testsuite></testsuites>')
+
+    [suite] = parser.close()
+
+    assert [(c.classname, c.message) for c in suite.testcases] == [("C1", "m" * 10), ("C0", "m" * 10)]
+    assert suite.counts == {"failed": 6}
+    assert parser.matching == 6

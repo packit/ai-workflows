@@ -78,6 +78,11 @@ def test_results_urls_only_accepts_the_testing_farm_host():
         "https://artifacts.osci.redhat.com/testing-farm/abc/results.xml",
     ]
     assert results_urls("https://example.com/testing-farm/abc") is None
+    # Legacy plaintext links are upgraded
+    assert results_urls("http://artifacts.osci.redhat.com/testing-farm/abc") == [
+        "https://artifacts.osci.redhat.com/testing-farm/abc/results-junit.xml",
+        "https://artifacts.osci.redhat.com/testing-farm/abc/results.xml",
+    ]
 
 
 class _Body:
@@ -92,7 +97,7 @@ class _Body:
 @pytest.mark.asyncio
 async def test_cache_downloads_the_full_file_once_and_reuses_it(tmp_path):
     calls = []
-    response = flexmock(status=200, content=_Body(_RESULTS.encode()))
+    response = flexmock(status=200, content_length=None, content=_Body(_RESULTS.encode()))
 
     @asynccontextmanager
     async def fake_get(session, url, **kwargs):
@@ -134,7 +139,7 @@ async def test_cache_removes_partial_download_when_transfer_times_out(tmp_path):
             yield b"<testsuites>"
             raise TimeoutError("stalled")
 
-    response = flexmock(status=200, content=_Stalled())
+    response = flexmock(status=200, content_length=None, content=_Stalled())
 
     @asynccontextmanager
     async def fake_get(session, url, **kwargs):
@@ -174,7 +179,7 @@ async def test_concurrent_requests_for_one_file_download_it_once(tmp_path):
             await asyncio.sleep(0.01)
             yield _RESULTS.encode()
 
-    response = flexmock(status=200, content=_Slow())
+    response = flexmock(status=200, content_length=None, content=_Slow())
 
     @asynccontextmanager
     async def fake_get(session, url, **kwargs):
@@ -194,17 +199,124 @@ async def test_concurrent_requests_for_one_file_download_it_once(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_search_tool_works_without_a_cache_by_keeping_its_own_scratch_directory(tmp_path):
-    """Registered on the gateway, the tool has no run cache: it keeps a scratch directory of its own."""
-    tool = SearchTestingFarmResultsTool()
-    cache = tool._results_cache
-    path = _write(tmp_path)
+async def test_search_tool_without_a_cache_downloads_into_a_scratch_directory_removed_afterwards(monkeypatch):
+    """Registered on the gateway, the tool has no run cache: each request gets a scratch directory."""
+    scratch_dirs = []
 
-    async def file_for(session, artifact_url):
+    async def file_for(self, session, artifact_url):
+        scratch_dirs.append(self._directory)
+        path = self._directory / "r.xml"
+        path.write_text(_RESULTS)
         return path
 
-    flexmock(cache).should_receive("file_for").replace_with(file_for)
+    monkeypatch.setattr(ResultsFileCache, "file_for", file_for)
 
-    result = await tool.run(input={"artifact_url": ARTIFACT_URL, "needle": "CVE-2025-1234"})
+    result = await SearchTestingFarmResultsTool().run(
+        input={"artifact_url": ARTIFACT_URL, "needle": "CVE-2025-1234"}
+    )
 
     assert result.result["matching_testcases"] == 1
+    assert len(scratch_dirs) == 1 and not scratch_dirs[0].exists()
+
+
+def _fake_get_of(bodies, calls):
+    @asynccontextmanager
+    async def fake_get(session, url, **kwargs):
+        calls.append((url, kwargs))
+        status, body = bodies.get(url, (404, b""))
+        yield flexmock(status=status, content_length=None, content=_Body(body))
+
+    return fake_get
+
+
+@pytest.mark.asyncio
+async def test_cache_falls_back_to_the_next_candidate_when_the_first_is_malformed(tmp_path):
+    calls = []
+    bodies = {
+        f"{ARTIFACT_URL}/results-junit.xml": (200, b"<html><body>not junit</body></html>"),
+        f"{ARTIFACT_URL}/results.xml": (200, _RESULTS.encode()),
+    }
+    flexmock(tfr).should_receive("aiohttp_get_with_retries").replace_with(_fake_get_of(bodies, calls))
+
+    path = await ResultsFileCache(tmp_path).file_for(flexmock(), ARTIFACT_URL)
+
+    assert path.read_text() == _RESULTS
+    assert [url for url, _ in calls] == [f"{ARTIFACT_URL}/results-junit.xml", f"{ARTIFACT_URL}/results.xml"]
+    assert [f.name for f in tmp_path.iterdir()] == [path.name]
+
+
+@pytest.mark.asyncio
+async def test_cache_discards_truncated_xml(tmp_path):
+    bodies = {f"{ARTIFACT_URL}/results-junit.xml": (200, b"<testsuites><testsuite name='a'>")}
+    flexmock(tfr).should_receive("aiohttp_get_with_retries").replace_with(_fake_get_of(bodies, []))
+
+    assert await ResultsFileCache(tmp_path).file_for(flexmock(), ARTIFACT_URL) is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_cache_never_follows_redirects_and_only_uses_https(tmp_path):
+    calls = []
+    flexmock(tfr).should_receive("aiohttp_get_with_retries").replace_with(
+        _fake_get_of({f"{ARTIFACT_URL}/results-junit.xml": (302, b"")}, calls)
+    )
+
+    await ResultsFileCache(tmp_path).file_for(flexmock(), ARTIFACT_URL.replace("https", "http"))
+
+    assert calls and all(url.startswith("https://") for url, _ in calls)
+    assert all(kwargs == {"allow_redirects": False} for _, kwargs in calls)
+
+
+@pytest.mark.asyncio
+async def test_artifact_get_rejects_plaintext_and_foreign_hosts():
+    for url in ("http://artifacts.osci.redhat.com/x.xml", "https://example.com/x.xml"):
+        with pytest.raises(Exception, match=r"x\.xml"):
+            async with tfr.artifact_get(flexmock(), url):
+                pass
+
+
+@pytest.mark.asyncio
+async def test_cache_rejects_a_download_over_the_file_limit_and_removes_the_partial_file(tmp_path):
+    bodies = {f"{ARTIFACT_URL}/results-junit.xml": (200, _RESULTS.encode())}
+    flexmock(tfr).should_receive("aiohttp_get_with_retries").replace_with(_fake_get_of(bodies, []))
+
+    cache = ResultsFileCache(tmp_path, max_file_bytes=50)
+
+    assert await cache.file_for(flexmock(), ARTIFACT_URL) is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_cache_total_budget_counts_files_already_cached(tmp_path):
+    (tmp_path / "other.xml").write_bytes(b"x" * 1000)
+    bodies = {f"{ARTIFACT_URL}/results-junit.xml": (200, _RESULTS.encode())}
+    flexmock(tfr).should_receive("aiohttp_get_with_retries").replace_with(_fake_get_of(bodies, []))
+
+    cache = ResultsFileCache(tmp_path, max_file_bytes=10**6, max_total_bytes=1000 + len(_RESULTS) - 1)
+
+    assert await cache.file_for(flexmock(), ARTIFACT_URL) is None
+    assert [f.name for f in tmp_path.iterdir()] == ["other.xml"]
+
+
+@pytest.mark.asyncio
+async def test_cache_removes_partial_download_when_cancelled(tmp_path):
+    import asyncio
+
+    class _Hanging:
+        async def iter_chunked(self, n):
+            yield b"<testsuites>"
+            await asyncio.sleep(60)
+
+    @asynccontextmanager
+    async def fake_get(session, url, **kwargs):
+        yield flexmock(status=200, content_length=None, content=_Hanging())
+
+    flexmock(tfr).should_receive("aiohttp_get_with_retries").replace_with(fake_get)
+
+    task = asyncio.ensure_future(ResultsFileCache(tmp_path).file_for(flexmock(), ARTIFACT_URL))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert list(tmp_path.iterdir()) == []

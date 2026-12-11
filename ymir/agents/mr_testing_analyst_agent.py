@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import hashlib
+import html
 import json
 import logging
 import os
@@ -40,15 +41,13 @@ from ymir.agents.utils import (
 from ymir.common.base_utils import fix_await, install_shutdown_handler, redis_client, run_task_loop
 from ymir.common.constants import YMIR_USER_AGENT, RedisQueues
 from ymir.common.cve import extract_cve_ids
-from ymir.common.http_utils import aiohttp_get_with_retries
-from ymir.common.junit import parse_junit_file, parse_junit_text
+from ymir.common.junit import JunitStreamParser, JunitSuite, parse_junit_file, parse_junit_text
 from ymir.common.logging_setup import configure_logging, get_trajectory_writeable
 from ymir.common.models import ErrorData, ErrorListEntry, Task
-from ymir.common.utils import init_sentry
+from ymir.common.utils import extract_text_from_adf, init_sentry
+from ymir.common.utils import run_tool as run_local_tool
 from ymir.tools.unprivileged.greenwave import FetchTestingFarmResultsTool
 from ymir.tools.unprivileged.mr_testing import (
-    ExtractTfRequestFromJobTraceTool,
-    FoldMrCommentBodyTool,
     FormatMrTestingCommentTool,
     ParseMrTestResultsTool,
     ParseNewaMrCommentTool,
@@ -57,13 +56,16 @@ from ymir.tools.unprivileged.mr_testing import (
     count_testsuite_results,
     enrich_anewa_table_body,
     fold_comment_body,
+    is_newa_source_note,
 )
 from ymir.tools.unprivileged.testing_farm_results import (
     RESULTS_FILE_TIMEOUT,
     ResultsFileCache,
     SearchTestingFarmResultsTool,
+    artifact_get,
+    is_artifact_url,
 )
-from ymir.tools.unprivileged.text import SearchTextTool, ViewTool
+from ymir.tools.unprivileged.text import RunFileRegistry, SearchRunFileTool, ViewRunFileTool
 
 logger = logging.getLogger(__file__)
 redis_logger = logging.getLogger("agent.redis")
@@ -83,17 +85,16 @@ JIRA_KEY_RE = re.compile(r"RHEL-\d+", re.IGNORECASE)
 # MR-related gateway tool used in this agent, which all take merge_request_url.
 _MR_URL_RE = re.compile(r"gitlab\.com/([^/]+(?:/[^/]+){1,3})/-/merge_requests/(\d+)")
 
-# The ReasoningAgent only ever reads data and builds comment content with
-# these -- it never calls a tool that writes to GitLab/Jira itself. All
-# posting (comments, labels, Jira comments, discussion resolution) happens
-# deterministically in act_on_result() below, driven by the structured
-# content/decisions this agent returns in MrTestingAnalystResult. This keeps
-# dry_run/poc/no_jira_comments out of the agent's prompt entirely -- those
-# are posting-time concerns Python handles, not analysis-time ones.
+# The ReasoningAgent only ever reads data with these -- it never calls a tool
+# that writes to GitLab/Jira itself, and it never writes comment text. It
+# returns typed analysis facts (MrTestingAnalystResult); act_on_result()
+# validates them against this run's data and renders every comment in Python
+# with the formatter, then posts. This keeps dry_run/poc/no_jira_comments out
+# of the agent's prompt entirely -- those are posting-time concerns Python
+# handles, not analysis-time ones.
 # Only the tools the prompt tells the model to use. Everything else the workflow needs is fetched by Python
 # in its own steps, so the model does not see those tool schemas.
 _GATEWAY_TOOL_NAMES = [
-    "format_mr_testing_comment",
     # Read-only history lookup for failure analysis (earlier analyses of this component)
     "search_gitlab_project_mrs",
     "get_merge_request_discussions",
@@ -128,15 +129,18 @@ async def _existing_comment_bodies(mr_url: str, mr_tools: list) -> list[str]:
 
 
 def _local_mr_tools() -> list:
-    """The pure parsing and formatting tools, instantiated in-process."""
+    """The pure parsing tools, instantiated in-process."""
     return [
         ParseMrTestResultsTool(),
         ParseNewaMrCommentTool(),
         ParseOsciResultsCommentTool(),
-        ExtractTfRequestFromJobTraceTool(),
-        FormatMrTestingCommentTool(),
-        FoldMrCommentBodyTool(),
     ]
+
+
+async def _format(**kwargs: Any) -> str:
+    """Render one comment with the formatter tool, in-process. Only Python calls this: the model never
+    formats or supplies comment text."""
+    return await run_local_tool(FormatMrTestingCommentTool(), **kwargs)
 
 
 class MrTestingTaskData(BaseModel):
@@ -150,22 +154,27 @@ class JiraIssueContext(BaseModel):
     issue_key: str
     cve_id: str | None = None
     test_coverage: list[str] = Field(default_factory=list)
+    # Bounded excerpts of the issue's comments that mention testing (untrusted text), and whether the
+    # comments could be read at all: without them, coverage can only be "unknown", never "untested".
+    test_evidence_comments: list[str] = Field(default_factory=list)
+    comments_available: bool = False
 
 
 class InputSchema(BaseModel):
     mr_url: str = Field(description="URL of the GitLab merge request to analyze")
     mr_description: str = Field(description="Description of the merge request")
     linked_issues: list[JiraIssueContext] = Field(
-        description="Jira issues resolved by this MR, with CVE id and Test Coverage already gathered"
+        description="Jira issues resolved by this MR, with CVE id, Test Coverage and test-related comment "
+        "excerpts already gathered"
     )
     gating: bool = Field(
         default=False,
         description=(
             "Gating mode: source results from the MR's latest OSCI bot pipeline comment (the "
-            "required gating pipeline every MR runs) instead of an anewa/NEWA comment. Produces a "
-            "briefer results comment, and this agent should propose resolving OSCI bot's own "
-            "results discussion thread (via resolve_osci_discussion below) only when a failure is "
-            "judged to be bad infrastructure or a broken test, not a real regression."
+            "required gating pipeline every MR runs) instead of an anewa/NEWA comment. This agent "
+            "may propose resolving OSCI bot's own results discussion thread (via "
+            "resolve_osci_discussion below) only when a failure is judged to be bad infrastructure "
+            "or a broken test, not a real regression."
         ),
     )
     parsed_results_json: str = Field(
@@ -173,46 +182,91 @@ class InputSchema(BaseModel):
     )
 
 
-class MrCommentToPost(BaseModel):
-    kind: Literal["new", "update", "blocking"] = Field(
+ArchOutcome = Literal["pass", "fail", "error", "not_run"]
+
+
+class IssueAnalysis(BaseModel):
+    jira_key: str = Field(description="Key of one of LINKED_JIRA_ISSUES")
+    coverage: Literal["tested", "untested", "unknown", "regression_only"] = Field(
         description=(
-            "'new': post a plain new comment. "
-            "'update': replace anewa's own completed comment in place -- used only to fold the "
-            "Testing Farm Results summary into it. Python picks that comment; you do not give an id. "
-            "'blocking': this needs explicit human sign-off (Untested Issues / Test Failure "
-            "Analysis) -- posted as an unresolved discussion thread, or a plain comment in poc "
-            "mode; which one is Python's decision, not yours."
+            "'tested': a test for this issue's fix was identified in this run's results. "
+            "'untested': the results and the issue's Jira comments were checked and no test exists. "
+            "'unknown': the evidence needed to decide is not available (for example the Jira comments "
+            "could not be read, or results are missing). "
+            "'regression_only': the issue's Test Coverage contains RegressionOnly."
         )
     )
-    body: str = Field(
-        description="Fully formatted comment markdown, built via format_mr_testing_comment -- "
-        "never hand-composed. For kind='update', just the formatted testing_farm_markdown/"
-        "gating_results_markdown output -- Python folds it into anewa's note"
+    reason: str = Field(
+        default="",
+        description="One plain-text sentence: what evidence was found, or what is missing. No markdown.",
+    )
+    plan_name: str | None = Field(
+        default=None, description="tested only: tmt plan (gating: job name) that ran the test"
+    )
+    test_path: str | None = Field(default=None, description="tested only: path of the test, e.g. /Security/x")
+    fixed_results: dict[str, ArchOutcome] = Field(
+        default_factory=dict,
+        description="tested only: architecture (gating: job name) -> outcome of this issue's test on the "
+        "fixed build. Use 'not_run' when the test did not run there.",
+    )
+    unfixed_results: dict[str, ArchOutcome] = Field(
+        default_factory=dict,
+        description="tested only: architecture -> recorded outcome on the unfixed build "
+        "(unfixed_results_by_arch); 'not_run' when there is no recorded result",
+    )
+    journal_urls: dict[str, str] = Field(
+        default_factory=dict,
+        description="tested only: architecture -> Testing Farm artifacts URL of the test's log",
     )
 
 
-class JiraCommentToPost(BaseModel):
-    jira_key: str = Field(description="Jira issue key this comment is posted to")
-    body: str = Field(description="Fully formatted comment markdown, built via format_mr_testing_comment")
+class FailureAnalysis(BaseModel):
+    test_name: str
+    architectures: list[str] = Field(default_factory=list)
+    result: Literal["FAILED", "ERROR"]
+    phase: str = ""
+    what_happened: str = ""
+    key_error: str = Field(default="", description="A few lines of the key error output, verbatim")
+    likely_cause: str = ""
+    assessment: Literal["Real failure", "Infrastructure issue", "Flaky test", "Test bug"]
+    history: str = Field(default="", description="One or two lines of history from earlier analyses, if any")
+    journal_urls: dict[str, str] = Field(
+        default_factory=dict, description="architecture -> Testing Farm artifacts URL of the test's log"
+    )
 
 
 class MrTestingAnalystResult(BaseModel):
     analyzed: bool = Field(
-        description="Whether this MR had anewa/NEWA/OSCI results ready to analyze (false if "
-        "testing hasn't finished yet, or no results were found at all)"
+        description="Whether this run's results were analyzed. Nothing is posted, labeled or resolved "
+        "unless this is true."
     )
-    summary: str = Field(description="Concise description of the analysis and what is being posted")
-    mr_comments: list[MrCommentToPost] = Field(
-        default_factory=list, description="MR comments to post, in the order they should be posted"
+    summary: str = Field(description="Concise description of the analysis")
+    issues: list[IssueAnalysis] = Field(
+        default_factory=list, description="Exactly one entry per linked Jira issue"
     )
-    jira_comments: list[JiraCommentToPost] = Field(
-        default_factory=list, description="One consolidated summary comment per linked Jira issue"
+    failures: list[FailureAnalysis] = Field(
+        default_factory=list, description="One entry per failed or errored test"
     )
     resolve_osci_discussion: bool = Field(
         default=False,
         description="Gating mode only: true if every failed/errored gating job's assessment is "
-        "exactly 'Infrastructure issue' or 'Test bug' per Step 5/8 of the prompt.",
+        "exactly 'Infrastructure issue' or 'Test bug' per Step 5 of the prompt.",
     )
+
+
+class RenderedMrComment(BaseModel):
+    """A GitLab comment Python rendered from the validated analysis."""
+
+    kind: Literal["new", "update", "blocking"]
+    body: str
+    # kind="update" only: the standalone comment, with the detailed per-plan tables, posted instead when
+    # anewa's note can not be edited in place (it belongs to another account)
+    standalone_body: str | None = None
+
+
+class RenderedJiraComment(BaseModel):
+    jira_key: str
+    body: str
 
 
 def render_prompt(input: InputSchema) -> str:
@@ -220,13 +274,16 @@ def render_prompt(input: InputSchema) -> str:
 
 
 def create_mr_testing_analyst_agent(
-    mr_tools: list, gating: bool = False, results_cache: ResultsFileCache | None = None
+    mr_tools: list,
+    gating: bool = False,
+    results_cache: ResultsFileCache | None = None,
+    run_files: RunFileRegistry | None = None,
 ) -> ReasoningAgent:
-    # Gating mode reads the test logs Python already downloaded locally (see
-    # fetch_test_logs), so it gets file viewing tools instead of a URL fetcher.
-    # Non-gating mode fetches and searches full results files through the per-run cache.
+    # Gating mode reads the test logs Python already downloaded (see fetch_test_logs), by file ID only:
+    # the readers can open nothing but the files this run registered. Non-gating mode fetches and
+    # searches full results files through the per-run cache.
     log_tools = (
-        [ViewTool(), SearchTextTool()]
+        [ViewRunFileTool(registry=run_files), SearchRunFileTool(registry=run_files)]
         if gating
         else [
             FetchTestingFarmResultsTool(results_cache=results_cache),
@@ -236,8 +293,8 @@ def create_mr_testing_analyst_agent(
     return ReasoningAgent(
         name="MrTestingAnalyst",
         description=(
-            "Agent that processes Testing Farm results posted as MR comments and builds formatted "
-            "test result, CVE verification, and Jira summary comment content for deterministic posting"
+            "Agent that analyzes Testing Farm results posted as MR comments and returns typed test "
+            "coverage and failure facts, from which Python renders and posts the comments"
         ),
         llm=get_chat_model(),
         unconstrained=is_reasoning_enabled(),
@@ -269,7 +326,7 @@ class MrTestingAnalystWorkflowState(BaseModel):
     poc: bool = False
     no_jira_comments: bool = False
     gating: bool = False
-    test_logs_dir: str | None = None
+    run_dir: str | None = None
 
     mr_description: str | None = Field(default=None)
     linked_issue_keys: list[str] = Field(default_factory=list)
@@ -279,23 +336,35 @@ class MrTestingAnalystWorkflowState(BaseModel):
     mr_comments: list[dict[str, Any]] = Field(default_factory=list, exclude=True)
 
     parsed_results: dict[str, Any] = Field(default_factory=dict)
+    # Which results comment this run analyzes, decided in parse_mr_results: "anewa", "newa" or "gating"
+    results_source: str | None = None
+    # Whether those results are final. Separate from pass/fail: unfinished results end the run before
+    # analysis, with nothing posted.
+    results_ready: bool = False
     note_id: Any = None
     note_body: str | None = Field(default=None, exclude=True)
     osci_pipeline_id: str | None = None
+    # Per architecture, per plan testcase counts, kept for the standalone results comment
+    counts_by_arch: dict[str, dict[str, dict[str, int]]] = Field(default_factory=dict)
+    unfixed_counts_by_arch: dict[str, dict[str, dict[str, int]]] = Field(default_factory=dict)
 
     result: MrTestingAnalystResult | None = Field(default=None)
 
 
-def _extract_linked_issues(mr_description: str, commit_messages: list[str] | None = None) -> list[str]:
-    """Extract Jira keys from ``Resolves: RHEL-XXXXX`` lines in the commit
-    messages and in the MR description. Ymir's own MRs carry these only in
-    commit messages (the description's length limit can truncate them), but
-    MRs opened by hand may carry them in the description instead."""
+def _resolves_keys(texts: list[str]) -> list[str]:
     keys: set[str] = set()
-    for text in [mr_description or "", *(commit_messages or [])]:
-        for remainder in RESOLVES_LINE_RE.findall(text):
+    for text in texts:
+        for remainder in RESOLVES_LINE_RE.findall(text or ""):
             keys.update(key.upper() for key in JIRA_KEY_RE.findall(remainder))
     return sorted(keys)
+
+
+def _extract_linked_issues(mr_description: str, commit_messages: list[str] | None = None) -> list[str]:
+    """Extract Jira keys from ``Resolves: RHEL-XXXXX`` lines. The commit footers
+    are authoritative: Ymir's own MRs carry the keys only there, and after a
+    respin the description can still list an older issue. The description is
+    read only when no commit names any issue (MRs opened by hand)."""
+    return _resolves_keys(commit_messages or []) or _resolves_keys([mr_description or ""])
 
 
 def _parse_mr_url(mr_url: str) -> tuple[str, int]:
@@ -325,7 +394,7 @@ def _comments_contain_expected_marker(comments: list[dict[str, Any]], gating: bo
     the fetch_gitlab_mr_notes fallback at all. See fetch_test_results."""
     if gating:
         return any("<!--RESULTS_COMMENT-->" in _comment_text(c) for c in comments)
-    return any("**ANEWA:**" in _comment_text(c) or re.search(r"\bNEWA\b", _comment_text(c)) for c in comments)
+    return any("**ANEWA:**" in _comment_text(c) or is_newa_source_note(_comment_text(c)) for c in comments)
 
 
 async def _fetch_mr_notes_fallback(mr_url: str, mr_tools: list) -> list[dict[str, Any]]:
@@ -399,27 +468,65 @@ async def _find_osci_discussion_to_resolve(
     return candidates[-1].get("discussion_id")
 
 
-# Testing Farm artifacts only ever live on this host. Log links come from the
+# Testing Farm artifacts only ever live on the artifacts host, over HTTPS. Log links come from the
 # (untrusted) results.xml, so anything pointing elsewhere is never fetched.
-TEST_ARTIFACTS_HOST = "artifacts.osci.redhat.com"
 TEST_LOG_MAX_BYTES = 10 * 1024 * 1024
 TEST_LOG_MAX_PER_JOB = 50
 TEST_LOG_CONCURRENCY = 8
+# A gating job's own directory under the run directory is named from its numeric GitLab job ID only;
+# the job's display name never becomes a path component.
+_JOB_DIR_PREFIX = "job-"
+# Job statuses (GitLab's, as OSCI bot's RESULTS_DATA reports them) of a job that has not finished yet
+_UNFINISHED_JOB_STATUSES = frozenset(
+    {
+        "created",
+        "pending",
+        "running",
+        "preparing",
+        "scheduled",
+        "waiting_for_resource",
+        "waiting_for_callback",
+    }
+)
+
+
+def _artifact_url(url: Any) -> str | None:
+    """url on the Testing Farm artifacts host, as HTTPS (old links use plaintext HTTP, which the host also
+    serves over HTTPS), or None for anything else."""
+    if not isinstance(url, str):
+        return None
+    parsed = urlparse(url.strip())
+    if parsed.scheme == "http":
+        parsed = parsed._replace(scheme="https")
+    normalized = parsed.geturl()
+    return normalized if is_artifact_url(normalized) else None
 
 
 def _is_test_artifacts_url(url: str) -> bool:
-    parsed = urlparse(url)
-    return parsed.netloc == TEST_ARTIFACTS_HOST and parsed.scheme in ("http", "https")
+    return _artifact_url(url) is not None
+
+
+def _inside(path: Path, root: Path) -> Path:
+    """path, after checking it stays inside root once resolved. Every write of the run goes through this."""
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ValueError(f"{path} is outside the run directory {root}")
+    return resolved
 
 
 async def _download_bytes(
     session: aiohttp.ClientSession, url: str, max_bytes: int | None = TEST_LOG_MAX_BYTES
 ) -> bytes | None:
-    """GET url and return its body (capped at max_bytes, None for no cap), or None on any failure."""
+    """GET url and return its body (capped at max_bytes, None for no cap), or None on any failure.
+    Only HTTPS artifact URLs are fetched, and redirects are not followed (see artifact_get)."""
+    artifact_url = _artifact_url(url)
+    if artifact_url is None:
+        logger.warning("Not fetching %s: not a Testing Farm artifacts URL", url)
+        return None
     try:
-        async with aiohttp_get_with_retries(session, url) as response:
+        async with artifact_get(session, artifact_url) as response:
             if response.status != 200:
-                logger.warning("Got HTTP %d for %s", response.status, url)
+                logger.warning("Got HTTP %d for %s", response.status, artifact_url)
                 return None
             # StreamReader.read(n) returns only the first buffered chunk, so read chunks up to the cap.
             body = bytearray()
@@ -429,7 +536,7 @@ async def _download_bytes(
                     break
             return bytes(body[:max_bytes])
     except (aiohttp.ClientError, TimeoutError) as e:
-        logger.warning("Failed to download %s: %s", url, e)
+        logger.warning("Failed to download %s: %s", artifact_url, e)
         return None
 
 
@@ -472,14 +579,7 @@ async def _download_results_xml(session: aiohttp.ClientSession, artifacts_url: s
     return None
 
 
-def _failed_test_log_urls(results_xml: str) -> list[tuple[str, str]]:
-    """(testcase name, log URL) for every log of each failed or errored testcase in a JUnit results file."""
-    try:
-        suites = parse_junit_text(results_xml)
-    except ParseError as e:
-        logger.warning("Failed to parse results.xml: %s", e)
-        return []
-
+def _failed_log_urls_of(suites: list[JunitSuite]) -> list[tuple[str, str]]:
     return [
         (case.name, href)
         for suite in suites
@@ -489,10 +589,33 @@ def _failed_test_log_urls(results_xml: str) -> list[tuple[str, str]]:
     ]
 
 
+def _failed_test_log_urls(results_xml: str) -> list[tuple[str, str]]:
+    """(testcase name, log URL) for every log of each failed or errored testcase in a JUnit results file."""
+    try:
+        suites = parse_junit_text(results_xml)
+    except ParseError as e:
+        logger.warning("Failed to parse results.xml: %s", e)
+        return []
+    return _failed_log_urls_of(suites)
+
+
+_COUNT_LABELS = (("failed", "fail"), ("error", "error"), ("passed", "pass"), ("skipped", "skip"))
+
+
+def _count_label(counts: dict[str, int]) -> str | None:
+    """Label such as ``1 fail, 4 pass`` for per-status testcase counts, or None when there are none."""
+    parts = [f"{counts[status]} {label}" for status, label in _COUNT_LABELS if counts.get(status)]
+    return ", ".join(parts) or None
+
+
 async def _download_test_logs(
-    session: aiohttp.ClientSession, log_pairs: list[tuple[str, str]], logs_dir: Path
+    session: aiohttp.ClientSession,
+    log_pairs: list[tuple[str, str]],
+    logs_dir: Path,
+    run_files: RunFileRegistry,
 ) -> list[dict[str, str]]:
-    """Save each (testcase name, log URL) pair under logs_dir. Returns {test, path} for every log saved."""
+    """Save each (testcase name, log URL) pair under logs_dir and register it with the run's file registry.
+    Returns {test, file_id} for every log saved."""
     logs_dir.mkdir(parents=True, exist_ok=True)
     semaphore = asyncio.Semaphore(TEST_LOG_CONCURRENCY)
 
@@ -501,64 +624,580 @@ async def _download_test_logs(
             body = await _download_bytes(session, url)
         if body is None:
             return None
-        # The index keeps names unique even when two testcases link logs with the same basename.
-        basename = re.sub(r"[^A-Za-z0-9._-]", "_", Path(urlparse(url).path).name) or "log"
-        path = logs_dir / f"{index:03d}-{basename}"
+        # The generated name never takes anything from the URL, so it can not escape logs_dir or collide.
+        path = _inside(logs_dir / f"log-{index:03d}.txt", run_files.root)
         path.write_bytes(body)
-        return {"test": test_name, "path": str(path)}
+        return {"test": test_name, "file_id": run_files.register(path)}
 
     saved = await asyncio.gather(*(save(i, name, url) for i, (name, url) in enumerate(log_pairs)))
     return [entry for entry in saved if entry is not None]
+
+
+def _job_id(value: Any) -> int | None:
+    """A gating job's numeric GitLab job ID, or None if it is not one."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isdigit():
+        return int(value) or None
+    return None
+
+
+def _authoritative_job_id(job: dict[str, Any], pipeline_id: str | None) -> int | None:
+    """The job's ID, only if it belongs to the pipeline the results comment reports on: a job record naming
+    another pipeline, or a job URL naming another job, is not used. get_pipeline_job_trace checks the job
+    against the MR's own pipelines on the GitLab side as well."""
+    job_id = _job_id(job.get("id"))
+    if job_id is None:
+        return None
+    job_pipeline = job.get("pipeline_id")
+    if pipeline_id and job_pipeline is not None and str(job_pipeline) != str(pipeline_id):
+        return None
+    url_match = re.search(r"/-/jobs/(\d+)", str(job.get("url") or ""))
+    if url_match and int(url_match.group(1)) != job_id:
+        return None
+    return job_id
 
 
 async def _fetch_gating_job_test_files(
     session: aiohttp.ClientSession,
     mr_tools: list,
     mr_url: str,
-    job_name: str,
-    job_id: Any,
-    logs_root: Path,
+    job_id: int | None,
+    run_files: RunFileRegistry,
+    results_cache: ResultsFileCache,
 ) -> dict[str, Any]:
-    """Find one gating test job's Testing Farm run from its CI trace, then download its results.xml and the
-    logs of every failed or errored testcase into logs_root/<job>/. Only the local paths are returned, so the
-    trace and log text never enter the agent's context."""
-    empty: dict[str, Any] = {"artifacts_url": None, "results_xml": None, "logs": [], "logs_skipped": 0}
+    """Find one gating test job's Testing Farm run, then get its results file (through the run's results
+    cache) and download the logs of every failed or errored testcase into <run dir>/job-<id>/. Every file
+    is registered with run_files; only file IDs and counts are returned, so the log text never enters the
+    agent's context unless the agent reads a registered file."""
+    empty: dict[str, Any] = {
+        "artifacts_url": None,
+        "results_file_id": None,
+        "result_summary": None,
+        "logs": [],
+        "logs_skipped": 0,
+    }
     if job_id is None:
         return empty
 
-    trace = await run_tool(
+    # The privileged tool checks the job belongs to the MR's pipelines and returns only the Testing Farm
+    # request it printed, never the raw trace.
+    extracted = await run_tool(
         "get_pipeline_job_trace",
         available_tools=mr_tools,
         merge_request_url=mr_url,
         job_id=str(job_id),
     )
-    extracted = await run_tool(
-        "extract_tf_request_from_job_trace",
-        available_tools=mr_tools,
-        trace=trace,
-    )
-    artifacts_url = extracted.get("artifacts_url")
-    if not artifacts_url or not _is_test_artifacts_url(artifacts_url):
+    if isinstance(extracted, str):
+        extracted = json.loads(extracted)
+    artifacts_url = _artifact_url((extracted or {}).get("artifacts_url"))
+    if artifacts_url is None:
         return empty
 
-    job_dir = logs_root / re.sub(r"[^A-Za-z0-9._-]", "_", job_name)
-    job_dir.mkdir(parents=True, exist_ok=True)
     result: dict[str, Any] = {**empty, "artifacts_url": artifacts_url}
-
-    results_xml = await _download_results_xml(session, artifacts_url)
-    if results_xml is None:
-        logger.warning("No results.xml found for %s at %s", job_name, artifacts_url)
+    results_path = await results_cache.file_for(session, artifacts_url)
+    if results_path is None:
+        logger.warning("No usable results file for job %s at %s", job_id, artifacts_url)
         return result
-    results_path = job_dir / "results.xml"
-    results_path.write_text(results_xml, encoding="utf-8")
-    result["results_xml"] = str(results_path)
+    try:
+        # Only failed and errored testcases are kept (without their messages); counts cover every testcase
+        parser = JunitStreamParser(statuses=frozenset({"failed", "error"}), max_message_chars=0)
+        with results_path.open("rb") as file:
+            for chunk in iter(lambda: file.read(64 * 1024), b""):
+                parser.feed(chunk)
+        suites = parser.close()
+    except ParseError as e:
+        logger.warning("Could not parse the results file of job %s: %s", job_id, e)
+        return result
 
-    log_pairs = [pair for pair in _failed_test_log_urls(results_xml) if _is_test_artifacts_url(pair[1])]
-    result["logs"] = await _download_test_logs(session, log_pairs[:TEST_LOG_MAX_PER_JOB], job_dir / "logs")
+    totals: dict[str, int] = {}
+    for suite in suites:
+        for status, count in suite.counts.items():
+            totals[status] = totals.get(status, 0) + count
+    result["result_summary"] = _count_label(totals)
+    result["results_file_id"] = run_files.register(results_path)
+
+    job_dir = _inside(run_files.root / f"{_JOB_DIR_PREFIX}{job_id}", run_files.root)
+    log_pairs = [pair for pair in _failed_log_urls_of(suites) if _is_test_artifacts_url(pair[1])]
+    result["logs"] = await _download_test_logs(
+        session, log_pairs[:TEST_LOG_MAX_PER_JOB], job_dir / "logs", run_files
+    )
     result["logs_skipped"] = max(0, len(log_pairs) - TEST_LOG_MAX_PER_JOB)
     if result["logs_skipped"]:
-        logger.warning("Skipped %d failed-test logs for %s (per-job cap)", result["logs_skipped"], job_name)
+        logger.warning("Skipped %d failed-test logs for job %s (per-job cap)", result["logs_skipped"], job_id)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Jira test evidence: bounded comment excerpts for the linked issues
+# ---------------------------------------------------------------------------
+
+JIRA_EVIDENCE_MAX_COMMENTS = 5
+JIRA_EVIDENCE_MAX_CHARS = 1500
+_TEST_EVIDENCE_RE = re.compile(
+    r"\b(tests?|tested|testing|tmt|testcase|reproduc\w*|verif\w*|unfixed|fixed build|plans?/)", re.IGNORECASE
+)
+
+
+def _jira_test_evidence(fields: dict[str, Any]) -> tuple[list[str], bool]:
+    """(excerpts, available): the newest comments of an issue that mention testing, each cut to a bound,
+    and whether the issue's comments were readable at all. This agent's own summaries are left out."""
+    comment_field = fields.get("comment")
+    comments = comment_field.get("comments") if isinstance(comment_field, dict) else None
+    if not isinstance(comments, list):
+        return [], False
+    excerpts: list[str] = []
+    for comment in reversed(comments):
+        if not isinstance(comment, dict):
+            continue
+        text = extract_text_from_adf(comment.get("body")).strip()
+        if not text or text.startswith("## Testing Results") or not _TEST_EVIDENCE_RE.search(text):
+            continue
+        excerpts.append(text[:JIRA_EVIDENCE_MAX_CHARS])
+        if len(excerpts) == JIRA_EVIDENCE_MAX_COMMENTS:
+            break
+    return excerpts, True
+
+
+# ---------------------------------------------------------------------------
+# Rendering: validated analysis facts -> comment bodies, in Python only
+# ---------------------------------------------------------------------------
+
+_TEXT_LIMIT = 500
+_LONG_TEXT_LIMIT = 2000
+_KEY_ERROR_MAX_LINES = 40
+_MAX_FAILURES = 50
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+# Markdown/Jira characters that could build links, tables, emphasis or user mentions out of model text
+_MARKUP_CHARS_RE = re.compile(r"([\\`*_\[\]|~#])")
+# Plan names, test paths and job names as they appear in tmt/OSCI; anything else is not used
+_SAFE_NAME_RE = re.compile(r"^/?[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*$")
+_OUTCOME_STATUS = {"pass": "✅ pass", "fail": "❌ fail (failed)", "error": "❌ fail (error)"}
+_RESOLVABLE_ASSESSMENTS = frozenset({"Infrastructure issue", "Test bug"})
+
+
+def _safe_text(value: Any, limit: int = _TEXT_LIMIT, single_line: bool = True) -> str:
+    """Untrusted text, bounded and escaped so it renders as plain text in GitLab and Jira: no HTML, links,
+    table cells, emphasis or @mentions."""
+    text = _CONTROL_CHARS_RE.sub("", str(value or ""))
+    text = " ".join(text.split()) if single_line else text.strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    text = _MARKUP_CHARS_RE.sub(r"\\\1", html.escape(text, quote=False))
+    return text.replace("@", "@\u200b")
+
+
+def _safe_code(value: Any) -> str:
+    """Untrusted text for a fenced code block: bounded, and unable to close the fence."""
+    lines = _CONTROL_CHARS_RE.sub("", str(value or "")).strip().splitlines()[:_KEY_ERROR_MAX_LINES]
+    text = "\n".join(line[:_TEXT_LIMIT] for line in lines)[:_LONG_TEXT_LIMIT]
+    return re.sub(r"`{3,}", lambda m: "'" * len(m.group(0)), text)
+
+
+def _safe_name(value: Any) -> str | None:
+    text = str(value or "").strip()
+    return text if len(text) <= 200 and _SAFE_NAME_RE.match(text) and ".." not in text else None
+
+
+def _status_passed(status: Any) -> bool:
+    s = str(status or "")
+    if "❌" in s or ":x:" in s or "⚠️" in s or ":warning:" in s:
+        return False
+    return "✅" in s or "pass" in s.lower()
+
+
+def _anewa_all_passed(results_by_arch: dict[str, dict[str, Any]]) -> bool | None:
+    """Whether every plan on every architecture passed; None without any results."""
+    statuses = [
+        status
+        for arch_data in results_by_arch.values()
+        for status in ((arch_data.get("plans") or {}).values() or [arch_data.get("overall_status")])
+    ]
+    return all(_status_passed(s) for s in statuses) if statuses else None
+
+
+def _ordered_plans(results_by_arch: dict[str, dict[str, Any]]) -> list[str]:
+    return list(
+        dict.fromkeys(plan for data in results_by_arch.values() for plan in (data.get("plans") or {}))
+    )
+
+
+def _with_plan_counts(
+    results_by_arch: dict[str, dict[str, Any]], counts_by_arch: dict[str, dict[str, dict[str, int]]]
+) -> dict[str, dict[str, Any]]:
+    """A copy of results_by_arch with each plan's testcase counts appended to its status, the same counts
+    that would otherwise be added to anewa's own table."""
+    labels = {"fail": "failed", "error": "error", "pass": "passed", "skip": "skipped"}
+    counted = {}
+    for arch, data in results_by_arch.items():
+        plans = dict(data.get("plans") or {})
+        for plan, status in plans.items():
+            counts = (counts_by_arch.get(arch) or {}).get(plan)
+            label = _count_label({labels.get(k, k): v for k, v in counts.items()}) if counts else None
+            if label:
+                plans[plan] = f"{status} ({label})"
+        counted[arch] = {**data, "plans": plans}
+    return counted
+
+
+def _component_from_mr_url(mr_url: str) -> str:
+    match = _MR_URL_RE.search(mr_url)
+    component = match.group(1).rsplit("/", 1)[-1] if match else ""
+    return component if _safe_name(component) else "unknown"
+
+
+def _summary_line(markdown: str, after: str) -> str:
+    """The first non-empty line after the heading `after` in a rendered comment."""
+    lines = markdown.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() == after:
+            return next((rest for rest in lines[index + 1 :] if rest.strip()), "")
+    return ""
+
+
+def _validated_issues(
+    result: MrTestingAnalystResult,
+    linked_issues: list[JiraIssueContext],
+    fixed_archs: list[str],
+    unfixed_archs: list[str],
+) -> list[IssueAnalysis]:
+    """One analysis per linked issue, checked against this run: only linked keys, known architectures/jobs,
+    usable test names and artifacts links count. Anything the facts do not support becomes "unknown"."""
+    by_key: dict[str, IssueAnalysis] = {}
+    for issue in result.issues:
+        by_key.setdefault(issue.jira_key.upper(), issue)
+    validated = []
+    for ctx in linked_issues:
+        issue = by_key.get(ctx.issue_key)
+        if issue is None:
+            validated.append(
+                IssueAnalysis(
+                    jira_key=ctx.issue_key,
+                    coverage="unknown",
+                    reason="The analysis did not assess this issue.",
+                )
+            )
+            continue
+        coverage, reason = issue.coverage, issue.reason
+        update: dict[str, Any] = {"jira_key": ctx.issue_key}
+        if coverage == "regression_only" and not any(
+            "regressiononly" in value.replace(" ", "").lower() for value in ctx.test_coverage
+        ):
+            coverage = "untested"
+        if coverage == "tested":
+            plan_name, test_path = _safe_name(issue.plan_name), _safe_name(issue.test_path)
+            fixed = {arch: issue.fixed_results[arch] for arch in fixed_archs if arch in issue.fixed_results}
+            unfixed = {
+                arch: issue.unfixed_results[arch] for arch in unfixed_archs if arch in issue.unfixed_results
+            }
+            if not (plan_name and test_path and any(o != "not_run" for o in fixed.values())):
+                coverage, reason = (
+                    "unknown",
+                    "No recorded result of an identified test was given for this issue.",
+                )
+            else:
+                update.update(
+                    plan_name=plan_name,
+                    test_path=test_path,
+                    fixed_results=fixed,
+                    unfixed_results=unfixed,
+                    journal_urls={
+                        arch: url
+                        for arch, raw in issue.journal_urls.items()
+                        if arch in fixed and (url := _artifact_url(raw))
+                    },
+                )
+        if coverage == "untested" and not ctx.comments_available:
+            # Without the Jira comments, "no test" can not be told apart from "test named only in Jira"
+            coverage = "unknown"
+            reason = f"The issue's Jira comments could not be read. {reason}".strip()
+        if coverage != "tested":
+            update.update(
+                plan_name=None, test_path=None, fixed_results={}, unfixed_results={}, journal_urls={}
+            )
+        update.update(coverage=coverage, reason=reason)
+        validated.append(issue.model_copy(update=update))
+    return validated
+
+
+def _status_map(outcomes: dict[str, str], status_key: str) -> dict[str, dict[str, str]]:
+    """Formatter-shaped results for one test: a missing key means the test did not run there."""
+    return {
+        arch: ({status_key: _OUTCOME_STATUS[o]} if o in _OUTCOME_STATUS else {})
+        for arch, o in outcomes.items()
+    }
+
+
+def _failure_dicts(failures: list[FailureAnalysis], archs: list[str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "test_name": _safe_text(f.test_name, 200),
+            "architectures": [a for a in f.architectures if a in archs],
+            "result": f.result,
+            "phase": _safe_text(f.phase, 100),
+            "what_happened": _safe_text(f.what_happened, _LONG_TEXT_LIMIT, single_line=False),
+            "key_error": _safe_code(f.key_error),
+            "likely_cause": _safe_text(f.likely_cause, _LONG_TEXT_LIMIT, single_line=False),
+            "assessment": f.assessment,
+            "history": _safe_text(f.history, _TEXT_LIMIT, single_line=False),
+            "journal_urls": {
+                a: url for a, raw in f.journal_urls.items() if a in archs and (url := _artifact_url(raw))
+            },
+        }
+        for f in failures[:_MAX_FAILURES]
+    ]
+
+
+def _all_passed(state: "MrTestingAnalystWorkflowState") -> bool | None:
+    if state.results_source == "anewa":
+        return _anewa_all_passed(state.parsed_results.get("results_by_arch") or {})
+    return state.parsed_results.get("all_passed")
+
+
+def _may_resolve_osci_discussion(
+    state: "MrTestingAnalystWorkflowState", result: MrTestingAnalystResult
+) -> bool:
+    """Python's own check of the model's resolve_osci_discussion: only in gating mode, only for a failed
+    pipeline, and only when every failure was assessed as an infrastructure issue or a test bug."""
+    return (
+        state.results_source == "gating"
+        and result.resolve_osci_discussion
+        and _all_passed(state) is False
+        and bool(result.failures)
+        and all(f.assessment in _RESOLVABLE_ASSESSMENTS for f in result.failures)
+    )
+
+
+async def _render_comments(
+    state: "MrTestingAnalystWorkflowState", result: MrTestingAnalystResult
+) -> tuple[list[RenderedMrComment], list[RenderedJiraComment]]:
+    """Render every comment of this run from the parsed results and the validated analysis. All text comes
+    from the formatter or from fixed strings here; model-supplied fields are escaped and bounded."""
+    parsed = state.parsed_results
+    source = state.results_source
+    all_passed = _all_passed(state)
+    contexts = {ctx.issue_key: ctx for ctx in state.linked_issues}
+    mr_comments: list[RenderedMrComment] = []
+    report_portal_url = parsed.get("report_portal_url") if source != "gating" else None
+
+    if source == "newa":
+        newa_args = {
+            "all_passed": all_passed,
+            "report_portal_url": parsed.get("report_portal_url"),
+            "jenkins_url": parsed.get("jenkins_url"),
+        }
+        mr_comments.append(
+            RenderedMrComment(kind="new", body=await _format(action="newa_results_markdown", **newa_args))
+        )
+        jira_markdown = await _format(action="newa_results_markdown", target="jira", **newa_args)
+        test_section = _summary_line(jira_markdown, "## Testing Results (NEWA)")
+        newa_coverage = await _format(
+            action="jira_issue_coverage",
+            test_found=False,
+            reason="Tested via NEWA; this agent cannot yet verify per-issue test coverage from a NEWA-only "
+            "run -- see the Report Portal link on the merge request.",
+        )
+        jira_comments = [
+            RenderedJiraComment(
+                jira_key=ctx.issue_key,
+                body=await _format(
+                    action="jira_summary_comment",
+                    jira_key=ctx.issue_key,
+                    mr_url=state.mr_url,
+                    test_section=test_section,
+                    issue_coverage=newa_coverage,
+                    report_portal_url=report_portal_url,
+                ),
+            )
+            for ctx in state.linked_issues
+        ]
+        return mr_comments, jira_comments
+
+    if source == "gating":
+        test_jobs = parsed.get("test_jobs") or {}
+        fixed_archs, unfixed_archs = sorted(test_jobs), []
+    else:
+        results_by_arch = parsed.get("results_by_arch") or {}
+        unfixed_by_arch = parsed.get("unfixed_results_by_arch") or {}
+        fixed_archs, unfixed_archs = list(results_by_arch), list(unfixed_by_arch)
+
+    issues = _validated_issues(result, state.linked_issues, fixed_archs, unfixed_archs)
+
+    def coverage_row(issue: IssueAnalysis, test_status: str) -> dict[str, Any]:
+        ctx = contexts[issue.jira_key]
+        return {
+            "jira_key": issue.jira_key,
+            "cve_id": ctx.cve_id,
+            "test_coverage": _safe_text(", ".join(ctx.test_coverage), 200),
+            "reason": _safe_text(issue.reason),
+            "test_status": test_status,
+        }
+
+    untested = [coverage_row(i, "⚠️ NO TEST FOUND") for i in issues if i.coverage == "untested"]
+    unknown = [coverage_row(i, "❓ COVERAGE UNKNOWN") for i in issues if i.coverage == "unknown"]
+
+    # Testing Farm / gating results comment, and its Jira-safe one-line summary
+    if source == "gating":
+        gating_args = {
+            "pipeline_id": parsed.get("pipeline_id"),
+            "pipeline_url": parsed.get("pipeline_url"),
+            "all_passed": all_passed,
+            "test_jobs": {
+                name: {
+                    "status": job.get("status"),
+                    "artifacts_url": job.get("artifacts_url"),
+                    "result_summary": job.get("result_summary"),
+                }
+                for name, job in test_jobs.items()
+            },
+        }
+        body = await _format(action="gating_results_markdown", **gating_args)
+        banner = parsed.get("banner_all_passed")
+        if banner is not None and all_passed is not None and banner != all_passed:
+            body += (
+                "\n**Note:** OSCI bot's own banner on its results comment is stale; the per-job results "
+                "above are authoritative.\n"
+            )
+        mr_comments.append(RenderedMrComment(kind="new", body=body))
+        jira_markdown = await _format(action="gating_results_markdown", target="jira", **gating_args)
+    else:
+        tf_args: dict[str, Any] = {
+            "all_passed": all_passed,
+            "architectures": fixed_archs,
+            "results_by_arch": results_by_arch,
+            "plans": _ordered_plans(results_by_arch),
+            "untested_issues": untested + unknown,
+        }
+        if unfixed_by_arch:
+            tf_args.update(
+                unfixed_architectures=unfixed_archs,
+                unfixed_results_by_arch=unfixed_by_arch,
+                unfixed_plans=_ordered_plans(unfixed_by_arch),
+            )
+        # The standalone comment carries the per-plan counts in its own tables
+        standalone_args = {
+            **tf_args,
+            "results_by_arch": _with_plan_counts(results_by_arch, state.counts_by_arch),
+        }
+        if unfixed_by_arch:
+            standalone_args["unfixed_results_by_arch"] = _with_plan_counts(
+                unfixed_by_arch, state.unfixed_counts_by_arch
+            )
+        standalone = await _format(action="testing_farm_markdown", **standalone_args)
+        if state.note_id is not None and state.note_body:
+            folded = await _format(action="testing_farm_markdown", include_results_table=False, **tf_args)
+            mr_comments.append(RenderedMrComment(kind="update", body=folded, standalone_body=standalone))
+        else:
+            mr_comments.append(RenderedMrComment(kind="new", body=standalone))
+        jira_markdown = await _format(
+            action="testing_farm_markdown", target="jira", include_results_table=False, **tf_args
+        )
+    test_section = _summary_line(jira_markdown, "### Summary")
+
+    # One verification comment per issue with an identified test
+    component = _component_from_mr_url(state.mr_url)
+    coverage_blocks: dict[str, str] = {}
+    for issue in issues:
+        ctx = contexts[issue.jira_key]
+        if issue.coverage == "tested":
+            status_key = f"cve_{ctx.cve_id or issue.jira_key}_status"
+            archs = list(issue.fixed_results)
+            fixed_map = _status_map(issue.fixed_results, status_key)
+            unfixed_map = _status_map(issue.unfixed_results, status_key) if issue.unfixed_results else None
+            if unfixed_map is not None:
+                unfixed_map = {arch: unfixed_map.get(arch, {}) for arch in archs}
+            mr_comments.append(
+                RenderedMrComment(
+                    kind="new",
+                    body=await _format(
+                        action="cve_verification_markdown",
+                        cve_id=ctx.cve_id,
+                        jira_key=issue.jira_key,
+                        architectures=archs,
+                        results_by_arch=fixed_map,
+                        component=component,
+                        plan_name=issue.plan_name,
+                        test_path=issue.test_path,
+                        nvr=parsed.get("nvr"),
+                        journal_urls=issue.journal_urls or None,
+                        unfixed_results_by_arch=unfixed_map,
+                    ),
+                )
+            )
+            coverage_blocks[issue.jira_key] = await _format(
+                action="jira_issue_coverage",
+                test_found=True,
+                jira_key=issue.jira_key,
+                cve_id=ctx.cve_id,
+                architectures=archs,
+                results_by_arch=fixed_map,
+                unfixed_results_by_arch=unfixed_map,
+            )
+        elif issue.coverage == "untested":
+            coverage_blocks[issue.jira_key] = await _format(
+                action="jira_issue_coverage", test_found=False, reason=_safe_text(issue.reason)
+            )
+        elif issue.coverage == "regression_only":
+            coverage_blocks[issue.jira_key] = (
+                "This issue's Test Coverage is `RegressionOnly`: no dedicated test is expected, and the "
+                "regression test results above apply."
+            )
+        else:
+            coverage_blocks[issue.jira_key] = (
+                f"❓ **Test coverage for this issue could not be determined.** {_safe_text(issue.reason)}"
+            )
+
+    # Blocking threads that need human sign-off
+    if untested:
+        mr_comments.append(
+            RenderedMrComment(
+                kind="blocking",
+                body=await _format(action="untested_issues_markdown", untested_issues=untested),
+            )
+        )
+    if all_passed is False and result.failures:
+        mr_comments.append(
+            RenderedMrComment(
+                kind="blocking",
+                body=await _format(
+                    action="test_failures_markdown", failures=_failure_dicts(result.failures, fixed_archs)
+                ),
+            )
+        )
+
+    jira_comments = [
+        RenderedJiraComment(
+            jira_key=ctx.issue_key,
+            body=await _format(
+                action="jira_summary_comment",
+                jira_key=ctx.issue_key,
+                mr_url=state.mr_url,
+                test_section=test_section,
+                issue_coverage=coverage_blocks[ctx.issue_key],
+                report_portal_url=report_portal_url,
+            ),
+        )
+        for ctx in state.linked_issues
+    ]
+    return mr_comments, jira_comments
+
+
+def _gating_not_ready_reason(parsed: dict[str, Any]) -> str | None:
+    """Why a gating results comment can not be analyzed yet, or None when its jobs have all finished."""
+    if not parsed.get("found"):
+        return "No OSCI bot results comment was found on this MR."
+    unfinished = sorted(
+        name
+        for name, job in (parsed.get("jobs") or {}).items()
+        if str(job.get("status") or "").strip().lower() in _UNFINISHED_JOB_STATUSES
+    )
+    if unfinished:
+        return f"The gating pipeline is still running ({', '.join(unfinished)} not finished)."
+    if parsed.get("all_passed") is None:
+        return "The OSCI bot results comment has no finished check, build or test job results."
+    return None
 
 
 async def _mark_mr_analyzed(mr_url: str, mr_tools: list, dry_run: bool) -> None:
@@ -711,7 +1350,11 @@ async def run_mr_testing_analyst(
             parse itself via tool calls -- a paraphrase/truncation by the model
             while copying anewa's note_body for the later fold step
             (act_on_result) would otherwise corrupt or permanently lose anewa's
-            original comment."""
+            original comment.
+
+            Also decides readiness, separately from pass/fail: results that are
+            absent or not finished end the run here, before any analysis, with
+            nothing posted or labeled."""
             if state.gating:
                 parsed = await run_tool(
                     "parse_osci_results_comment",
@@ -719,34 +1362,54 @@ async def run_mr_testing_analyst(
                     comments=state.mr_comments,
                 )
                 state.parsed_results = parsed
+                state.results_source = "gating"
                 state.osci_pipeline_id = parsed.get("pipeline_id")
-                return "fetch_test_logs"
-
-            parsed = await run_tool(
-                "parse_mr_test_results",
-                available_tools=mr_tools,
-                comments=state.mr_comments,
-            )
-            if parsed.get("note_id") is not None or parsed.get("results_by_arch"):
-                state.parsed_results = {k: v for k, v in parsed.items() if k != "note_body"}
-                state.note_id = parsed.get("note_id")
-                state.note_body = parsed.get("note_body")
+                not_ready = _gating_not_ready_reason(parsed)
             else:
-                # No anewa comment (or anewa hasn't finished yet) -- fall back
-                # to NEWA's own, much sparser comment. NEWA's comment is never
-                # folded into, so note_id/note_body stay unset.
-                state.parsed_results = await run_tool(
-                    "parse_newa_mr_comment",
+                parsed = await run_tool(
+                    "parse_mr_test_results",
                     available_tools=mr_tools,
                     comments=state.mr_comments,
                 )
+                if parsed.get("note_id") is not None or parsed.get("results_by_arch"):
+                    state.parsed_results = {k: v for k, v in parsed.items() if k != "note_body"}
+                    state.results_source = "anewa"
+                    state.note_id = parsed.get("note_id")
+                    state.note_body = parsed.get("note_body")
+                    not_ready = (
+                        None
+                        if parsed.get("results_by_arch")
+                        else "anewa's completed comment has no results table to analyze."
+                    )
+                else:
+                    # No anewa comment (or anewa hasn't finished yet) -- fall back
+                    # to NEWA's own, much sparser comment. NEWA's comment is never
+                    # folded into, so note_id/note_body stay unset.
+                    state.parsed_results = await run_tool(
+                        "parse_newa_mr_comment",
+                        available_tools=mr_tools,
+                        comments=state.mr_comments,
+                    )
+                    state.results_source = "newa"
+                    if not state.parsed_results.get("found"):
+                        not_ready = "No anewa or NEWA results found on this MR."
+                    elif not state.parsed_results.get("completed"):
+                        not_ready = "NEWA testing has started but not finished yet."
+                    else:
+                        not_ready = None
 
-            return "enrich_anewa_counts"
+            if not_ready is not None:
+                logger.info("Results for %s are not ready, nothing to analyze: %s", state.mr_url, not_ready)
+                state.result = MrTestingAnalystResult(analyzed=False, summary=not_ready)
+                return Workflow.END
+            state.results_ready = True
+            return "fetch_test_logs" if state.gating else "enrich_anewa_counts"
 
         async def enrich_anewa_counts(state: MrTestingAnalystWorkflowState):
             """Non-gating only: add each plan's pass/fail counts (from its architecture's results.xml)
             to anewa's own table in note_body, before act_on_result folds the formatted summary into it.
-            A NEWA-sourced run has no note_body, so this is a no-op for it."""
+            The counts are also kept on the state for the standalone comment posted when anewa's note can
+            not be edited. A NEWA-sourced run has no note_body, so this is a no-op for it."""
             if state.note_body:
                 results_by_arch = state.parsed_results.get("results_by_arch") or {}
                 unfixed_by_arch = state.parsed_results.get("unfixed_results_by_arch") or {}
@@ -759,27 +1422,35 @@ async def run_mr_testing_analyst(
                         if unfixed_by_arch
                         else None
                     )
+                state.counts_by_arch = counts_by_arch
+                state.unfixed_counts_by_arch = unfixed_counts_by_arch or {}
                 state.note_body = enrich_anewa_table_body(
                     state.note_body, counts_by_arch, unfixed_counts_by_arch
                 )
             return "gather_jira_context"
 
         async def fetch_test_logs(state: MrTestingAnalystWorkflowState):
-            """Gating mode only: download each gating test job's Testing Farm results and failed-test logs
-            into the run's local directory with aiohttp. Each job's PARSED_RESULTS entry gets the local paths
-            (plus its artifacts_url), so the agent reads local copies instead of fetching traces or log text
-            through tools. A failure for one job is logged and leaves that job without local files."""
-            if state.test_logs_dir is None:
-                raise RuntimeError("run_mr_testing_analyst sets test_logs_dir in gating mode")
-            logs_root = Path(state.test_logs_dir)
+            """Gating mode only: get each gating test job's Testing Farm results and failed-test logs into
+            the run's directory. Each job's PARSED_RESULTS entry gets file IDs (plus its artifacts_url and
+            testcase counts), so the agent reads registered local copies by ID instead of fetching traces
+            or log text through tools. Only job IDs from the analyzed pipeline are used. A failure for one
+            job is logged and leaves that job without local files."""
             async with aiohttp.ClientSession(
                 timeout=RESULTS_FILE_TIMEOUT, headers={"User-Agent": YMIR_USER_AGENT}
             ) as session:
                 for job_name, job in sorted(state.parsed_results.get("test_jobs", {}).items()):
+                    job_id = _authoritative_job_id(job, state.osci_pipeline_id)
+                    if job_id is None and job.get("id") is not None:
+                        logger.warning(
+                            "Not fetching job %r of %s: its id is not a job of pipeline %s",
+                            job_name,
+                            state.mr_url,
+                            state.osci_pipeline_id,
+                        )
                     try:
                         job.update(
                             await _fetch_gating_job_test_files(
-                                session, mr_tools, state.mr_url, job_name, job.get("id"), logs_root
+                                session, mr_tools, state.mr_url, job_id, run_files, results_cache
                             )
                         )
                     except Exception as e:
@@ -789,7 +1460,8 @@ async def run_mr_testing_analyst(
             return "gather_jira_context"
 
         async def gather_jira_context(state: MrTestingAnalystWorkflowState):
-            """Fetch Jira details for each linked issue: CVE id and Test Coverage field.
+            """Fetch Jira details for each linked issue: CVE id, Test Coverage field, and a bounded set of
+            comment excerpts that mention testing (the model has no Jira reader of its own).
 
             A fetch failure here aborts the whole run (analyzed: false, nothing
             posted or labeled) rather than silently substituting an empty
@@ -824,11 +1496,14 @@ async def run_mr_testing_analyst(
                 with contextlib.suppress(TypeError, AttributeError):
                     test_coverage = [v.get("value") for v in test_coverage_raw if v.get("value")]
 
+                evidence, comments_available = _jira_test_evidence(fields)
                 linked_issues.append(
                     JiraIssueContext(
                         issue_key=issue_key,
                         cve_id=cve_id,
                         test_coverage=test_coverage,
+                        test_evidence_comments=evidence,
+                        comments_available=comments_available,
                     )
                 )
 
@@ -836,17 +1511,17 @@ async def run_mr_testing_analyst(
             logger.info(
                 "Gathered Jira context for %d issue(s): %s",
                 len(linked_issues),
-                [i.model_dump() for i in linked_issues],
+                [i.model_dump(exclude={"test_evidence_comments"}) for i in linked_issues],
             )
 
             return "run_analysis"
 
         async def run_analysis(state: MrTestingAnalystWorkflowState):
-            """Hand everything gathered so far to the ReasoningAgent, which parses
-            the MR comments and builds the formatted comment content and posting
-            decisions (but never posts anything itself -- see act_on_result)."""
+            """Hand everything gathered so far to the ReasoningAgent, which returns
+            typed analysis facts (never comment text, and it never posts
+            anything itself -- see act_on_result)."""
             agent = create_mr_testing_analyst_agent(
-                mr_tools, gating=state.gating, results_cache=results_cache
+                mr_tools, gating=state.gating, results_cache=results_cache, run_files=run_files
             )
 
             input_data = InputSchema(
@@ -875,22 +1550,37 @@ async def run_mr_testing_analyst(
             return "act_on_result"
 
         async def act_on_result(state: MrTestingAnalystWorkflowState):
-            """Deterministically post everything the agent decided on in
-            run_analysis. dry_run/poc/no_jira_comments are handled entirely
-            here -- the agent's own prompt never has to reason about them."""
+            """Validate the agent's facts against this run, render every comment
+            in Python, and post deterministically. dry_run/poc/no_jira_comments
+            are handled entirely here -- the agent's own prompt never has to
+            reason about them. Nothing is written unless results were ready and
+            the agent reports analyzed: true."""
             result = state.result
             if result is None:
                 raise RuntimeError("act_on_result reached with no result set on state")
+            if not (state.results_ready and result.analyzed):
+                logger.info(
+                    "Not posting, labeling or resolving anything for %s: results were not analyzed (%s)",
+                    state.mr_url,
+                    result.summary,
+                )
+                return Workflow.END
+
+            mr_comments, jira_comments = await _render_comments(state, result)
+            resolve_osci = _may_resolve_osci_discussion(state, result)
+            if result.resolve_osci_discussion and not resolve_osci:
+                logger.warning(
+                    "Not resolving the OSCI results discussion of %s: the failures do not support it",
+                    state.mr_url,
+                )
 
             if state.dry_run:
                 logger.info(
                     "[DRY RUN] Would post %d MR comment(s) and %d Jira comment(s) for %s%s",
-                    len(result.mr_comments),
-                    0 if state.no_jira_comments else len(result.jira_comments),
+                    len(mr_comments),
+                    0 if state.no_jira_comments else len(jira_comments),
                     state.mr_url,
-                    ", and consider resolving the OSCI results discussion"
-                    if state.gating and result.resolve_osci_discussion
-                    else "",
+                    ", and consider resolving the OSCI results discussion" if resolve_osci else "",
                 )
                 return Workflow.END
 
@@ -898,9 +1588,7 @@ async def run_mr_testing_analyst(
             # through, let the exception propagate and skip labeling (below),
             # so the whole run can be safely retried without risking
             # duplicate CVE/blocking comments from a partial success.
-            existing_bodies = (
-                await _existing_comment_bodies(state.mr_url, mr_tools) if result.mr_comments else []
-            )
+            existing_bodies = await _existing_comment_bodies(state.mr_url, mr_tools) if mr_comments else []
 
             async def post_once(tool_name: str, body: str) -> None:
                 """Post body unless the MR already has this exact body (same marker)."""
@@ -917,45 +1605,29 @@ async def run_mr_testing_analyst(
                 )
                 existing_bodies.append(marked)
 
-            for comment in result.mr_comments:
+            for comment in mr_comments:
                 if comment.kind == "update":
-                    # Only the anewa note Python parsed is ever edited: the model does not choose a note.
-                    note_id = state.note_id
-                    if note_id is None:
+                    # Only the anewa note Python parsed is ever edited, and Python folds the rendered
+                    # summary into anewa's own note_body, so anewa's original comment is never lost.
+                    try:
+                        await run_tool(
+                            "update_merge_request_comment",
+                            available_tools=mr_tools,
+                            merge_request_url=state.mr_url,
+                            note_id=state.note_id,
+                            comment=fold_comment_body(state.note_body, comment.body),
+                        )
+                    except Exception:
+                        # The note belongs to another account (the OSCI bot runs anewa), and GitLab only
+                        # lets its author edit it. Nothing was posted, so post the standalone comment, with
+                        # the detailed per-plan tables the fold would have added to anewa's table.
                         logger.warning(
-                            "No anewa note to update for %s, posting as a new comment instead",
+                            "Could not update note %s on %s, posting the results as a new comment",
+                            state.note_id,
                             state.mr_url,
+                            exc_info=True,
                         )
-                        await post_once("add_merge_request_comment", comment.body)
-                    else:
-                        # The model never folds this itself (fold_mr_comment_body
-                        # isn't in its toolset) -- it just supplies the plain
-                        # formatted markdown, and Python folds it into anewa's
-                        # own note_body here, so a model paraphrase/truncation
-                        # can never corrupt or lose anewa's original comment.
-                        body = (
-                            fold_comment_body(state.note_body, comment.body)
-                            if state.note_body
-                            else comment.body
-                        )
-                        try:
-                            await run_tool(
-                                "update_merge_request_comment",
-                                available_tools=mr_tools,
-                                merge_request_url=state.mr_url,
-                                note_id=note_id,
-                                comment=body,
-                            )
-                        except Exception:
-                            # The note belongs to another account (the OSCI bot runs anewa), and GitLab only
-                            # lets its author edit it. Nothing was posted, so post the results separately.
-                            logger.warning(
-                                "Could not update note %s on %s, posting the results as a new comment",
-                                note_id,
-                                state.mr_url,
-                                exc_info=True,
-                            )
-                            await post_once("add_merge_request_comment", comment.body)
+                        await post_once("add_merge_request_comment", comment.standalone_body or comment.body)
                 elif comment.kind == "blocking":
                     tool_name = (
                         "add_merge_request_comment" if state.poc else "add_blocking_merge_request_comment"
@@ -968,20 +1640,13 @@ async def run_mr_testing_analyst(
             # depends on the Jira-comments loop or discussion resolution below
             # -- a failure in either of those must never block the MR from
             # being marked analyzed once its own comments are up.
-            if result.analyzed and not state.gating:
+            if not state.gating:
                 await _mark_mr_analyzed(state.mr_url, mr_tools, state.dry_run)
 
             if not state.no_jira_comments:
                 try:
-                    for jira_comment in result.jira_comments:
-                        # Only the Jira issues this MR resolves; the model must not name any other issue
-                        if jira_comment.jira_key not in state.linked_issue_keys:
-                            logger.warning(
-                                "Skipping Jira comment for %s: not a Jira issue linked to %s",
-                                jira_comment.jira_key,
-                                state.mr_url,
-                            )
-                            continue
+                    # Rendered only for the Jira issues this MR's commits resolve
+                    for jira_comment in jira_comments:
                         await run_tool(
                             "add_jira_comment",
                             available_tools=mr_tools,
@@ -996,7 +1661,7 @@ async def run_mr_testing_analyst(
                         e,
                     )
 
-            if state.gating and result.resolve_osci_discussion:
+            if resolve_osci:
                 try:
                     discussion_id = await _find_osci_discussion_to_resolve(
                         state.mr_url, mr_tools, state.osci_pipeline_id
@@ -1027,12 +1692,14 @@ async def run_mr_testing_analyst(
         workflow.add_step("run_analysis", run_analysis)
         workflow.add_step("act_on_result", act_on_result)
 
-        # Gating mode's local test-log copies only need to outlive the workflow run.
-        test_logs_dir = tempfile.mkdtemp(prefix="mr-testing-analyst-") if gating else None
-        # Full results files for the agent's fetch and search tools, deleted with the run.
-        results_dir = None if gating else tempfile.mkdtemp(prefix="mr-testing-results-")
-        results_cache = ResultsFileCache(Path(results_dir)) if results_dir else None
+        # Everything this run downloads (results files, gating test logs) lives in one directory that only
+        # needs to outlive the workflow run. The agent's readers can open only files registered in it.
+        run_dir = Path(tempfile.mkdtemp(prefix="mr-testing-analyst-"))
         try:
+            results_dir = run_dir / "results"
+            results_dir.mkdir()
+            results_cache = ResultsFileCache(results_dir)
+            run_files = RunFileRegistry(run_dir)
             response = await workflow.run(
                 MrTestingAnalystWorkflowState(
                     mr_url=mr_url,
@@ -1040,14 +1707,11 @@ async def run_mr_testing_analyst(
                     poc=poc,
                     no_jira_comments=no_jira_comments,
                     gating=gating,
-                    test_logs_dir=test_logs_dir,
+                    run_dir=str(run_dir),
                 )
             )
         finally:
-            if test_logs_dir:
-                shutil.rmtree(test_logs_dir, ignore_errors=True)
-            if results_dir:
-                shutil.rmtree(results_dir, ignore_errors=True)
+            shutil.rmtree(run_dir, ignore_errors=True)
 
         return response.state.result
 

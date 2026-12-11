@@ -7,9 +7,13 @@ from ymir.tools.unprivileged.mr_testing import (
     ParseMrTestResultsTool,
     ParseNewaMrCommentTool,
     ParseOsciResultsCommentTool,
+    _cve_verdict,
     count_testsuite_results,
     enrich_anewa_table_body,
+    is_newa_source_note,
     parse_anewa_mr_comments,
+    parse_newa_mr_comment,
+    parse_osci_results_comment,
 )
 
 # ---------------------------------------------------------------------------
@@ -1001,3 +1005,142 @@ def test_parse_anewa_ignores_an_older_completed_run_when_a_newer_one_started():
     assert note_body is None
     assert results_by_arch == {}
     assert nvr == "foo-1.0-2"
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: unknown outcomes, optional jobs, NEWA source notes, CVE verdicts
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_newa_and_gating_formatters_render_an_explicit_unknown_outcome():
+    newa = await FormatMrTestingCommentTool().run(
+        input={"action": "newa_results_markdown", "all_passed": None, "report_portal_url": None}
+    )
+    assert "unknown" in newa.result
+    assert "all tests passed" not in newa.result
+    assert "failed or errored" not in newa.result.split("\n\n")[1]
+
+    gating = await FormatMrTestingCommentTool().run(
+        input={"action": "gating_results_markdown", "all_passed": None, "test_jobs": {}}
+    )
+    assert "Gating outcome unknown" in gating.result
+    assert "All gating tests passed" not in gating.result
+
+
+@pytest.mark.asyncio
+async def test_parser_unknown_outcomes_are_accepted_by_the_formatters():
+    newa = parse_newa_mr_comment(
+        [{"id": 1, "created_at": "2026-01-01T00:00:00Z", "body": "NEWA testing completed!\n"}]
+    )
+    assert newa["completed"] is True and newa["all_passed"] is None
+    out = await FormatMrTestingCommentTool().run(
+        input={"action": "newa_results_markdown", "all_passed": newa["all_passed"]}
+    )
+    assert "unknown" in out.result
+
+    osci = parse_osci_results_comment([{"id": 1, "body": "<!--RESULTS_COMMENT-->\nno jobs listed"}])
+    assert osci["all_passed"] is None
+    out = await FormatMrTestingCommentTool().run(
+        input={"action": "gating_results_markdown", "all_passed": osci["all_passed"], "test_jobs": {}}
+    )
+    assert "unknown" in out.result
+
+
+def test_osci_optional_failure_does_not_fail_the_required_gate_results_data():
+    body = (
+        "<!--RESULTS_COMMENT-->\n"
+        "<!--RESULTS_DATA\n"
+        '{"jobs": {'
+        '"osci.tier0": {"id": 1, "status": "success", "url": "https://gitlab.com/x/-/jobs/1", '
+        '"stage": "test", "allow_failure": false}, '
+        '"osci.extra": {"id": 2, "status": "failed", "url": "https://gitlab.com/x/-/jobs/2", '
+        '"stage": "test", "allow_failure": true}'
+        "}}\n-->"
+    )
+    result = parse_osci_results_comment([{"id": 1, "body": body}])
+
+    assert result["all_passed"] is True
+    assert result["jobs"]["osci.extra"]["status"] == "failed"
+    assert result["jobs"]["osci.extra"]["allow_failure"] is True
+
+
+def test_osci_optional_failure_does_not_fail_the_required_gate_html_fallback():
+    body = (
+        "<!--RESULTS_COMMENT-->\n"
+        "**Test(s)**\n<ul>"
+        "<li>✅ osci.tier0 ([logs](https://gitlab.com/x/-/jobs/12))</li>"
+        "<li>❌ <b>(Optional)</b> osci.extra ([logs](https://gitlab.com/x/-/jobs/13))</li>"
+        "</ul>\n"
+    )
+    result = parse_osci_results_comment([{"id": 1, "body": body}])
+
+    assert result["jobs"]["osci.extra"]["allow_failure"] is True
+    assert result["jobs"]["osci.extra"]["status"] == "❌"
+    assert result["jobs"]["osci.tier0"]["allow_failure"] is False
+    assert result["all_passed"] is True
+
+
+def test_parse_newa_comment_selects_the_source_note_over_a_later_generated_summary():
+    source = {
+        "id": 1,
+        "created_at": "2026-01-01T00:00:00Z",
+        "body": "✅ NEWA testing completed!\n\n**Jenkins build:** https://jenkins.host/job/x/5/console\n",
+    }
+    summary = {
+        "id": 2,
+        "created_at": "2026-01-02T00:00:00Z",
+        "body": (
+            "## Testing Results (NEWA)\n\n⚠️ **NEWA reports one or more tests failed or errored**\n\n"
+            "<!-- mr_testing_analyst:abc123 -->"
+        ),
+    }
+
+    result = parse_newa_mr_comment([source, summary])
+
+    assert result["comment_id"] == 1
+    assert result["all_passed"] is True
+    assert is_newa_source_note(source["body"]) is True
+    assert is_newa_source_note(summary["body"]) is False
+    assert is_newa_source_note("Rerun the NEWA pipeline, it failed earlier\n") is False
+
+
+@pytest.mark.parametrize(
+    "unfixed,fixed,verdict",
+    [
+        ("❌ fail", "❓ unknown", "unknown"),  # missing fixed result
+        ("⏭️ skipped", "✅ pass", "fixed only"),  # skipped unfixed is not a reproduction
+        ("✅ pass", "✅ pass", "inconclusive"),
+        ("❌ fail", "✅ pass", "verified"),
+        ("❌ fail", "❌ fail", "not fixed"),
+        ("✅ pass", "", "unknown"),
+    ],
+)
+def test_cve_verdict_requires_recorded_results(unfixed, fixed, verdict):
+    assert _cve_verdict(unfixed, fixed) == verdict
+
+
+@pytest.mark.asyncio
+async def test_gitlab_and_jira_formatters_agree_on_unrun_fixed_test():
+    common = {
+        "architectures": ["x86_64"],
+        "results_by_arch": {"x86_64": {"cve_RHEL-1_status": "❓ unknown"}},
+        "unfixed_results_by_arch": {"x86_64": {"cve_RHEL-1_status": "❌ fail"}},
+    }
+    gitlab = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "cve_verification_markdown",
+            "jira_key": "RHEL-1",
+            "component": "c",
+            "plan_name": "/p",
+            "test_path": "/t",
+            **common,
+        }
+    )
+    jira = await FormatMrTestingCommentTool().run(
+        input={"action": "jira_issue_coverage", "test_found": True, "jira_key": "RHEL-1", **common}
+    )
+
+    for text in (gitlab.result, jira.result):
+        assert "could not be verified" in text
+        assert "still fails on the fixed build" not in text

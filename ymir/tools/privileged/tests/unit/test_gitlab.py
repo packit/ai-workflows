@@ -911,15 +911,11 @@ async def test_push_to_remote_repository():
 @pytest.mark.asyncio
 async def test_add_merge_request_labels(merge_request_url, expected_project_path):
     labels = ["test-label-1", "test-label-2"]
-
-    # Mock the merge request object
-    mr_mock = flexmock()
-    mr_mock.should_receive("add_label").with_args("test-label-1").once()
-    mr_mock.should_receive("add_label").with_args("test-label-2").once()
+    update_args: list = []
 
     # Mock the project object
     project_mock = flexmock()
-    project_mock.should_receive("get_pr").and_return(mr_mock)
+    project_mock.should_receive("get_pr").and_return(_label_mr_mock(update_args))
 
     # Mock GitlabService.get_project_from_url
     flexmock(GitlabService).should_receive("get_project_from_url").with_args(
@@ -933,6 +929,8 @@ async def test_add_merge_request_labels(merge_request_url, expected_project_path
     ).result
 
     assert result == f"Successfully added labels {labels} to merge request {merge_request_url}"
+    # One server-side add_labels update; the full label list is never sent.
+    assert update_args == [(123, {"add_labels": "test-label-1,test-label-2"})]
 
 
 @pytest.mark.asyncio
@@ -948,62 +946,22 @@ async def test_add_merge_request_labels_invalid_url():
     assert "Could not parse merge request URL" in str(exc_info.value.__cause__)
 
 
-@pytest.mark.parametrize(
-    "merge_request_url, expected_project_path",
-    [
-        (
-            "https://gitlab.com/redhat/rhel/rpms/bash/-/merge_requests/123",
-            "redhat/rhel/rpms/bash",
-        ),
-        (
-            "https://gitlab.com/packit-service/hello-world/-/merge_requests/123",
-            "packit-service/hello-world",
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_remove_merge_request_labels(merge_request_url, expected_project_path):
-    labels = ["mr_testing_completed"]
-
-    # Mock the raw python-gitlab object backing the ogr merge request.
-    raw_pr_mock = flexmock(labels=["mr_testing_completed", "some-other-label"])
-    raw_pr_mock.should_receive("save").once()
-
-    mr_mock = flexmock(_raw_pr=raw_pr_mock)
-
-    # Mock the project object
-    project_mock = flexmock()
-    project_mock.should_receive("get_pr").and_return(mr_mock)
-
-    # Mock GitlabService.get_project_from_url
-    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
-        url=f"https://gitlab.com/{expected_project_path}"
-    ).and_return(project_mock)
-
-    result = (
-        await RemoveMergeRequestLabelsTool().run(
-            input={"merge_request_url": merge_request_url, "labels": labels}
-        )
-    ).result
-
-    assert result == f"Successfully removed labels {labels} from merge request {merge_request_url}"
-    assert raw_pr_mock.labels == ["some-other-label"]
+def _label_mr_mock(update_args: list):
+    manager = flexmock()
+    manager.should_receive("update").replace_with(lambda mr_id, data: update_args.append((mr_id, data)))
+    raw_pr_mock = flexmock(labels=["mr_testing_completed", "some-other-label"], manager=manager)
+    raw_pr_mock.should_receive("get_id").and_return(123)
+    raw_pr_mock.should_receive("save").never()
+    return flexmock(_raw_pr=raw_pr_mock)
 
 
 @pytest.mark.asyncio
-async def test_remove_merge_request_labels_label_not_present():
+async def test_remove_merge_request_labels():
     merge_request_url = "https://gitlab.com/redhat/rhel/rpms/bash/-/merge_requests/123"
-    labels = ["label-that-is-not-set"]
-
-    # Mock the raw python-gitlab object backing the ogr merge request.
-    raw_pr_mock = flexmock(labels=["some-other-label"])
-    raw_pr_mock.should_receive("save").once()
-
-    mr_mock = flexmock(_raw_pr=raw_pr_mock)
-
+    labels = ["mr_testing_completed"]
+    update_args: list = []
     project_mock = flexmock()
-    project_mock.should_receive("get_pr").and_return(mr_mock)
-
+    project_mock.should_receive("get_pr").and_return(_label_mr_mock(update_args))
     flexmock(GitlabService).should_receive("get_project_from_url").with_args(
         url="https://gitlab.com/redhat/rhel/rpms/bash"
     ).and_return(project_mock)
@@ -1015,8 +973,27 @@ async def test_remove_merge_request_labels_label_not_present():
     ).result
 
     assert result == f"Successfully removed labels {labels} from merge request {merge_request_url}"
-    # No-op: the label wasn't present, so nothing should have changed.
-    assert raw_pr_mock.labels == ["some-other-label"]
+    # Server-side remove_labels only; the full label list is never sent.
+    assert update_args == [(123, {"remove_labels": "mr_testing_completed"})]
+
+
+@pytest.mark.asyncio
+async def test_remove_and_add_merge_request_labels_in_one_update():
+    merge_request_url = "https://gitlab.com/redhat/rhel/rpms/bash/-/merge_requests/123"
+    update_args: list = []
+    project_mock = flexmock()
+    project_mock.should_receive("get_pr").and_return(_label_mr_mock(update_args))
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(project_mock)
+
+    await RemoveMergeRequestLabelsTool().run(
+        input={
+            "merge_request_url": merge_request_url,
+            "labels": ["a", "b"],
+            "add_labels": ["c"],
+        }
+    )
+
+    assert update_args == [(123, {"remove_labels": "a,b", "add_labels": "c"})]
 
 
 @pytest.mark.asyncio
@@ -2145,45 +2122,67 @@ async def test_resolve_merge_request_discussion():
     assert "d1" in result
 
 
+def _trace_mr_mock(trace: bytes, job_ids=("456",)):
+    jobs_manager = flexmock()
+    jobs_manager.should_receive("get").with_args("456").and_return(
+        flexmock().should_receive("trace").and_return(trace).mock()
+    )
+    pipeline = flexmock(jobs=flexmock(list=lambda **kw: [flexmock(id=int(j)) for j in job_ids]))
+    pipelines = flexmock()
+    pipelines.should_receive("get").with_args(77).and_return(pipeline)
+    raw_pr = flexmock(pipelines=flexmock(list=lambda **kw: [flexmock(id=77)]))
+    return flexmock(
+        _raw_pr=raw_pr,
+        target_project=flexmock(gitlab_repo=flexmock(jobs=jobs_manager, pipelines=pipelines)),
+    )
+
+
 @pytest.mark.asyncio
 async def test_get_pipeline_job_trace():
     merge_request_url = "https://gitlab.com/redhat/centos-stream/rpms/bash/-/merge_requests/123"
-
-    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
-        url="https://gitlab.com/redhat/centos-stream/rpms/bash"
-    ).and_return(
-        flexmock()
-        .should_receive("get_pr")
-        .with_args(123)
-        .and_return(
-            flexmock(
-                target_project=flexmock(
-                    gitlab_repo=flexmock(
-                        jobs=flexmock()
-                        .should_receive("get")
-                        .with_args("456")
-                        .and_return(
-                            flexmock()
-                            .should_receive("trace")
-                            .and_return(
-                                b"Testing Farm Result: "
-                                b"https://artifacts.osci.redhat.com/testing-farm/abc-123\n"
-                            )
-                            .mock()
-                        )
-                        .mock()
-                    )
-                )
-            )
-        )
-        .mock()
+    mr = _trace_mr_mock(
+        b"secret log line\nTesting Farm Result: https://artifacts.osci.redhat.com/testing-farm/abc-123\n"
+    )
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(
+        flexmock().should_receive("get_pr").with_args(123).and_return(mr).mock()
     )
 
     result = (
         await GetPipelineJobTraceTool().run(input={"merge_request_url": merge_request_url, "job_id": "456"})
     ).result
 
-    assert "artifacts.osci.redhat.com/testing-farm/abc-123" in result
+    assert result == {
+        "request_id": "abc-123",
+        "artifacts_url": "https://artifacts.osci.redhat.com/testing-farm/abc-123",
+    }
+    assert "secret log line" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace_no_testing_farm_url():
+    mr = _trace_mr_mock(b"nothing useful here\n")
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(
+        flexmock().should_receive("get_pr").and_return(mr).mock()
+    )
+    result = (
+        await GetPipelineJobTraceTool().run(
+            input={"merge_request_url": "https://gitlab.com/a/b/-/merge_requests/1", "job_id": "456"}
+        )
+    ).result
+    assert result == {"request_id": None, "artifacts_url": None}
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace_rejects_job_not_in_mr():
+    mr = _trace_mr_mock(b"Testing Farm Result: https://artifacts.osci.redhat.com/testing-farm/abc-123\n")
+    mr.target_project.gitlab_repo.jobs.should_receive("get").never()
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(
+        flexmock().should_receive("get_pr").and_return(mr).mock()
+    )
+    with pytest.raises(Exception, match="not part of"):
+        await GetPipelineJobTraceTool().run(
+            input={"merge_request_url": "https://gitlab.com/a/b/-/merge_requests/1", "job_id": "999"}
+        )
 
 
 class _MergeRequestWithInaccessibleFork:

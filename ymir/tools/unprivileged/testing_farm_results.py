@@ -9,8 +9,11 @@ can ask again without another download and without the whole file entering its c
 import asyncio
 import hashlib
 import logging
+import os
 import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -33,6 +36,52 @@ SEARCH_EXCERPT_CHARS = 300
 RESULTS_FILE_TIMEOUT = aiohttp.ClientTimeout(total=300, sock_read=60)
 RESULTS_FILE_TOOL_TIMEOUT_SECONDS = 300
 SEARCH_EXCERPTS_PER_TESTCASE = 3
+# Largest single results file and total size of one run's cache. Overridable for unusually large reports.
+RESULTS_FILE_MAX_BYTES = int(os.environ.get("TESTING_FARM_RESULTS_MAX_BYTES", 200 * 1024 * 1024))
+RESULTS_CACHE_MAX_BYTES = int(os.environ.get("TESTING_FARM_RESULTS_CACHE_MAX_BYTES", 1024 * 1024 * 1024))
+_ROOT_TAGS = ("testsuites", "testsuite")
+
+
+class DownloadTooLargeError(Exception):
+    """A download went over its byte limit."""
+
+
+def is_artifact_url(url: str) -> bool:
+    """Whether url is an HTTPS URL on the Testing Farm artifacts host."""
+    parsed = urlparse(url)
+    return parsed.netloc == TESTING_FARM_ARTIFACTS_HOST and parsed.scheme == "https"
+
+
+@asynccontextmanager
+async def artifact_get(session: aiohttp.ClientSession, url: str) -> AsyncIterator[aiohttp.ClientResponse]:
+    """GET an artifact. Only HTTPS on the artifacts host, and redirects are never followed,
+    so a response can not send the fetch to another host or to plaintext HTTP."""
+    if not is_artifact_url(url):
+        raise aiohttp.InvalidURL(url)
+    async with aiohttp_get_with_retries(session, url, allow_redirects=False) as response:
+        yield response
+
+
+class _XmlValidator:
+    """Parser target that keeps nothing, only checks the document is well-formed JUnit-like XML."""
+
+    def __init__(self) -> None:
+        self.root: str | None = None
+
+    def start(self, tag, attrib):
+        if self.root is None:
+            self.root = tag
+
+    def end(self, tag):
+        pass
+
+    def data(self, data):
+        pass
+
+    def close(self):
+        if self.root not in _ROOT_TAGS:
+            raise ET.ParseError(f"unexpected root element {self.root!r}")
+        return self.root
 
 
 def results_urls(artifact_url: str) -> list[str] | None:
@@ -43,6 +92,8 @@ def results_urls(artifact_url: str) -> list[str] | None:
     parsed = urlparse(base_url)
     if parsed.netloc != TESTING_FARM_ARTIFACTS_HOST or parsed.scheme not in ("http", "https"):
         return None
+    # Old links use plaintext HTTP, which the service also serves over HTTPS
+    base_url = parsed._replace(scheme="https").geturl()
     if base_url.endswith((".xml", ".yaml", ".html")):
         return [base_url]
     return [f"{base_url}/results-junit.xml", f"{base_url}/results.xml"]
@@ -51,12 +102,25 @@ def results_urls(artifact_url: str) -> list[str] | None:
 class ResultsFileCache:
     """Full results files of one agent run, kept on disk until the run ends."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        max_file_bytes: int = RESULTS_FILE_MAX_BYTES,
+        max_total_bytes: int = RESULTS_CACHE_MAX_BYTES,
+    ) -> None:
         self._directory = directory
+        self._max_file_bytes = max_file_bytes
+        self._max_total_bytes = max_total_bytes
         self._locks: dict[str, asyncio.Lock] = {}
 
+    def _used_bytes(self) -> int:
+        return sum(f.stat().st_size for f in self._directory.iterdir() if f.is_file())
+
     async def file_for(self, session: aiohttp.ClientSession, artifact_url: str) -> Path | None:
-        """Path of the cached results file, downloading it on first use. None if no URL has one."""
+        """Path of the cached results file, downloading it on first use. None if no URL has a usable one.
+
+        A candidate that is not well-formed results XML, or is over a byte limit, is discarded and the
+        next candidate is tried."""
         for url in results_urls(artifact_url) or []:
             path = self._directory / f"{hashlib.sha256(url.encode()).hexdigest()[:24]}.xml"
             # The agent can run a search and a fetch of the same plan at once. The lock makes the second
@@ -64,21 +128,42 @@ class ResultsFileCache:
             async with self._locks.setdefault(path.name, asyncio.Lock()):
                 if path.exists():
                     return path
-                partial = path.with_suffix(".part")
-                try:
-                    async with aiohttp_get_with_retries(session, url) as response:
-                        if response.status != 200:
-                            logger.warning("Got HTTP %d for %s", response.status, url)
-                            continue
-                        with partial.open("wb") as file:
-                            async for chunk in response.content.iter_chunked(64 * 1024):
-                                file.write(chunk)
-                        partial.replace(path)
-                        return path
-                except (aiohttp.ClientError, TimeoutError) as e:
-                    logger.warning("Error fetching %s: %s", url, e)
-                    partial.unlink(missing_ok=True)
+                if await self._download(session, url, path):
+                    return path
         return None
+
+    async def _download(self, session: aiohttp.ClientSession, url: str, path: Path) -> bool:
+        partial = path.with_suffix(".part")
+        try:
+            async with artifact_get(session, url) as response:
+                if response.status != 200:
+                    logger.warning("Got HTTP %d for %s", response.status, url)
+                    return False
+                limit = min(self._max_file_bytes, self._max_total_bytes - self._used_bytes())
+                if (response.content_length or 0) > limit:
+                    raise DownloadTooLargeError(f"announced {response.content_length} bytes")
+                parser = ET.XMLParser(target=_XmlValidator())  # noqa: S314 -- Testing Farm artifacts
+                size = 0
+                with partial.open("wb") as file:
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        size += len(chunk)
+                        if size > limit:
+                            raise DownloadTooLargeError(f"more than {limit} bytes")
+                        parser.feed(chunk)
+                        file.write(chunk)
+                parser.close()
+            partial.replace(path)
+            return True
+        except DownloadTooLargeError as e:
+            logger.warning("Not caching %s, over the size limit: %s", url, e)
+        except ET.ParseError as e:
+            logger.warning("Not caching %s, not a results file: %s", url, e)
+        except (aiohttp.ClientError, TimeoutError) as e:
+            logger.warning("Error fetching %s: %s", url, e)
+        finally:
+            # Also reached on cancellation, so no partial file outlives its download
+            partial.unlink(missing_ok=True)
+        return False
 
 
 def search_results_file(path: Path, needle: str, max_testcases: int) -> dict[str, Any]:
@@ -102,6 +187,7 @@ def search_results_file(path: Path, needle: str, max_testcases: int) -> dict[str
                     testcases.append(
                         {
                             "suite": suite_name,
+                            **({"classname": element.get("classname")} if element.get("classname") else {}),
                             "name": name,
                             "status": testcase_status(element)[0],
                             "matches": excerpts[:SEARCH_EXCERPTS_PER_TESTCASE],
@@ -160,11 +246,8 @@ class SearchTestingFarmResultsTool(Tool[SearchTestingFarmResultsInput, ToolRunOp
         self, options: dict[str, Any] | None = None, results_cache: ResultsFileCache | None = None
     ) -> None:
         super().__init__(options=options)
-        # Without a cache the tool keeps its own scratch directory, removed when the tool is garbage collected
-        self._scratch: tempfile.TemporaryDirectory | None = None
-        if results_cache is None:
-            self._scratch = tempfile.TemporaryDirectory(prefix="testing-farm-results-")
-            results_cache = ResultsFileCache(Path(self._scratch.name))
+        # Without a cache (the gateway's instance) each request downloads into a scratch directory of its
+        # own, removed when the request ends, so nothing accumulates between requests
         self._results_cache = results_cache
 
     def _create_emitter(self) -> Emitter:
@@ -179,11 +262,13 @@ class SearchTestingFarmResultsTool(Tool[SearchTestingFarmResultsInput, ToolRunOp
         if results_urls(input.artifact_url) is None:
             raise ToolError(f"Invalid artifact URL: {input.artifact_url}")
         try:
-            async with aiohttp.ClientSession(timeout=RESULTS_FILE_TIMEOUT) as session:
-                path = await self._results_cache.file_for(session, input.artifact_url)
-            if path is None:
-                raise ToolError(f"Could not fetch test results from {input.artifact_url}")
-            found = search_results_file(path, input.needle, input.max_testcases)
+            with tempfile.TemporaryDirectory(prefix="testing-farm-results-") as scratch:
+                cache = self._results_cache or ResultsFileCache(Path(scratch))
+                async with aiohttp.ClientSession(timeout=RESULTS_FILE_TIMEOUT) as session:
+                    path = await cache.file_for(session, input.artifact_url)
+                if path is None:
+                    raise ToolError(f"Could not fetch test results from {input.artifact_url}")
+                found = search_results_file(path, input.needle, input.max_testcases)
         except ToolError:
             raise
         except ET.ParseError as e:

@@ -25,21 +25,40 @@ class JunitTestcase:
     status: str
     message: str
     log_urls: list[str] = field(default_factory=list)
+    classname: str = ""
 
 
 @dataclass
 class JunitSuite:
     name: str
     testcases: list[JunitTestcase] = field(default_factory=list)
+    # Per status, over every testcase of the suite, including those not retained in testcases
+    counts: dict[str, int] = field(default_factory=dict)
 
 
 class JunitStreamParser:
     """Feed a results file chunk by chunk, then call close() for its suites.
 
     Each testcase element is cleared once read, so memory is bounded by the largest testcase
-    rather than the whole file. Raises xml.etree.ElementTree.ParseError on invalid XML."""
+    rather than the whole file. Raises xml.etree.ElementTree.ParseError on invalid XML.
 
-    def __init__(self) -> None:
+    By default every testcase is retained in full. To bound what is retained, pass statuses (keep only
+    testcases of these statuses), offset and limit (keep that window of the kept testcases, in file
+    order) and max_message_chars (cut longer messages). Per-suite counts always cover every testcase,
+    and ``matching`` is the number of testcases that passed the statuses filter."""
+
+    def __init__(
+        self,
+        statuses: frozenset[str] | None = None,
+        offset: int = 0,
+        limit: int | None = None,
+        max_message_chars: int | None = None,
+    ) -> None:
+        self._statuses = statuses
+        self._offset = offset
+        self._limit = limit
+        self._max_message_chars = max_message_chars
+        self.matching = 0
         self._parser = ET.XMLPullParser(events=("start", "end"))
         self._suites: list[JunitSuite] = []
         self._current: JunitSuite | None = None
@@ -63,10 +82,24 @@ class JunitStreamParser:
                     self._current = JunitSuite("")
                     self._suites.append(self._current)
                 status, message = testcase_status(element)
-                log_urls = [href for log in element.iter("log") if (href := log.get("href"))]
-                self._current.testcases.append(
-                    JunitTestcase(element.get("name") or "unknown", status, message, log_urls)
-                )
+                counts = self._current.counts
+                counts[status] = counts.get(status, 0) + 1
+                if self._statuses is None or status in self._statuses:
+                    index = self.matching
+                    self.matching += 1
+                    if index >= self._offset and (self._limit is None or index < self._offset + self._limit):
+                        if self._max_message_chars is not None:
+                            message = message[: self._max_message_chars]
+                        log_urls = [href for log in element.iter("log") if (href := log.get("href"))]
+                        self._current.testcases.append(
+                            JunitTestcase(
+                                element.get("name") or "unknown",
+                                status,
+                                message,
+                                log_urls,
+                                element.get("classname") or "",
+                            )
+                        )
                 element.clear()
 
 

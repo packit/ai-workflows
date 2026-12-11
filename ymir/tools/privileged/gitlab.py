@@ -52,6 +52,7 @@ from ymir.tools.base import make_additional_context, tool_error_context
 from ymir.tools.errors import ToolErrorWithContext
 from ymir.tools.gateway_utils import redact_credentials
 from ymir.tools.privileged.utils import clean_stale_repositories, sanitize_url
+from ymir.tools.unprivileged.mr_testing import extract_tf_request_from_job_trace
 
 logger = logging.getLogger(__name__)
 
@@ -1059,8 +1060,13 @@ class AddMergeRequestLabelsTool(Tool[AddMergeRequestLabelsToolInput, ToolRunOpti
             labels=str(labels),
         ):
             mr = await _get_merge_request_from_url(merge_request_url)
-            for label in labels:
-                await asyncio.to_thread(mr.add_label, label)
+
+            def _add_labels():
+                # Server-side add_labels in one update: never send a reconstructed full label list,
+                # which could overwrite concurrent label changes.
+                mr._raw_pr.manager.update(mr._raw_pr.get_id(), {"add_labels": ",".join(labels)})
+
+            await asyncio.to_thread(_add_labels)
         return StringToolOutput(
             result=f"Successfully added labels {labels} to merge request {merge_request_url}"
         )
@@ -1069,13 +1075,18 @@ class AddMergeRequestLabelsTool(Tool[AddMergeRequestLabelsToolInput, ToolRunOpti
 class RemoveMergeRequestLabelsToolInput(BaseModel):
     merge_request_url: str = Field(description="URL of the merge request")
     labels: list[str] = Field(description="List of labels to remove from the merge request")
+    add_labels: list[str] = Field(
+        default_factory=list,
+        description="Optional labels to add in the same atomic update (e.g. a lifecycle transition)",
+    )
 
 
 class RemoveMergeRequestLabelsTool(Tool[RemoveMergeRequestLabelsToolInput, ToolRunOptions, StringToolOutput]):
     name = "remove_merge_request_labels"
     timeout = 120
     description = """
-    Removes labels from an existing merge request.
+    Removes labels from an existing merge request, optionally adding other labels
+    in the same atomic update (add_labels).
     """
     input_schema = RemoveMergeRequestLabelsToolInput
 
@@ -1101,8 +1112,12 @@ class RemoveMergeRequestLabelsTool(Tool[RemoveMergeRequestLabelsToolInput, ToolR
             mr = await _get_merge_request_from_url(merge_request_url)
 
             def _remove_labels():
-                mr._raw_pr.labels = [label for label in mr._raw_pr.labels if label not in labels]
-                mr._raw_pr.save()
+                # Server-side mutation: never send a reconstructed full label list, which
+                # could overwrite concurrent label changes.
+                data = {"remove_labels": ",".join(labels)}
+                if tool_input.add_labels:
+                    data["add_labels"] = ",".join(tool_input.add_labels)
+                mr._raw_pr.manager.update(mr._raw_pr.get_id(), data)
 
             await asyncio.to_thread(_remove_labels)
         return StringToolOutput(
@@ -1661,20 +1676,19 @@ class GetPipelineJobTraceToolInput(BaseModel):
     job_id: str = Field(description="Pipeline job ID")
 
 
-class GetPipelineJobTraceTool(Tool[GetPipelineJobTraceToolInput, ToolRunOptions, StringToolOutput]):
-    """Fetches a pipeline job's raw CI trace log. Needed in gating mode to
-    find the Testing Farm request a gating test job (osci.tier0,
-    osci.installability, etc.) ran -- that URL is only printed in the job's
-    own log, not exposed in the job's GitLab metadata or OSCI bot's comment."""
+class GetPipelineJobTraceTool(Tool[GetPipelineJobTraceToolInput, ToolRunOptions, JSONToolOutput[dict]]):
+    """Finds the Testing Farm request a gating test job (osci.tier0,
+    osci.installability, etc.) ran. That URL is only printed in the job's own
+    log, so the trace is fetched and parsed here; the raw trace is never
+    returned. The job must belong to one of the merge request's pipelines."""
 
     name = "get_pipeline_job_trace"
     timeout = 120
     description = """
-    Fetches a pipeline job's raw CI trace log (the full console output). Use
-    this to find the Testing Farm request URL a gating test job ran -- it's
-    only printed in the job's own trace, in varying wording/scheme depending
-    on the pipeline variant, e.g. "Testing Farm Result: https://artifacts.osci.redhat.com/testing-farm/<id>"
-    or "TEST_RESULT_URL=http://artifacts.osci.redhat.com/testing-farm/<id>".
+    Returns the Testing Farm request of a gating test job of the merge request, as JSON
+    {"request_id": ..., "artifacts_url": ...} (both null if the job's CI log has no Testing
+    Farm URL). The job_id must belong to a pipeline of the given merge request, otherwise an
+    error is raised. The raw trace is not returned.
     """
     input_schema = GetPipelineJobTraceToolInput
 
@@ -1689,7 +1703,7 @@ class GetPipelineJobTraceTool(Tool[GetPipelineJobTraceToolInput, ToolRunOptions,
         tool_input: GetPipelineJobTraceToolInput,
         options: ToolRunOptions | None,
         context: RunContext,
-    ) -> StringToolOutput:
+    ) -> JSONToolOutput[dict]:
         merge_request_url = tool_input.merge_request_url
         with tool_error_context(
             "Failed to fetch pipeline job trace",
@@ -1698,14 +1712,23 @@ class GetPipelineJobTraceTool(Tool[GetPipelineJobTraceToolInput, ToolRunOptions,
         ):
             mr = await _get_merge_request_from_url(merge_request_url)
 
-            def get_trace() -> str:
-                job = mr.target_project.gitlab_repo.jobs.get(tool_input.job_id)
-                trace_bytes = job.trace()
-                return trace_bytes.decode("utf-8", errors="replace")
+            def get_trace() -> str | None:
+                repo = mr.target_project.gitlab_repo
+                mr_job_ids: set[str] = set()
+                for pipeline_ref in mr._raw_pr.pipelines.list(get_all=True):
+                    pipeline = repo.pipelines.get(pipeline_ref.id)
+                    mr_job_ids.update(str(job.id) for job in pipeline.jobs.list(get_all=True))
+                if str(tool_input.job_id) not in mr_job_ids:
+                    return None
+                job = repo.jobs.get(tool_input.job_id)
+                return job.trace().decode("utf-8", errors="replace")
 
             trace = await asyncio.to_thread(get_trace)
 
-        return StringToolOutput(result=trace)
+        if trace is None:
+            # Raised outside tool_error_context so the message reaches the caller.
+            raise ToolError(f"Job {tool_input.job_id} is not part of any pipeline of {merge_request_url}")
+        return JSONToolOutput(result=extract_tf_request_from_job_trace(trace))
 
 
 def _get_authorized_member_ids(project: GitlabProject) -> set[int]:

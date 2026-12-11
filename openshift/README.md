@@ -2,14 +2,28 @@
 
 ## Retrying failed tasks
 
+Run `make retry-triage ISSUE=RHEL-12345` from this directory to submit a new
+Temporal attempt for an issue marked `ymir_triage_errored`. Add `WAIT=true`
+to wait for the result. The retry uses the regular triage eligibility checks.
+
 Run `make show-error-list`, then `make requeue-error ERROR_ID=42` from this
-directory. Requeueing removes all `ymir_*` labels from the issue through the
-MCP gateway before putting the saved task on its priority queue with attempts
-reset to zero. Other Jira labels are preserved. Cleanup failure leaves the
-entry in `error_list` without enqueueing it. If enqueueing fails after cleanup,
-the labels have already been cleared; retry the command using the same error ID.
-This resets Jira workflow labels and the retry budget; the saved task metadata
-is retained.
+directory. Historical triage failures are submitted to Temporal with a stable
+request ID, retaining their triage-only and CVE override settings. The entry is
+removed only after the workflow validates and admits the request. A skipped or
+failed admission leaves the entry in place and reports the reason. If the issue
+has changed buckets, use `SUSTAINING=true` or `--bucket standard` as appropriate.
+If admission cannot be confirmed within the timeout, retry with the same error
+ID and bucket; the previous decision is recovered without starting another run.
+After a confirmed rejection, correct the issue and submit a fresh request with
+`python3 scripts/requeue_error.py 42 --retry-generation 1`.
+Keep that generation when retrying an uncertain response. The workflow manages
+Jira labels after admission.
+
+Other failures clear workflow-specific `ymir_*` labels through the MCP gateway
+and return the saved task to its priority queue with attempts reset to zero.
+Other Jira labels are preserved. Cleanup failure leaves the entry in
+`error_list` without enqueueing it. If enqueueing fails after cleanup, the
+labels have already been cleared. Retry the command using the same error ID.
 
 `make show-error-list` hides entries whose Jira issue is closed (status
 category Done). It looks up the statuses through the MCP gateway. If the lookup
@@ -19,13 +33,13 @@ fails, it prints a warning and shows every entry. Run
 Successful workflows automatically clear matching failures from the newest
 1,000 entries in `error_list`, matching the issue, workflow queue, and target
 branch. Consolidated rebase and rebuild workflows scan once for the whole group.
-Older entries remain available for inspection and manual requeueing. Dry runs
-do not read or modify the production error list.
+Older entries remain available for inspection and manual requeueing. Dry-run
+workflows leave the production error list alone.
 
-Maintainer acknowledgement and result comments remain opt-in with
+Maintainer-triggered feedback remains opt-in with
 `USER_TRIGGERED=true`. To preview without changing Jira or Valkey, run
 `python3 scripts/requeue_error.py 42 --dry-run`. The script needs `oc` access
-to both the Valkey and MCP gateway deployments, but no local Jira credentials.
+to Valkey and the triage controller or MCP gateway deployment, but no local Jira credentials.
 
 ## Agent container startup
 
@@ -507,7 +521,7 @@ Two CronJobs run the fetcher with different JQL queries:
 
 | CronJob | Schedule | QUERY | ConfigMap |
 |---|---|---|---|
-| `jira-issue-fetcher` | `*/15 * * * *` | Main CVE batch — tops the triage queue up towards `QUEUE_DEPTH_THRESHOLD` from the filter in `jira-issue-fetcher-filter-env` | `jira-issue-fetcher-filter-env` |
+| `jira-issue-fetcher` | `*/15 * * * *` | Main CVE batch — submits up to `MAX_ISSUES` eligible requests to Temporal each run | `jira-issue-fetcher-filter-env` |
 | `jira-issue-fetcher-todo` | `*/5 * * * *` | `labels = "ymir_todo"` OR `labels = "ymir_todo_triage"` OR consolidation labels (`ymir_consolidate_base`, `ymir_consolidate_next`) | `jira-issue-fetcher-todo-env` |
 
 Both share the common knobs (`MAX_ISSUES`, `LOGLEVEL`, `SKIP_MODULAR`) from `jira-issue-fetcher-env`. `SKIP_MODULAR` controls whether modular issues (Downstream Component matching `module:stream/pkg`) are enqueued for triage (`false`) or silently dropped (`true`; code default). Components excluded from scope are part of the Jira filter itself, maintained (with rationale per component) in the separate [`cve-scope`](https://gitlab.cee.redhat.com/jotnar-project/cve-scope) repo — not in a configmap or env var.
@@ -516,7 +530,9 @@ The `jira-issue-fetcher-todo` runs every 5 minutes and processes:
 - **User-triggered issues**: Any issue tagged with `ymir_todo` (full pipeline) or `ymir_todo_triage` (stop after triage) by a maintainer (not filtered by component, processes regardless of scope exclusions)
 - **Consolidation requests**: Issue pairs tagged with `ymir_consolidate_base` and `ymir_consolidate_next` to trigger MR consolidation (see `configmap-jira-issue-fetcher-todo-env.yml` for the exact JQL)
 
-Both fetchers also process consolidation labels (`jira-issue-fetcher` provides a fallback path, always run regardless of triage-queue depth). Each pod mounts the shared configmap plus its per-cron QUERY configmap. To target a different batch, edit the corresponding configmap and re-apply.
+Both fetchers also process consolidation labels. Each pod mounts the shared
+configmap plus its per-cron QUERY configmap. To target a different batch, edit
+the corresponding configmap and re-apply.
 
 Both CronJobs ship with `suspend: false` and run on their schedules out of the box. Pause or resume either one:
 
@@ -555,25 +571,124 @@ To enable production status transitions:
 
 ```bash
 oc patch configmap agents-env --type merge -p '{"data":{"JIRA_ALLOW_STATUS_CHANGES":"true"}}'
-oc rollout restart deployment -l app=triage-agent  # plus any other agent deployments
+oc rollout restart deployment/triage-controller  # plus any other affected deployments
 ```
+
+## Cut over triage to Temporal
+
+`make deploy` installs Temporal and its PostgreSQL database in the Ymir
+OpenShift namespace. It creates the database credentials on the first deploy,
+initializes the SQL schemas, and ensures Temporal's `default` namespace exists.
+The controller, execution pods, and Jira producers all connect to
+`temporal:7233` through the cluster Service. The controller uses its own
+service account to provision execution pods with the existing worker and
+gateway images.
+
+`make deploy` creates the project-local `temporal-mtls` Secret on first use.
+It requires OpenSSL on the machine running the deploy script. The Secret
+contains server and client certificate pairs and a CA certificate. The deploy
+script discards the signing key. For a fresh staging install, run this from
+the repository root before applying Temporal workloads:
+
+```bash
+sh openshift/scripts/create_temporal_tls_secret.sh jotnar-ymir--staging
+```
+
+The frontend requires mTLS on port 7233. The network policy allows that
+port from the triage controller, execution pods, producers, and operations
+jobs. PostgreSQL accepts port 5432 from the Temporal server pod. The worker
+mounts the client key separately from the model's local tool container.
+
+When enabling mTLS on an existing installation, pause producers and let
+execution pods finish. Roll out Temporal, the controller, and the producer
+manifests before resuming submissions.
+
+At deploy time, the helper renews the CA and both certificate pairs when any
+certificate has fewer than 30 days left. If triage execution pods are active,
+pause producers, let the pods finish, and retry the deploy. Renewal briefly
+stops the controller.
+The deploy rolls Temporal with the new credentials, verifies mTLS by running
+the namespace job, then brings the controller back. Retry an interrupted deploy
+to finish rolling out the current certificate revision. Plan a deploy before
+the certificates expire.
+
+For manual staging renewal with the helper, restart Temporal and wait for its
+rollout before reapplying the controller deployment. Reconnect any external
+clients using the renewed CA and client certificate.
+
+Operators can use the Temporal CLI from the controller:
+
+```bash
+oc exec deployment/triage-controller -- temporal workflow list
+```
+
+For a direct port-forward, configure the approved client certificate, key,
+and CA files and set `--tls-server-name temporal` to verify the service's
+identity through the local endpoint.
+
+Workflow state stays in the cluster-local `temporal-db-data` claim across
+pod restarts. The Temporal namespace retains closed workflow history for
+seven days. Jira and GitLab remain the durable records for recovery after
+cluster loss.
+
+The Temporal PostgreSQL image is pinned by digest in
+`imagestream-temporal.yml`. Update the digest as part of a deliberate
+database upgrade and validate the new image against the existing data.
+
+The single triage controller refreshes a heartbeat on its Temporal worker
+event loop every five seconds. OpenShift uses that heartbeat for readiness
+and liveness. A heartbeat older than 30 seconds fails the probes, and
+repeated liveness failures trigger a container restart. The startup probe
+allows five minutes for initialization.
+
+A controller startup identity change aborts an in-flight package batch,
+including after a full cluster shutdown. Inspect Jira and GitLab for downstream
+effects and add `ymir_todo` to start a fresh batch when needed. Temporal history
+can be used to inspect the batch; deployments do not run a recovery scan.
+
+1. Publish the updated C10S agent, fetcher, and sweep images.
+2. For an existing Redis installation, suspend the old fetcher and sweep
+   CronJobs and let outstanding Jobs finish. Stop any other legacy triage
+   queue producers. Let the workers finish queued and in-flight requests, then scale
+   `deployment/triage-agent` to zero. After shutdown, verify that
+   `triage_queue`, `triage_queue_todo`, and `triage_queue_delayed` are empty.
+   Shutdown can put an unfinished request back. Check the two lists with
+   `LLEN` and the delayed sorted set with `ZCARD` in Valkey. Reconcile Jira
+   labels, GitLab MRs, and incomplete legacy rebase sibling groups before deploying.
+3. Apply the updated manifests and verify that `deployment/triage-controller`
+   is ready. Resume any CronJobs you suspended and verify a Jira discovery request,
+   a postponed-issue retry, and a manual submission in Temporal. Retire the
+   scaled-down deployment. The downstream fix and reproducer queues remain
+   in Valkey.
+
+To roll back, suspend the fetcher and sweep CronJobs and stop other sources
+of new triage requests. Reconcile accepted triage and package-stream workflows
+and their downstream effects before switching to the previous release.
+Restore unfinished work using Jira and GitLab.
+
+### Sustaining triage deployment
+
+Before the first Temporal deployment, include the Sustaining fetchers in the
+producer pause above. Drain `triage_queue_sustaining`,
+`triage_queue_sustaining_todo`, and `triage_queue_delayed_sustaining`. Scale
+`deployment/triage-agent-sustaining` to zero and recheck those queues after
+shutdown. The namespace needs the `vertex-key-sustaining` Secret with the
+`jotnar-vertex-sustaining.json` key.
+
+Run the normal `make deploy`. It applies the Sustaining fix workers and
+Temporal fetchers. Once the shared Temporal controller and Sustaining fix
+workers are ready, delete the scaled-down legacy deployment if it exists.
 
 ## Triggering the Pipeline Manually
 
-To push a Jira issue into the triage queue (e.g. to force CVE triage):
+Submit a Jira issue to Temporal using the controller:
 
 ```bash
 make process ISSUE=RHEL-XXXX
-# Sustaining bucket (only consumed by sustaining triage deployments):
+make process ISSUE=RHEL-XXXX FORCE_CVE_TRIAGE=true
 make process ISSUE=RHEL-XXXX SUSTAINING=true
-# or:
-oc rsh deployment/valkey valkey-cli --tls \
-  --cert /tls/tls.crt --key /tls/tls.key \
-  --cacert /etc/pki/service-ca/service-ca.crt \
-  LPUSH triage_queue '{"metadata": {"issue": "RHEL-XXXXXX", "force_cve_triage": true}}'
+make retry-triage ISSUE=RHEL-XXXX SUSTAINING=true
 ```
-
-Set `force_cve_triage` to `false` for a normal triage run. This mirrors the `make trigger-pipeline` target used locally.
 
 ### Triggering a reproducer job
 
@@ -607,15 +722,13 @@ Run these from the `openshift/` directory (they shell into the `valkey` pod via 
 Each `show-*-queue` target lists the Jira issue keys currently waiting in a queue, oldest-first (next to be popped). Every input queue has a priority twin (`<queue>_todo`) that the agents drain first for `ymir_todo`-triggered tasks, so those targets print the `_todo` queue before the normal one.
 
 ```bash
-make show-triage-queue          # triage_queue_todo + triage_queue
-make show-triage-queue-sustaining    # sustaining triage queues
 make show-rebase-queue-c9s      # rebase_queue_c9s_todo + rebase_queue_c9s
 make show-rebase-queue-c10s     # rebase_queue_c10s_todo + rebase_queue_c10s
 make show-backport-queue-c9s    # backport_queue_c9s_todo + backport_queue_c9s
 make show-backport-queue-c10s   # backport_queue_c10s_todo + backport_queue_c10s
 make show-rebuild-queue-c9s     # rebuild_queue_c9s_todo + rebuild_queue_c9s
 make show-rebuild-queue-c10s    # rebuild_queue_c10s_todo + rebuild_queue_c10s
-make show-*-queue-sustaining    # the same for every *_sustaining downstream queue
+make show-backport-queue-c9s-sustaining  # Sustaining backport queue and its priority twin
 make show-reproducer-queue      # reproducer_queue_todo + reproducer_queue
 make show-clarification-queue   # clarification_needed_queue (no priority twin)
 make show-error-list            # per-issue / per-tool-error breakdown via scripts/error_list.py (open issues only)
@@ -627,14 +740,14 @@ make show-error-list INCLUDE_CLOSED=true  # also entries of closed Jira issues
 Each `logs-*` target follows (`oc logs -f`) the corresponding deployment's pod:
 
 ```bash
-make logs-triage           # triage-agent
+make logs-triage           # triage-controller
 make logs-backport-c9s     # backport-agent-c9s
 make logs-backport-c10s    # backport-agent-c10s
 make logs-rebase-c9s       # rebase-agent-c9s
 make logs-rebase-c10s      # rebase-agent-c10s
 make logs-rebuild-c9s      # rebuild-agent-c9s
 make logs-rebuild-c10s     # rebuild-agent-c10s
-make logs-triage-sustaining    # same for every *-sustaining deployment
+make logs-backport-c9s-sustaining  # backport-agent-c9s-sustaining
 make logs-reproducer       # reproducer-agent
 make logs-mcp              # mcp-gateway
 make logs-valkey           # valkey

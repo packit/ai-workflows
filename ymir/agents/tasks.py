@@ -78,19 +78,6 @@ def manual_branch_creation_comment(package: str, branch: str, primary_issue: str
     )
 
 
-class ManualBranchCreationRequired(FrameworkError):
-    """An existing task must wait for a maintainer to create its target branch."""
-
-    def __init__(self, package: str, branch: str, jira_issues: list[str]):
-        self.package = package
-        self.branch = branch
-        self.jira_issues = list(dict.fromkeys(jira_issues))
-        super().__init__(
-            manual_branch_creation_comment(package, branch, self.jira_issues[0]),
-            is_retryable=False,
-        )
-
-
 class ZstreamBranchPolicyRejected(FrameworkError):
     """A new z-stream branch was rejected by the dist-git check-in policy."""
 
@@ -152,47 +139,6 @@ def discard_policy_rejection_details(error: BaseException) -> None:
     if isinstance(additional_context, dict):
         additional_context.pop("user_message", None)
         additional_context.pop("raw_stderr", None)
-
-
-async def handle_manual_branch_creation_required(
-    error: ManualBranchCreationRequired,
-    *,
-    agent_type: str,
-    triaged_label: str,
-    dry_run: bool,
-    user_triggered: bool,
-    primary_comment: str | None = None,
-) -> None:
-    """Hold a queued group without treating the maintainer policy as a failed task."""
-    if dry_run:
-        logger.info("[DRY-RUN] %s", error)
-        return
-    # Keep the primary's in-progress marker until every sibling is held.
-    for issue in [*error.jira_issues[1:], error.jira_issues[0]]:
-        await set_jira_labels(
-            jira_issue=issue,
-            labels_to_add=[triaged_label, JiraLabels.MANUAL_BRANCH_NEEDED.value],
-            labels_to_remove=[JiraLabels.TRIAGE_IN_PROGRESS.value],
-            user_triggered=user_triggered,
-            critical=True,
-        )
-    try:
-        async with mcp_tools(os.environ["MCP_GATEWAY_URL"]) as gateway_tools:
-            for issue in error.jira_issues:
-                try:
-                    await comment_in_jira(
-                        jira_issue=issue,
-                        agent_type=agent_type,
-                        comment_text=primary_comment
-                        if issue == error.jira_issues[0] and primary_comment
-                        else str(error),
-                        available_tools=gateway_tools,
-                        user_triggered=user_triggered,
-                    )
-                except Exception:
-                    logger.warning("Could not post manual branch hold comment on %s", issue, exc_info=True)
-    except Exception:
-        logger.warning("Could not connect to post manual branch hold comments", exc_info=True)
 
 
 async def _check_zstream_branch_consistency(
@@ -2055,6 +2001,8 @@ async def clone_and_prep_sources(
     jira_issue: str,
     ref: str | None = None,
     dist_git_namespace: str | None = None,
+    *,
+    workspace: Path | None = None,
 ) -> tuple[Path, Path, bool, str | None]:
     """
     Clone dist-git repo and run centpkg/rhpkg sources + prep.
@@ -2069,10 +2017,15 @@ async def clone_and_prep_sources(
     When *ref* is provided (a commit SHA), the repo is cloned with all
     refs and that specific commit is checked out.  This is used when the
     target branch does not exist yet but we know the base commit from Koji.
+    Pass *workspace* to use an execution-owned directory for the checkout.
     """
     if not jira_issue or Path(jira_issue).is_absolute() or ".." in jira_issue:
         raise ValueError(f"Invalid jira_issue: {jira_issue}")
-    working_dir = Path(os.environ["GIT_REPO_BASEPATH"]) / APPLICABILITY_DIR / jira_issue
+    working_dir = (
+        workspace
+        if workspace is not None
+        else Path(os.environ["GIT_REPO_BASEPATH"]) / APPLICABILITY_DIR / jira_issue
+    )
     if working_dir.is_dir():
         _force_rmtree(working_dir)
     working_dir.mkdir(parents=True, exist_ok=True)

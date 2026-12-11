@@ -54,17 +54,6 @@ suspend-jira-issue-fetcher-todo:
 unsuspend-jira-issue-fetcher-todo:
 	oc patch cronjob jira-issue-fetcher-todo --type merge -p '{"spec":{"suspend":false}}'
 
-suspend-jira-issue-fetcher-sustaining:
-	oc patch cronjob jira-issue-fetcher-sustaining --type merge -p '{"spec":{"suspend":true}}'
-	oc patch cronjob jira-issue-fetcher-todo-sustaining --type merge -p '{"spec":{"suspend":true}}'
-
-unsuspend-jira-issue-fetcher-sustaining:
-	oc patch cronjob jira-issue-fetcher-sustaining --type merge -p '{"spec":{"suspend":false}}'
-	oc patch cronjob jira-issue-fetcher-todo-sustaining --type merge -p '{"spec":{"suspend":false}}'
-
-show-triage-queue:
-	$(call show_queue,triage_queue)
-
 show-rebase-queue-c9s:
 	$(call show_queue,rebase_queue_c9s)
 
@@ -85,9 +74,6 @@ show-rebuild-queue-c10s:
 
 show-clarification-queue:
 	$(call show_single_queue,clarification_needed_queue)
-
-show-triage-queue-sustaining:
-	$(call show_queue,triage_queue_sustaining)
 
 show-backport-queue-c9s-sustaining:
 	$(call show_queue,backport_queue_c9s_sustaining)
@@ -116,22 +102,18 @@ show-error-list:
 	@oc exec deployment/valkey -- valkey-cli --tls --cert /tls/tls.crt --key /tls/tls.key --cacert /etc/pki/service-ca/service-ca.crt --no-raw LRANGE error_list 0 -1 | python3 scripts/error_list.py --file - $(if $(filter true TRUE 1 yes YES,$(INCLUDE_CLOSED)),--include-closed)
 
 # Requeue a specific error_list entry (by the [id=...] shown in show-error-list)
-# onto its priority trigger queue, clearing all ymir_* labels first and
-# resetting attempts to 0. By default it
-# avoids user-triggered maintainer feedback; set USER_TRIGGERED=true to opt in.
+# via Temporal for historical triage or its priority queue for downstream work.
+# Set USER_TRIGGERED=true to opt in to maintainer feedback.
 # Required: ERROR_ID
 requeue-error:
 	@if [ -z "$(ERROR_ID)" ]; then \
 		echo "Usage: make requeue-error ERROR_ID=42 [USER_TRIGGERED=true]"; \
 		exit 1; \
 	fi
-	python3 scripts/requeue_error.py $(ERROR_ID) $(if $(filter true TRUE 1 yes YES,$(USER_TRIGGERED)),--user-triggered)
+	python3 scripts/requeue_error.py $(ERROR_ID) $(if $(filter true TRUE 1 yes YES,$(USER_TRIGGERED)),--user-triggered) $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),--bucket sustaining)
 
 logs-triage:
-	oc logs -f deployment/triage-agent
-
-logs-triage-sustaining:
-	oc logs -f deployment/triage-agent-sustaining
+	oc logs -f deployment/triage-controller
 
 logs-backport-c9s:
 	oc logs -f deployment/backport-agent-c9s
@@ -187,19 +169,21 @@ logs-redis-commander:
 logs-otel-collector:
 	oc logs -f deployment/otel-collector
 
-# `SUSTAINING=true` routes the task to the sustaining triage queue (only the
-# sustaining triage deployments consume it).
-TRIAGE_QUEUE_NAME := $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),triage_queue_sustaining,triage_queue)
-
 process:
 	@if [ -z "$(ISSUE)" ]; then \
 		echo "ERROR: ISSUE parameter is required. Usage: make process ISSUE=RHEL-XXXX [SUSTAINING=true]"; \
 		exit 1; \
 	fi
-	@echo "Pushing $(ISSUE) to $(TRIAGE_QUEUE_NAME)..."
-	@oc exec deployment/valkey -- valkey-cli --tls --cert /tls/tls.crt --key /tls/tls.key --cacert /etc/pki/service-ca/service-ca.crt LPUSH $(TRIAGE_QUEUE_NAME) \
-		'{"metadata":{"issue":"$(ISSUE)"},"attempts":0,"user_triggered":false}'
-	@echo "✓ Task queued successfully. View queue with: make show-triage-queue$(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),-sustaining,)"
+	oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin submit "$(ISSUE)" \
+		$(if $(filter true,$(FORCE_CVE_TRIAGE)),--force-cve-triage) $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),--bucket sustaining)
+
+retry-triage:
+	@if [ -z "$(ISSUE)" ]; then \
+		echo "Usage: make retry-triage ISSUE=RHEL-XXXX [WAIT=true]"; \
+		exit 1; \
+	fi
+	oc exec deployment/triage-controller -- python3 -m ymir.agents.triage.admin submit "$(ISSUE)" \
+		--retry-errored $(if $(filter true,$(WAIT)),--wait) $(if $(filter true TRUE 1 yes YES,$(SUSTAINING)),--bucket sustaining)
 
 # Manually enqueue a reproducer job (also when TRIAGE_ENQUEUE_REPRODUCER=false).
 # Same interface as the local `make trigger-reproducer` target.
@@ -276,22 +260,19 @@ unsuspend-sweeps:
 	run-mr-cleanup \
 	suspend-jira-issue-fetcher unsuspend-jira-issue-fetcher \
 	suspend-jira-issue-fetcher-todo unsuspend-jira-issue-fetcher-todo \
-	suspend-jira-issue-fetcher-sustaining unsuspend-jira-issue-fetcher-sustaining \
-	show-triage-queue show-rebase-queue-c9s show-rebase-queue-c10s \
+	show-rebase-queue-c9s show-rebase-queue-c10s \
 	show-backport-queue-c9s show-backport-queue-c10s \
 	show-rebuild-queue-c9s show-rebuild-queue-c10s \
-	show-triage-queue-sustaining \
 	show-rebase-queue-c9s-sustaining show-rebase-queue-c10s-sustaining \
 	show-backport-queue-c9s-sustaining show-backport-queue-c10s-sustaining \
 	show-rebuild-queue-c9s-sustaining show-rebuild-queue-c10s-sustaining \
 	show-clarification-queue show-reproducer-queue show-error-list requeue-error \
 	logs-triage logs-backport-c9s logs-backport-c10s \
 	logs-rebase-c9s logs-rebase-c10s logs-rebuild-c9s logs-rebuild-c10s \
-	logs-triage-sustaining \
 	logs-backport-c9s-sustaining logs-backport-c10s-sustaining \
 	logs-rebase-c9s-sustaining logs-rebase-c10s-sustaining \
 	logs-rebuild-c9s-sustaining logs-rebuild-c10s-sustaining \
 	logs-reproducer logs-mcp logs-valkey logs-phoenix \
-	logs-redis-commander logs-otel-collector process trigger-reproducer \
+	logs-redis-commander logs-otel-collector process retry-triage trigger-reproducer \
 	run-sweep-dependency run-sweep-y-stream run-sweep-pr-pending run-sweep-no-patch \
 	suspend-sweeps unsuspend-sweeps

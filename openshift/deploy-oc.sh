@@ -12,6 +12,15 @@ apply() {
     oc apply -n jotnar-ymir--jotnar-ymir -f "$1"
 }
 
+apply_temporal_tls_deployment() {
+    local manifest
+    # Track the current bundle even when resuming an interrupted deploy.
+    manifest=$(oc patch --local -f "$1" --type=merge -o yaml \
+        -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"ymir.redhat.com/temporal-tls-revision\":\"$temporal_tls_revision\"}}}}}") ||
+        return 1
+    printf '%s\n' "$manifest" | oc apply -n jotnar-ymir--jotnar-ymir -f -
+}
+
 wait_for_imported_tags() {
     local image=$1
     local max_retries=30
@@ -186,12 +195,35 @@ apply configmap-service-ca.yml
 # Shared ConfigMaps
 apply configmap-agents-env.yml
 apply configmap-chat-env.yml
-# Sustaining bucket config.
 apply configmap-agents-env-sustaining.yml
 apply configmap-chat-env-sustaining.yml
 apply configmap-endpoints-env.yml
 apply configmap-jira-env.yml
 apply configmap-kerberos-env.yml
+apply configmap-temporal-triage-env.yml
+
+# Temporal and its cluster-local database
+apply imagestream-temporal.yml
+import_image temporal
+temporal_db_secret=$(oc get secret temporal-db --ignore-not-found -o name)
+if [ -z "$temporal_db_secret" ]; then
+    temporal_db_password=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+    printf '%s' "$temporal_db_password" | oc create secret generic temporal-db --from-file=password=/dev/stdin
+    unset temporal_db_password
+fi
+apply networkpolicy-temporal.yml
+apply networkpolicy-temporal-db.yml
+apply configmap-temporal-db-init.yml
+apply pvc-temporal-db-data.yml
+apply service-temporal-db.yml
+apply deployment-temporal-db.yml
+apply configmap-temporal-dynamic-config.yml
+apply service-temporal.yml
+temporal_tls_revision=$(sh scripts/create_temporal_tls_secret.sh jotnar-ymir--jotnar-ymir)
+apply_temporal_tls_deployment deployment-temporal.yml
+oc rollout status deployment/temporal --timeout=5m
+temporal_namespace_job=$(oc create -f job-temporal-namespace.yml -o name)
+oc wait --for=condition=complete "$temporal_namespace_job" --timeout=3m
 
 # Phoenix PostgreSQL database
 apply imagestream-phoenix-db.yml
@@ -252,7 +284,10 @@ apply deployment-api.yml
 # BeeAI Agents
 apply imagestream-beeai-agent.yml
 import_image beeai-agent
-apply deployment-triage-agent.yml
+apply serviceaccount-triage-controller.yml
+apply role-triage-controller.yml
+apply rolebinding-triage-controller.yml
+apply_temporal_tls_deployment deployment-triage-controller.yml
 apply deployment-backport-agent-c9s.yml
 apply deployment-backport-agent-c10s.yml
 apply deployment-rebase-agent-c9s.yml
@@ -262,9 +297,6 @@ apply deployment-rebuild-agent-c10s.yml
 apply deployment-reproducer-agent.yml
 apply deployment-mr-consolidation-agent-c9s.yml
 apply deployment-mr-consolidation-agent-c10s.yml
-
-# Sustaining bucket (SUSTAINING=true).
-apply deployment-triage-agent-sustaining.yml
 apply deployment-backport-agent-c9s-sustaining.yml
 apply deployment-backport-agent-c10s-sustaining.yml
 apply deployment-rebase-agent-c9s-sustaining.yml
@@ -274,18 +306,19 @@ apply deployment-rebuild-agent-c10s-sustaining.yml
 apply deployment-mr-consolidation-agent-c9s-sustaining.yml
 apply deployment-mr-consolidation-agent-c10s-sustaining.yml
 
+# Wait for the controller before starting Jira producers.
+oc rollout status deployment/triage-controller --timeout=5m
+
 # Jira Issue Fetcher
 apply imagestream-jira-issue-fetcher.yml
 import_image jira-issue-fetcher
 apply configmap-jira-issue-fetcher-env.yml
 apply configmap-jira-issue-fetcher-filter-env.yml
 apply configmap-jira-issue-fetcher-todo-env.yml
-apply cronjob-jira-issue-fetcher.yml
-apply cronjob-jira-issue-fetcher-todo.yml
-
-# Sustaining fetchers (CronJobs stay suspended until routing is enabled).
 apply configmap-jira-issue-fetcher-filter-env-sustaining.yml
 apply configmap-jira-issue-fetcher-todo-env-sustaining.yml
+apply cronjob-jira-issue-fetcher.yml
+apply cronjob-jira-issue-fetcher-todo.yml
 apply cronjob-jira-issue-fetcher-sustaining.yml
 apply cronjob-jira-issue-fetcher-todo-sustaining.yml
 

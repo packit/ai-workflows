@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: temporal-triage-env
+data:
+  TEMPORAL_ADDRESS: temporal:7233
+  TEMPORAL_NAMESPACE: default
+  TEMPORAL_TRIAGE_CONTROL_QUEUE: ymir-triage-control
+  TEMPORAL_TLS_SERVER_CA_CERT_PATH: /etc/temporal-tls/ca.crt
+  TEMPORAL_TLS_CLIENT_CERT_PATH: /etc/temporal-tls/client.crt
+  TEMPORAL_TLS_CLIENT_KEY_PATH: /etc/temporal-tls/client.key
+  YMIR_TRIAGE_MAX_ACTIVE_PODS: "6"
+  YMIR_TRIAGE_PROVISION_TIMEOUT_SECONDS: "10800"
+  YMIR_TRIAGE_ANALYSIS_TIMEOUT_SECONDS: "2580"
+  YMIR_TRIAGE_SIBLING_WINDOW_SECONDS: "1200"

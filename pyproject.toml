@@ -27,6 +27,7 @@ test = [
     "koji",
     "pyforgejo==2.0.4",
     "unidiff>=0.7.0",
+    "uvicorn",
 ]
 
 [project.scripts]

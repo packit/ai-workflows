@@ -1,4 +1,6 @@
-FROM quay.io/centos/centos:stream10
+FROM docker.io/temporalio/admin-tools:1.32.2 AS temporal-cli
+
+FROM quay.io/centos/centos:stream10 AS agent
 
 RUN dnf -y install epel-release \
     && dnf config-manager --set-enabled crb \
@@ -86,8 +88,11 @@ COPY openinference-reasoning.patch /tmp
 COPY openinference-streaming.patch /tmp
 
 RUN pip3 install --no-cache-dir \
+      "temporalio==1.32.0" \
       "litellm<1.106.0,!=1.82.7,!=1.82.8,!=1.92.0" \
       beeai-framework[vertexai,mcp,duckduckgo]==0.1.85 \
+      "pydantic-ai-slim[anthropic,google,openai]==2.30.0" \
+      "anthropic<1" "google-genai<3" \
       google-cloud-aiplatform \
       openinference-instrumentation-beeai==0.1.21 \
       arize-phoenix-otel \
@@ -129,6 +134,8 @@ RUN dnf -y install catatonit \
 COPY ymir/agents/ /home/beeai/ymir/agents/
 COPY ymir/tools/ /home/beeai/ymir/tools/
 COPY ymir/common/ /home/beeai/ymir/common/
+COPY ymir/jira_issue_fetcher/ /home/beeai/ymir/jira_issue_fetcher/
+COPY openshift/templates/temporal-worker-pod.yml /home/beeai/temporal-worker-pod.yml
 RUN chgrp -R root /home/beeai && chmod -R g+rwX /home/beeai
 
 # Set up GitLab SSH host keys
@@ -158,3 +165,15 @@ RUN git config --global user.email "redhat-ymir-agent@redhat.com" \
 
 ENTRYPOINT ["/usr/libexec/catatonit/catatonit", "--"]
 CMD ["/bin/bash"]
+
+FROM agent AS temporal-worker
+
+FROM temporal-worker AS podman-controller
+USER root
+RUN dnf -y install podman-remote && dnf clean all
+USER beeai
+
+FROM podman-controller AS triage-e2e
+COPY --from=temporal-cli /usr/local/bin/temporal /usr/local/bin/temporal
+
+FROM agent AS runtime

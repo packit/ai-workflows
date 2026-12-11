@@ -363,6 +363,59 @@ def test_blank_blockers_field_does_not_swallow_the_note():
     assert resolved_blocker_key(parsed.blocker_references, parsed.pending_issues) == "RHEL-67890"
 
 
+def test_unicode_whitespace_before_the_blocker_still_parses():
+    """Whitespace that is not ASCII still separates the colon from the value.
+
+    Blocker references are published untrimmed, and a non-breaking space
+    an entry starts with matches neither ``[ \\t]`` nor ``\\S``: with an
+    ASCII-only prefix the whole ``*Blockers*`` line was unmatchable, so
+    every sweep errored instead of acting on the PR/MR URL or key it
+    carried — a postponed ticket could never be swept again once its fix
+    merged.
+    """
+    from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
+
+    mr_url = "https://gitlab.com/redhat/centos-stream/rpms/pkg/-/merge_requests/42"
+    comment = make_ymir_comment(
+        resolution="postponed_pr_pending",
+        summary="Waiting for the fix MR to be merged",
+        pending_issues=["RHEL-67890"],
+        blocker_reference=f"\N{NO-BREAK SPACE}{mr_url}",
+    )
+    parsed = parse_ymir_comment(make_issue(comments=[comment]))
+    assert parsed.blocker_references == [mr_url]
+
+    comment = make_ymir_comment(
+        resolution="postponed_dependency",
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+        pending_issues=["RHEL-67890"],
+        blocker_reference="\N{NO-BREAK SPACE}RHEL-67890",
+    )
+    parsed = parse_ymir_comment(make_issue(comments=[comment]))
+    # The parsed key equals what the guard resolves from the raw entry:
+    # str.strip() understands Unicode whitespace on both sides.
+    assert parsed.blocker_references == ["RHEL-67890"]
+    assert (
+        resolved_blocker_key(parsed.blocker_references, parsed.pending_issues)
+        == resolved_blocker_key(["\N{NO-BREAK SPACE}RHEL-67890"], parsed.pending_issues)
+        == "RHEL-67890"
+    )
+
+    # A no-break-space-only Blockers value is still no blockers at all —
+    # the capture must not swallow the postponement note on the next line.
+    comment = make_ymir_comment(
+        resolution="postponed_dependency",
+        summary="Rebuild of pkg waiting for dep to land in c9s buildroot",
+        pending_issues=["RHEL-67890"],
+        blocker_reference="\N{NO-BREAK SPACE}",
+    )
+    parsed = parse_ymir_comment(make_issue(comments=[comment]))
+    assert parsed.blocker_references is None
+    assert parsed.pending_issues == ["RHEL-67890"]
+    assert "monitored by Ymir" not in (parsed.summary or "")
+    assert resolved_blocker_key(parsed.blocker_references, parsed.pending_issues) == "RHEL-67890"
+
+
 def test_resolved_blocker_key_prefers_blockers_over_pending():
     assert resolved_blocker_key(["RHEL-1"], ["RHEL-2"]) == "RHEL-1"
 

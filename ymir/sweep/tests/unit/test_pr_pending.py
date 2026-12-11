@@ -5,9 +5,9 @@ import sentry_sdk
 from flexmock import flexmock
 
 from ymir.common.models import GitlabMergeRequestState
-from ymir.sweep.comment_parser import CommentData
+from ymir.sweep.comment_parser import CommentData, parse_ymir_comment
 from ymir.sweep.pr_pending import _GITHUB_PR_RE, _GITLAB_MR_RE, PRPendingSweep
-from ymir.sweep.tests.unit.conftest import make_issue
+from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
 
 # ---------------------------------------------------------------------------
 # URL regexes
@@ -142,6 +142,31 @@ async def test_unblocked_when_gitlab_mr_merged(monkeypatch):
 
     issue = make_issue()
     result = await PRPendingSweep().is_unblocked(issue, _comment_data())
+
+    assert result.action == "unblocked"
+    assert _GITLAB_MR_URL in result.detail
+
+
+@pytest.mark.asyncio
+async def test_unblocked_when_nb_space_precedes_the_mr_url(monkeypatch):
+    """A non-breaking space before the URL must not strand a merged MR.
+
+    The producer publishes blocker references untrimmed, and an entry
+    starting with a no-break space used to make the ``*Blockers*`` line
+    unmatchable: the sweep then errored before ever asking GitLab and
+    the ticket stayed postponed even after its fix merged. Rendering and
+    parsing go through the real formatter and comment parser here.
+    """
+    _mock_gitlab_api_get(GitlabMergeRequestState.MERGED, monkeypatch)
+
+    comment = make_ymir_comment(
+        resolution="postponed_pr_pending",
+        summary="Waiting for the fix MR to be merged",
+        pending_issues=["RHEL-12345"],
+        blocker_reference=f"\N{NO-BREAK SPACE}{_GITLAB_MR_URL}",
+    )
+    issue = make_issue(comments=[comment])
+    result = await PRPendingSweep().is_unblocked(issue, parse_ymir_comment(issue))
 
     assert result.action == "unblocked"
     assert _GITLAB_MR_URL in result.detail

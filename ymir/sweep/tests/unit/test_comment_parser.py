@@ -280,6 +280,31 @@ def test_resolved_blocker_key_skips_blank_blocker_entries():
     assert resolved_blocker_key(["  "], ["RHEL-67890"]) == "RHEL-67890"
 
 
+def test_resolved_blocker_key_splits_commas_inside_entries():
+    """A comma glued into a raw entry splits exactly like the rendered line.
+
+    The producer comma-joins blocker entries onto one line and the sweep
+    parser comma-splits it again, so raw [",RHEL-67890"] is published and
+    re-parsed as two tokens; the resolver must split raw entries too, or
+    the guard would check the glued-up string while the sweep waits on
+    the real tracker. A malformed first token still decides, exactly as
+    for entries without commas — the sweep then reports an error instead
+    of looking further, so deferring to a later token would make the two
+    sides act on different trackers again.
+    """
+    assert resolved_blocker_key([",RHEL-67890"], None) == "RHEL-67890"
+    assert resolved_blocker_key(["RHEL-1, RHEL-2"], None) == "RHEL-1"
+    assert resolved_blocker_key(["garbage,RHEL-67890"], None) == "garbage"
+
+
+def test_resolved_blocker_key_comma_split_matches_parsed_tokens():
+    """The token order of raw entries equals the parsed Blockers line."""
+    raw = [" ,RHEL-1 ", "RHEL-2, garbage"]
+    # Rendered line: "*Blockers*:  ,RHEL-1 ,RHEL-2, garbage"
+    parsed = ["", "RHEL-1", "RHEL-2", "garbage"]
+    assert resolved_blocker_key(raw, None) == resolved_blocker_key(parsed, None) == "RHEL-1"
+
+
 def test_resolved_blocker_key_blank_blockers_fall_back_to_pending():
     """All-blank blocker entries resolve like a missing Blockers line."""
     assert resolved_blocker_key(["", "  "], ["RHEL-67890"]) == "RHEL-67890"

@@ -5081,6 +5081,29 @@ async def test_blank_blocker_entries_never_decide_the_guard(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_comma_glued_blocker_entry_is_split_like_the_comment(monkeypatch, tmp_path):
+    """A comma inside a raw entry is split exactly as rendering will make it.
+
+    The Blockers line is comma-joined from the raw list and comma-split
+    again during parsing, so [",RHEL-DEP"] publishes ['', 'RHEL-DEP']
+    downstream. The guard must select the same surviving token as the
+    sweep, or the glued-up string would be checked instead of the real
+    tracker, and a dropped fix behind it would loop the ticket.
+    """
+    state, captured = await _run_postponed_comment_step(
+        monkeypatch,
+        tmp_path,
+        dep_status="Done",
+        blocker_key="RHEL-DEP",
+        blocker_refs=[",RHEL-DEP"],
+    )
+
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
+    assert captured["fetched_issues"] == ["RHEL-DEP"]
+    assert "RHEL-DEP" in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
 async def test_all_blank_blockers_fall_back_to_pending_in_the_guard(monkeypatch, tmp_path):
     """Wholly blank blockers resolve like absent ones — pending decides.
 

@@ -74,14 +74,17 @@ def resolved_blocker_key(
     Faithful to the round-trip the published comment goes through between
     ``PostponedData.format_for_comment()`` (the producer) and the sweep
     comment parser (the consumer): blocker references are rendered on one
-    ``*Blockers*`` line and re-split with surrounding whitespace stripped,
-    and the FIRST one is what the sweep acts on — even malformed (it then
-    reports an error instead of looking further). Pending issues are
-    rendered as bullet lines, and only entries forming an exact key
-    survive the bullet regex — padded or malformed entries never reach a
-    sweep, so they must never decide the guard here either. Blank blocker
-    entries parse out of comma-split Blockers lines that start with (or
-    contain only) separators, e.g. ``*Blockers*: ,RHEL-123``; they are
+    comma-joined ``*Blockers*`` line and re-split on the same commas with
+    surrounding whitespace stripped, so a comma GLUED INTO a raw entry —
+    e.g. ``",RHEL-123"`` — survives to the sweep as its own first token;
+    resolve raw entries with the same comma split or the two sides can act
+    on different trackers. The FIRST token is what the sweep acts on —
+    even malformed (it then reports an error instead of looking further).
+    Pending issues are rendered as bullet lines, and only entries forming
+    an exact key survive the bullet regex — padded or malformed entries
+    never reach a sweep, so they must never decide the guard here either.
+    Blank tokens parse out of comma-split Blockers lines that start with
+    (or contain only) separators, e.g. ``*Blockers*: ,RHEL-123``; they are
     treated as absent, never selected.
 
     This is the shared comment protocol between the triage agent (whose
@@ -92,8 +95,9 @@ def resolved_blocker_key(
     ``ymir.sweep`` would break the agent inside the image.
     """
     for entry in blocker_references or []:
-        if entry.strip():
-            return entry.strip()
+        for token in entry.split(","):
+            if token.strip():
+                return token.strip()
     for entry in pending_issues or []:
         if PENDING_ISSUE_KEY_RE.fullmatch(entry):
             return entry

@@ -3541,12 +3541,13 @@ async def run_workflow(
                 postponement_data = state.triage_result.data
                 state.dependency_drop_checked = True
                 # The sweep resolves the blocker from the fields AS RENDERED
-                # and re-parsed (whitespace-stripped blocker entries; pending
-                # entries only when they survive the bullet regex). Resolve
-                # with the sweep's own function so padding or malformed
-                # entries cannot make this guard check a different tracker
-                # than the one the sweep will wait on — the optional,
-                # unpublished dependency_issue never participates.
+                # and re-parsed (comma-split Blockers line tokens with the
+                # surrounding whitespace stripped; pending entries only when
+                # they survive the bullet regex). Resolve with the sweep's
+                # own function so padding, comma-glued or malformed entries
+                # cannot make this guard check a different tracker than the
+                # one the sweep will wait on — the optional, unpublished
+                # dependency_issue never participates.
                 dep_issue_key = resolved_blocker_key(
                     getattr(postponement_data, "blocker_references", None),
                     getattr(postponement_data, "pending_issues", None),

@@ -14,6 +14,7 @@ from beeai_framework.tools import ToolError
 from beeai_framework.tools.errors import ToolInputValidationError
 from flexmock import flexmock
 from ogr.abstract import PRStatus
+from ogr.exceptions import GitlabAPIException
 from ogr.services.gitlab import GitlabService
 from ogr.services.gitlab.project import GitlabProject
 
@@ -21,6 +22,7 @@ from ymir.common import constants, http_utils
 from ymir.common.constants import GITLAB_MR_PAGE_SIZE
 from ymir.common.models import OpenMergeRequestResult
 from ymir.tools.privileged import gitlab as gitlab_module
+from ymir.tools.privileged import gitlab as gitlab_tool_module
 from ymir.tools.privileged import reviewer_resolver as _resolver
 from ymir.tools.privileged.gitlab import (
     MAX_PATCH_CONTENT_LENGTH,
@@ -34,16 +36,23 @@ from ymir.tools.privileged.gitlab import (
     GetAuthorizedCommentsFromMergeRequestTool,
     GetFailedPipelineJobsFromMergeRequestTool,
     GetGitlabProjectIdTool,
+    GetMergeRequestCommitMessagesTool,
+    GetMergeRequestDetailsTool,
+    GetMergeRequestDiscussionsTool,
     GetPatchFromUrlFullTool,
     GetPatchFromUrlTool,
+    GetPipelineJobTraceTool,
     GetRemoteBranchHeadTool,
     ListProjectMergeRequestsTool,
     OpenMergeRequestTool,
     PushToRemoteRepositoryTool,
+    RemoveMergeRequestLabelsTool,
+    ResolveMergeRequestDiscussionTool,
     ResolveQeReviewersTool,
     ResolveReviewersTool,
     RetryPipelineJobTool,
     SetMergeRequestReviewersTool,
+    UpdateMergeRequestCommentTool,
     _get_api_diff_url,
     _get_git_auth_args,
     _parse_merge_request_url,
@@ -902,15 +911,11 @@ async def test_push_to_remote_repository():
 @pytest.mark.asyncio
 async def test_add_merge_request_labels(merge_request_url, expected_project_path):
     labels = ["test-label-1", "test-label-2"]
-
-    # Mock the merge request object
-    mr_mock = flexmock()
-    mr_mock.should_receive("add_label").with_args("test-label-1").once()
-    mr_mock.should_receive("add_label").with_args("test-label-2").once()
+    update_args: list = []
 
     # Mock the project object
     project_mock = flexmock()
-    project_mock.should_receive("get_pr").and_return(mr_mock)
+    project_mock.should_receive("get_pr").and_return(_label_mr_mock(update_args))
 
     # Mock GitlabService.get_project_from_url
     flexmock(GitlabService).should_receive("get_project_from_url").with_args(
@@ -924,6 +929,8 @@ async def test_add_merge_request_labels(merge_request_url, expected_project_path
     ).result
 
     assert result == f"Successfully added labels {labels} to merge request {merge_request_url}"
+    # One server-side add_labels update; the full label list is never sent.
+    assert update_args == [(123, {"add_labels": "test-label-1,test-label-2"})]
 
 
 @pytest.mark.asyncio
@@ -933,6 +940,69 @@ async def test_add_merge_request_labels_invalid_url():
 
     with pytest.raises(Exception) as exc_info:
         await AddMergeRequestLabelsTool().run(
+            input={"merge_request_url": merge_request_url, "labels": labels}
+        )
+
+    assert "Could not parse merge request URL" in str(exc_info.value.__cause__)
+
+
+def _label_mr_mock(update_args: list):
+    manager = flexmock()
+    manager.should_receive("update").replace_with(lambda mr_id, data: update_args.append((mr_id, data)))
+    raw_pr_mock = flexmock(labels=["mr_testing_completed", "some-other-label"], manager=manager)
+    raw_pr_mock.should_receive("get_id").and_return(123)
+    raw_pr_mock.should_receive("save").never()
+    return flexmock(_raw_pr=raw_pr_mock)
+
+
+@pytest.mark.asyncio
+async def test_remove_merge_request_labels():
+    merge_request_url = "https://gitlab.com/redhat/rhel/rpms/bash/-/merge_requests/123"
+    labels = ["mr_testing_completed"]
+    update_args: list = []
+    project_mock = flexmock()
+    project_mock.should_receive("get_pr").and_return(_label_mr_mock(update_args))
+    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
+        url="https://gitlab.com/redhat/rhel/rpms/bash"
+    ).and_return(project_mock)
+
+    result = (
+        await RemoveMergeRequestLabelsTool().run(
+            input={"merge_request_url": merge_request_url, "labels": labels}
+        )
+    ).result
+
+    assert result == f"Successfully removed labels {labels} from merge request {merge_request_url}"
+    # Server-side remove_labels only; the full label list is never sent.
+    assert update_args == [(123, {"remove_labels": "mr_testing_completed"})]
+
+
+@pytest.mark.asyncio
+async def test_remove_and_add_merge_request_labels_in_one_update():
+    merge_request_url = "https://gitlab.com/redhat/rhel/rpms/bash/-/merge_requests/123"
+    update_args: list = []
+    project_mock = flexmock()
+    project_mock.should_receive("get_pr").and_return(_label_mr_mock(update_args))
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(project_mock)
+
+    await RemoveMergeRequestLabelsTool().run(
+        input={
+            "merge_request_url": merge_request_url,
+            "labels": ["a", "b"],
+            "add_labels": ["c"],
+        }
+    )
+
+    assert update_args == [(123, {"remove_labels": "a,b", "add_labels": "c"})]
+
+
+@pytest.mark.asyncio
+async def test_remove_merge_request_labels_invalid_url():
+    merge_request_url = "https://github.com/user/repo/pull/123"
+    labels = ["test-label"]
+
+    with pytest.raises(Exception) as exc_info:
+        await RemoveMergeRequestLabelsTool().run(
             input={"merge_request_url": merge_request_url, "labels": labels}
         )
 
@@ -975,6 +1045,74 @@ async def test_add_merge_request_comment():
     ).result
 
     assert result == f"Successfully added comment to merge request {merge_request_url}"
+
+
+@pytest.mark.asyncio
+async def test_update_merge_request_comment():
+    merge_request_url = "https://gitlab.com/redhat/rhel/rpms/bash/-/merge_requests/123"
+    note_id = 456
+    comment = "Updated comment text"
+
+    note = flexmock(body=None)
+    note.should_receive("save").once()
+
+    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
+        url=merge_request_url.rsplit("/-/merge_requests/", 1)[0],
+    ).and_return(
+        flexmock()
+        .should_receive("get_pr")
+        .and_return(
+            flexmock(
+                id=123,
+                _raw_pr=flexmock(
+                    notes=flexmock().should_receive("get").with_args(note_id).and_return(note).mock(),
+                ),
+            ),
+        )
+        .mock()
+    )
+
+    result = (
+        await UpdateMergeRequestCommentTool().run(
+            input={"merge_request_url": merge_request_url, "note_id": note_id, "comment": comment}
+        )
+    ).result
+
+    assert result == f"Successfully updated comment {note_id} on merge request {merge_request_url}"
+    assert note.body == comment
+
+
+@pytest.mark.asyncio
+async def test_update_merge_request_comment_note_not_found():
+    merge_request_url = "https://gitlab.com/redhat/rhel/rpms/bash/-/merge_requests/123"
+    note_id = 999
+
+    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
+        url=merge_request_url.rsplit("/-/merge_requests/", 1)[0],
+    ).and_return(
+        flexmock()
+        .should_receive("get_pr")
+        .and_return(
+            flexmock(
+                id=123,
+                _raw_pr=flexmock(
+                    notes=flexmock()
+                    .should_receive("get")
+                    .with_args(note_id)
+                    .and_raise(gitlab.GitlabGetError("404 Not Found"))
+                    .mock(),
+                ),
+            ),
+        )
+        .mock()
+    )
+
+    with pytest.raises(ToolError) as exc_info:
+        await UpdateMergeRequestCommentTool().run(
+            input={"merge_request_url": merge_request_url, "note_id": note_id, "comment": "x"}
+        )
+
+    assert f"Note {note_id} not found on merge request {merge_request_url}" in str(exc_info.value.__cause__)
 
 
 @pytest.mark.asyncio
@@ -1838,6 +1976,292 @@ async def test_resolve_qe_reviewers_tool():
     flexmock(_resolver).should_receive("resolve_qe_reviewers").replace_with(_mock_resolve)
     result = await ResolveQeReviewersTool().run(input={"package": "bash", "dist_git_branch": "c10s"})
     assert result.result == [99]
+
+
+@pytest.mark.asyncio
+async def test_get_merge_request_discussions():
+    merge_request_url = "https://gitlab.com/redhat/centos-stream/rpms/bash/-/merge_requests/123"
+
+    discussions = [
+        flexmock(
+            id="d1",
+            attributes={
+                "notes": [
+                    {
+                        "author": {"username": "osci-bot"},
+                        "body": "<!--RESULTS_COMMENT-->...",
+                        "created_at": "2024-01-15T10:00:00Z",
+                        "resolvable": True,
+                        "resolved": False,
+                    }
+                ]
+            },
+        ),
+        flexmock(
+            id="d2",
+            attributes={
+                "notes": [
+                    {
+                        "author": {"username": "osci-bot"},
+                        "body": "Hello, thanks for the MR",
+                        "created_at": "2024-01-15T09:00:00Z",
+                        "resolvable": False,
+                        "resolved": None,
+                    }
+                ]
+            },
+        ),
+    ]
+
+    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
+        url="https://gitlab.com/redhat/centos-stream/rpms/bash"
+    ).and_return(
+        flexmock()
+        .should_receive("get_pr")
+        .with_args(123)
+        .and_return(
+            flexmock(
+                _raw_pr=flexmock(
+                    discussions=flexmock()
+                    .should_receive("list")
+                    .with_args(get_all=True)
+                    .and_return(discussions)
+                    .mock()
+                )
+            )
+        )
+        .mock()
+    )
+
+    result = (
+        await GetMergeRequestDiscussionsTool().run(input={"merge_request_url": merge_request_url})
+    ).result
+
+    assert len(result) == 2
+    assert result[0].discussion_id == "d1"
+    assert result[0].resolvable is True
+    assert result[0].resolved is False
+    assert result[0].body == "<!--RESULTS_COMMENT-->..."
+    assert result[1].discussion_id == "d2"
+    assert result[1].resolvable is False
+
+
+@pytest.mark.asyncio
+async def test_get_merge_request_commit_messages():
+    merge_request_url = "https://gitlab.com/redhat/centos-stream/rpms/bash/-/merge_requests/123"
+
+    commits = [
+        flexmock(message="Fix a thing\n\nResolves: RHEL-111\n"),
+        flexmock(message=None),
+        flexmock(message="Another\n\nResolves: RHEL-222\n"),
+    ]
+
+    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
+        url="https://gitlab.com/redhat/centos-stream/rpms/bash"
+    ).and_return(
+        flexmock()
+        .should_receive("get_pr")
+        .with_args(123)
+        .and_return(
+            flexmock(
+                _raw_pr=flexmock()
+                .should_receive("commits")
+                .with_args(get_all=True)
+                .and_return(commits)
+                .mock()
+            )
+        )
+        .mock()
+    )
+
+    result = (
+        await GetMergeRequestCommitMessagesTool().run(input={"merge_request_url": merge_request_url})
+    ).result
+
+    assert result == [
+        "Fix a thing\n\nResolves: RHEL-111\n",
+        "",
+        "Another\n\nResolves: RHEL-222\n",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resolve_merge_request_discussion():
+    merge_request_url = "https://gitlab.com/redhat/centos-stream/rpms/bash/-/merge_requests/123"
+
+    discussion_mock = flexmock(resolved=False)
+    discussion_mock.should_receive("save").once()
+
+    flexmock(GitlabService).should_receive("get_project_from_url").with_args(
+        url="https://gitlab.com/redhat/centos-stream/rpms/bash"
+    ).and_return(
+        flexmock()
+        .should_receive("get_pr")
+        .with_args(123)
+        .and_return(
+            flexmock(
+                _raw_pr=flexmock(
+                    discussions=flexmock()
+                    .should_receive("get")
+                    .with_args("d1")
+                    .and_return(discussion_mock)
+                    .mock()
+                )
+            )
+        )
+        .mock()
+    )
+
+    result = (
+        await ResolveMergeRequestDiscussionTool().run(
+            input={"merge_request_url": merge_request_url, "discussion_id": "d1"}
+        )
+    ).result
+
+    assert discussion_mock.resolved is True
+    assert "d1" in result
+
+
+def _trace_mr_mock(trace: bytes, job_ids=("456",)):
+    jobs_manager = flexmock()
+    jobs_manager.should_receive("get").with_args("456").and_return(
+        flexmock().should_receive("trace").and_return(trace).mock()
+    )
+    pipeline = flexmock(jobs=flexmock(list=lambda **kw: [flexmock(id=int(j)) for j in job_ids]))
+    pipelines = flexmock()
+    pipelines.should_receive("get").with_args(77).and_return(pipeline)
+    raw_pr = flexmock(pipelines=flexmock(list=lambda **kw: [flexmock(id=77)]))
+    return flexmock(
+        _raw_pr=raw_pr,
+        target_project=flexmock(gitlab_repo=flexmock(jobs=jobs_manager, pipelines=pipelines)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace():
+    merge_request_url = "https://gitlab.com/redhat/centos-stream/rpms/bash/-/merge_requests/123"
+    mr = _trace_mr_mock(
+        b"secret log line\nTesting Farm Result: https://artifacts.osci.redhat.com/testing-farm/abc-123\n"
+    )
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(
+        flexmock().should_receive("get_pr").with_args(123).and_return(mr).mock()
+    )
+
+    result = (
+        await GetPipelineJobTraceTool().run(input={"merge_request_url": merge_request_url, "job_id": "456"})
+    ).result
+
+    assert result == {
+        "request_id": "abc-123",
+        "artifacts_url": "https://artifacts.osci.redhat.com/testing-farm/abc-123",
+    }
+    assert "secret log line" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace_no_testing_farm_url():
+    mr = _trace_mr_mock(b"nothing useful here\n")
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(
+        flexmock().should_receive("get_pr").and_return(mr).mock()
+    )
+    result = (
+        await GetPipelineJobTraceTool().run(
+            input={"merge_request_url": "https://gitlab.com/a/b/-/merge_requests/1", "job_id": "456"}
+        )
+    ).result
+    assert result == {"request_id": None, "artifacts_url": None}
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace_rejects_job_not_in_mr():
+    mr = _trace_mr_mock(b"Testing Farm Result: https://artifacts.osci.redhat.com/testing-farm/abc-123\n")
+    mr.target_project.gitlab_repo.jobs.should_receive("get").never()
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(
+        flexmock().should_receive("get_pr").and_return(mr).mock()
+    )
+    with pytest.raises(Exception, match="not part of"):
+        await GetPipelineJobTraceTool().run(
+            input={"merge_request_url": "https://gitlab.com/a/b/-/merge_requests/1", "job_id": "999"}
+        )
+
+
+class _MergeRequestWithInaccessibleFork:
+    """MR whose target project is readable but whose source (fork) project returns 404."""
+
+    id = 4
+    source_branch = "RHEL-316024"
+    target_branch = "rhel-9.9.0"
+    title = "Resolves: RHEL-316024"
+    description = "description"
+    _raw_pr = flexmock(updated_at="2026-11-26T09:00:00+00:00")
+    target_project = flexmock(
+        service=flexmock(user=flexmock(get_username=lambda: "bot")),
+        gitlab_repo=flexmock(name="mod_security"),
+    )
+
+    @property
+    def source_project(self):
+        raise GitlabAPIException("404: 404 Project Not Found")
+
+
+def _mock_merge_request_lookup(mr):
+    async def get_mr(_url):
+        return mr
+
+    async def get_comments(_url):
+        return []
+
+    flexmock(gitlab_tool_module).should_receive("_get_merge_request_from_url").replace_with(get_mr)
+    flexmock(gitlab_tool_module).should_receive(
+        "_fetch_authorized_comments_from_merge_request_url"
+    ).replace_with(get_comments)
+
+
+@pytest.mark.asyncio
+async def test_merge_request_details_fails_when_source_fork_is_inaccessible_by_default():
+    _mock_merge_request_lookup(_MergeRequestWithInaccessibleFork())
+
+    with pytest.raises(ToolError):
+        await GetMergeRequestDetailsTool().run(
+            input={"merge_request_url": "https://gitlab.com/redhat/rhel/rpms/mod_security/-/merge_requests/4"}
+        )
+
+
+@pytest.mark.asyncio
+async def test_merge_request_details_returns_null_source_repo_when_flag_allows_inaccessible_fork():
+    _mock_merge_request_lookup(_MergeRequestWithInaccessibleFork())
+
+    output = await GetMergeRequestDetailsTool().run(
+        input={
+            "merge_request_url": "https://gitlab.com/redhat/rhel/rpms/mod_security/-/merge_requests/4",
+            "allow_inaccessible_source": True,
+        }
+    )
+
+    assert output.result.source_repo is None
+    assert output.result.source_branch == "RHEL-316024"
+    assert output.result.target_repo_name == "mod_security"
+    assert output.result.comments.root == []
+
+
+@pytest.mark.asyncio
+async def test_merge_request_details_keeps_source_repo_when_fork_is_accessible():
+    class _MergeRequestWithAccessibleFork(_MergeRequestWithInaccessibleFork):
+        source_project = flexmock(
+            get_git_urls=lambda: {"git": "https://gitlab.com/luhliari/mod_security.git"},
+            service=flexmock(user=flexmock(get_username=lambda: "bot")),
+        )
+
+    _mock_merge_request_lookup(_MergeRequestWithAccessibleFork())
+
+    output = await GetMergeRequestDetailsTool().run(
+        input={
+            "merge_request_url": "https://gitlab.com/redhat/rhel/rpms/mod_security/-/merge_requests/4",
+            "allow_inaccessible_source": True,
+        }
+    )
+
+    assert output.result.source_repo == "https://gitlab.com/luhliari/mod_security.git"
 
 
 # ---------------------------------------------------------------------------

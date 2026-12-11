@@ -1,4 +1,5 @@
 from beeai_framework.tools import ToolError
+from beeai_framework.tools.errors import ToolInputValidationError
 
 from ymir.tools.base import tool_error_context
 from ymir.tools.errors import ToolErrorWithContext, explain_to_llm
@@ -73,3 +74,26 @@ def test_toolerror_without_context_message_is_preserved():
     reason = explain_to_llm(err)
 
     assert reason == "ToolError: Command git-add failed: pathspec did not match"
+
+
+def test_input_validation_failure_lists_the_offending_fields_without_their_values():
+    """The LLM needs the field names to fix a tool call, but not the argument values."""
+    from pydantic import BaseModel, ValidationError
+
+    class Answer(BaseModel):
+        analyzed: bool
+        summary: str
+
+    try:
+        Answer.model_validate({"answer": {"analyzed": "yes-token-" + SECRET}})
+    except ValidationError as validation_error:
+        err = ToolInputValidationError(
+            "Tool input validation error", cause=validation_error, context={"name": "final_answer"}
+        )
+
+    reason = explain_to_llm(err)
+
+    assert "Invalid fields:" in reason
+    assert "analyzed:" in reason
+    assert "summary: Field required" in reason
+    assert SECRET not in reason

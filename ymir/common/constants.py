@@ -148,6 +148,10 @@ class RedisQueues(Enum):
     # Redis Hash for MR consolidation queue (not a list — uses hash fields
     # with at-most-one-active/one-pending semantics per package-branch pair).
     MERGE_CONSOLIDATION_QUEUE = "merge_consolidation_queue"
+    # MR testing analyst input: Task objects whose metadata is
+    # {"mr_url": ..., "gating": bool}. Deliberately not in input_queues() --
+    # its tasks carry no Jira issue key for the issue fetcher to dedup on.
+    MR_TESTING_QUEUE = "mr_testing_queue"
     # Sustaining twin of the consolidation hash, consumed by the sustaining
     # consolidation workers. Also a hash, not a list.
     MERGE_CONSOLIDATION_QUEUE_SUSTAINING = "merge_consolidation_queue_sustaining"

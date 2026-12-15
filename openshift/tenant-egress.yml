@@ -107,6 +107,11 @@ spec:
     - type: Allow
       to:
         dnsName: vertexai.googleapis.com
+    # Vertex AI global endpoint; litellm uses this when
+    # GOOGLE_VERTEX_LOCATION=global.
+    - type: Allow
+      to:
+        dnsName: aiplatform.googleapis.com
     - type: Allow
       to:
         dnsName: googleapis.com

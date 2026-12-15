@@ -446,6 +446,11 @@ def _pipelinerun_body(
     the brew/koji import -- Ymir only needs the build itself to go green.
     koji-target is DEFAULT because the pipeline derives the real target from the
     branch (see plan §1 step 4).
+
+    hermetic is false to speed up validation: the pipeline then skips the
+    per-arch calculate-deps task (and its extra VM and buildroot artifact
+    upload) and runs a single networked Mock build. A spec that needs network
+    access during the build can therefore pass here but fail a hermetic build.
     """
     return {
         "apiVersion": "tekton.dev/v1",
@@ -471,7 +476,7 @@ def _pipelinerun_body(
                 {"name": "revision", "value": revision},
                 {"name": "target-branch", "value": target_branch},
                 {"name": "SINGLE_COMPONENT", "value": "true"},
-                {"name": "hermetic", "value": "true"},
+                {"name": "hermetic", "value": "false"},
                 {"name": "koji-target", "value": "DEFAULT"},
                 {"name": "specfile", "value": specfile or "null"},
                 {"name": "build-platforms", "value": [_build_platform(build_architecture)]},

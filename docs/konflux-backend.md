@@ -54,6 +54,13 @@ Since available labels depend on the Konflux cluster, set
 `KONFLUX_BUILD_PLATFORM_S390X`, or `KONFLUX_BUILD_PLATFORM_AARCH64` in the
 gateway environment when a cluster uses a different label.
 
+Validation builds are non-hermetic (`hermetic: "false"`). The pipeline skips
+the `calculate-deps` task, which would otherwise need a second VM per
+architecture and upload a prefetched buildroot to Quay, and Mock installs build
+dependencies from the Koji repositories with network access. This makes builds
+faster. The cost is that a spec which uses the network during `%build` or
+`%check` can pass validation but fail a hermetic production build.
+
 By default, each PipelineRun has a three-hour Tekton timeout. Ymir polls for
 one additional minute to observe completion. If polling times out or the tool
 call is cancelled, Ymir requests PipelineRun cancellation and waits for a

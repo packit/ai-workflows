@@ -16,6 +16,10 @@ data:
   # This was increased from 140 to handle complex rebases and backports.
   BEEAI_MAX_ITERATIONS: "255"
   REASONING_EFFORT: high
+  # Hard wall-clock limit (seconds) for a single LLM call. Normal calls finish
+  # in well under a minute; keep this short so a stalled provider stream fails
+  # fast instead of occupying a worker for 20 minutes.
+  CHAT_MODEL_TIMEOUT: "300"
   # When "false" (default), agents do NOT change Jira issue statuses
   # (e.g. New -> In Progress on rebase/backport start, Release Pending on
   # verification close). Set to "true" to allow status transitions. The

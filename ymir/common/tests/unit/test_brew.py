@@ -99,6 +99,7 @@ async def test_stream_membership_includes_inherited_nonlatest_builds():
     tagged = {
         "rhel-9.4.0": [{"build_id": 10}],
         "rhel-9.4.0-z-pending": [{"build_id": 11}, {"build_id": 10}],
+        "rhel-9.4.0-z": [],
         "rhel-9.4.0-z-candidate": [{"build_id": 12}],
     }
     session = flexmock()
@@ -140,6 +141,23 @@ async def test_stream_membership_includes_inherited_nonlatest_builds():
 
 
 @pytest.mark.asyncio
+async def test_stream_membership_accepts_final_z_tag():
+    session = flexmock()
+    session.should_receive("getTag").replace_with(lambda tag, strict=False: {"name": tag})
+    session.should_receive("listTagged").and_return([])
+    session.should_receive("listTags").with_args(build=13).and_return([{"name": "rhel-9.4.0-z"}])
+    flexmock(koji).should_receive("ClientSession").with_args(
+        brew.BREWHUB_URL,
+        opts={"timeout": brew.KOJI_TIMEOUT_SECONDS},
+    ).and_return(session)
+
+    result = await get_stream_builds("pkg", "rhel-9.4.z", candidate_build_ids={13})
+
+    assert result.accepted_build_ids == frozenset({13})
+    assert result.in_progress_build_ids == frozenset()
+
+
+@pytest.mark.asyncio
 async def test_stream_membership_treats_unknown_branch_tags_as_in_progress():
     session = flexmock()
     session.should_receive("getTag").replace_with(lambda tag, strict=False: {"name": tag})
@@ -175,7 +193,11 @@ async def test_stream_membership_classifies_candidate_builds_from_unknown_branch
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fix_version", "opposite_tag"),
-    [("rhel-9.4", "rhel-9.4.0-z-pending"), ("rhel-9.4.z", "rhel-9.4.0-pending")],
+    [
+        ("rhel-9.4", "rhel-9.4.0-z"),
+        ("rhel-9.4", "rhel-9.4.0-z-pending"),
+        ("rhel-9.4.z", "rhel-9.4.0-pending"),
+    ],
 )
 async def test_stream_membership_ignores_opposite_stream_tags(fix_version, opposite_tag):
     session = flexmock()

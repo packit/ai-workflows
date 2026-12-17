@@ -196,9 +196,12 @@ def _stream_tag_names(fix_version: str) -> tuple[str, tuple[str, ...], tuple[str
     major, minor, is_zstream = parsed
     branch = construct_internal_branch_name(major, minor)
     stream_suffix = "-z" if is_zstream else ""
+    accepted_names = [branch, f"{branch}{stream_suffix}-pending"]
+    if stream_suffix:
+        accepted_names.append(f"{branch}{stream_suffix}")
     return (
         branch,
-        (branch, f"{branch}{stream_suffix}-pending"),
+        tuple(accepted_names),
         (f"{branch}{stream_suffix}-candidate",),
     )
 
@@ -260,9 +263,8 @@ async def get_stream_builds(
                     accepted_ids.add(build_id)
                     has_relevant_tag = True
                 elif name.startswith(f"{branch}-"):
-                    if (is_zstream and not name.startswith(f"{branch}-z-")) or (
-                        not is_zstream and name.startswith(f"{branch}-z-")
-                    ):
+                    is_zstream_tag = name == f"{branch}-z" or name.startswith(f"{branch}-z-")
+                    if (is_zstream and not is_zstream_tag) or (not is_zstream and is_zstream_tag):
                         # Tags from the opposite stream share the branch
                         # prefix but do not establish membership here.
                         continue

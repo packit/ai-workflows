@@ -22,7 +22,9 @@ from ymir.agents.triage_agent import (
     TriageState,
     _build_reproducer_input,
     _defers_fix,
+    _enqueue_reproducer,
     _is_rebase_sibling,
+    _keep_result_for_reproducer,
     _map_version_to_module_branch,
     _postponed_comment_exists,
     _record_auto_processing_policy,
@@ -63,6 +65,7 @@ from ymir.common.models import (
     CVEEligibilityResult,
     NotAffectedData,
     PackageAutoProcessingConfig,
+    PackageReproducerConfig,
     PostponedData,
     RebaseData,
     RebuildData,
@@ -118,6 +121,10 @@ def test_terminal_labels_still_block_duplicate_triage():
 
 def test_closed_mr_label_is_not_terminal():
     assert _terminal_ymir_labels([JiraLabels.MR_CLOSED.value]) == []
+
+
+def test_todo_reproducer_trigger_is_not_terminal():
+    assert _terminal_ymir_labels([JiraLabels.TODO_REPRODUCER.value]) == []
 
 
 @pytest.mark.parametrize(
@@ -1100,6 +1107,104 @@ async def test_held_primary_is_not_labeled_twice(_mock_env_vars_redis, monkeypat
     assert labels[0]["labels_to_add"] == [JiraLabels.TRIAGE_IN_PROGRESS.value]
 
 
+def _backport_state(resolution=Resolution.BACKPORT):
+    data = BackportData(
+        package="bind",
+        patch_urls=["https://example.com/a.patch"],
+        justification="fixes overflow",
+        jira_issue="RHEL-100",
+    )
+    if resolution == Resolution.NOT_AFFECTED:
+        data = NotAffectedData(explanation="not shipped", package="bind", jira_issue="RHEL-100")
+    return TriageState(
+        jira_issue="RHEL-100", triage_result=TriageOutputSchema(resolution=resolution, data=data)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "enabled, error, expected",
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, agent_tasks.InvalidReproducerConfigError("bad"), False),
+    ],
+    ids=["enabled", "disabled", "invalid-config"],
+)
+async def test_keep_result_for_reproducer_follows_reproducer_config(enabled, error, expected):
+    """An otherwise silent fix resolution is kept in Jira only for packages with the reproducer enabled."""
+
+    async def _fetch_config(package, _tools):
+        assert package == "bind", f"expected the triaged package bind, got {package}"
+        if error:
+            raise error
+        return PackageReproducerConfig(enabled=enabled)
+
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").replace_with(_fetch_config)
+
+    assert await _keep_result_for_reproducer(_backport_state(), []) is expected
+
+
+@pytest.mark.asyncio
+async def test_keep_result_for_reproducer_ignores_other_resolutions():
+    """Resolutions without a fix MR are commented anyway, so there is nothing extra to keep."""
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").never()
+
+    assert await _keep_result_for_reproducer(_backport_state(Resolution.NOT_AFFECTED), []) is False
+
+
+def _reproducer_eligible_state():
+    return TriageState(
+        jira_issue="RHEL-100",
+        triage_result=TriageOutputSchema(
+            resolution=Resolution.BACKPORT,
+            data=BackportData(
+                package="bind",
+                patch_urls=["https://example.com/a.patch"],
+                justification="fixes overflow",
+                triage_summary="Looked at upstream commit.",
+                jira_issue="RHEL-100",
+            ),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+async def test_enqueue_reproducer_removes_todo_reproducer(enabled):
+    """Queueing the reproducer answers a waiting ymir_todo_reproducer; without a run the label stays."""
+    pushed, label_edits = [], []
+
+    async def _config(*_args, **_kwargs):
+        return flexmock(enabled=enabled)
+
+    async def _set_labels(**kwargs):
+        label_edits.append(kwargs)
+
+    async def _lpush(queue, payload):
+        pushed.append(queue)
+
+    redis = flexmock()
+    redis.should_receive("lpush").replace_with(_lpush)
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").replace_with(_config)
+    flexmock(agent_tasks).should_receive("set_jira_labels").replace_with(_set_labels)
+
+    await _enqueue_reproducer(redis, _reproducer_eligible_state(), True, [], dry_run=False)
+
+    if enabled:
+        assert len(pushed) == 1, pushed
+        assert label_edits == [
+            {
+                "jira_issue": "RHEL-100",
+                "labels_to_remove": [JiraLabels.TODO_REPRODUCER.value],
+                "dry_run": False,
+                "user_triggered": True,
+            }
+        ], label_edits
+    else:
+        assert pushed == [] and label_edits == [], (pushed, label_edits)
+
+
 def test_build_reproducer_input_from_backport():
     state = TriageState(
         jira_issue="RHEL-100",
@@ -1625,6 +1730,21 @@ async def test_postponed_comment_exists_false_without_marker():
                     )
                 ],
             }
+        )
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    assert await _postponed_comment_exists("RHEL-99999", Resolution.POSTPONED_NO_PATCH, []) is False
+
+
+@pytest.mark.asyncio
+async def test_postponed_comment_exists_false_when_a_newer_result_follows():
+    """postponed -> backport -> postponed posts again, or the backport comment would look current."""
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return _details_with_comments(
+            _adf_ymir_postponed_body(Resolution.POSTPONED_NO_PATCH),
+            f"{YMIR_COMMENT_MARKER.substitute(AGENT_TYPE='Triage')}: Resolution: backport",
         )
 
     flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
@@ -3091,6 +3211,104 @@ async def test_unfetchable_fix_patch_skips_applicability_check(_mock_env_vars, m
     assert state.applicability_check_skipped is True
     assert state.applicability_skip_reason == "upstream fix patch could not be fetched"
     assert state.triage_result.resolution == Resolution.BACKPORT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reproducer_enabled", [True, False], ids=["reproducer-enabled", "reproducer-disabled"]
+)
+async def test_automated_backport_comment_kept_for_reproducer(
+    _mock_env_vars, monkeypatch, tmp_path, reproducer_enabled
+):
+    """An automated backport is commented only when the package's reproducer could read it back."""
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+    output = TriageOutputSchema(
+        resolution=Resolution.BACKPORT,
+        data=BackportData(
+            package="json-glib",
+            jira_issue="RHEL-99999",
+            fix_version="rhel-10.3.z",
+            patch_urls=["https://example.com/fix.patch"],
+            justification="Apply upstream fix",
+            triage_summary="Commit abc is the fix.",
+        ),
+    )
+
+    @asynccontextmanager
+    async def _mock_mcp_tools(*_args, **_kwargs):
+        yield []
+
+    async def _mock_run_tool(name, **_kwargs):
+        if name == "check_cve_triage_eligibility":
+            return CVEEligibilityResult(
+                is_cve=False, eligibility=TriageEligibility.IMMEDIATELY, reason="Not a CVE"
+            ).model_dump()
+        if name == "verify_issue_author":
+            return True
+        if name == "get_internal_rhel_branches":
+            return []
+        if name == "get_jira_details":
+            return {"fields": {}}
+        raise AssertionError(f"Unexpected tool: {name}")
+
+    rules = "reproducer:\n  enabled: true\n" if reproducer_enabled else ""
+
+    async def _mock_rules(name, **kwargs):
+        assert name == "get_maintainer_rules", f"expected a rules lookup, got {name}"
+        return rules
+
+    def _async_return(value):
+        async def _return(*_args, **_kwargs):
+            return value
+
+        return _return
+
+    @asynccontextmanager
+    async def _fake_redis(*_args, **_kwargs):
+        yield None
+
+    @asynccontextmanager
+    async def _fake_cluster_lock(*_args, **_kwargs):
+        yield True
+
+    comments = []
+
+    async def _record_comment(**kwargs):
+        comments.append(kwargs["comment_text"])
+
+    triage_agent = flexmock()
+    triage_agent.should_receive("run").replace_with(
+        _async_return(flexmock(last_message=flexmock(text=output.model_dump_json())))
+    )
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
+    monkeypatch.setattr(agent_tasks, "mcp_tools", _mock_mcp_tools)
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(agent_tasks).should_receive("run_tool").replace_with(_mock_rules)
+    monkeypatch.setattr(t_agent, "get_mock_local_tool_env", lambda *_: None)
+    monkeypatch.setattr(t_agent, "get_agent_execution_config", dict)
+    monkeypatch.setattr(t_agent, "render_template", lambda *_: "output format")
+    monkeypatch.setattr(t_agent, "render_prompt", _async_return("triage prompt"))
+    monkeypatch.setattr(t_agent, "load_rhel_config", _async_return({}))
+    monkeypatch.setattr(t_agent, "determine_target_branch", _async_return(("rhel-10.3", None)))
+    monkeypatch.setattr(t_agent, "is_older_zstream", _async_return(False))
+    monkeypatch.setattr(
+        agent_tasks, "clone_and_prep_sources", _async_return((tmp_path, tmp_path, True, None))
+    )
+    monkeypatch.setattr(agent_tasks, "get_jira_issue_metadata", _async_return(([], "New")))
+    monkeypatch.setattr(t_agent, "queue_siblings_for_triage", _async_return(0))
+    monkeypatch.setattr(t_agent, "label_applicability_confidence", _async_noop)
+    monkeypatch.setattr(agent_tasks, "set_jira_labels", _async_noop)
+    monkeypatch.setattr(agent_tasks, "comment_in_jira", _record_comment)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost")
+    monkeypatch.setattr(t_agent, "redis_client", _fake_redis)
+    monkeypatch.setattr(t_agent, "waiting_issue_lock", _fake_cluster_lock)
+
+    state = await run_workflow("RHEL-99999", dry_run=False, triage_agent_factory=lambda *_: triage_agent)
+
+    assert state.triage_result.resolution == Resolution.BACKPORT
+    assert len(comments) == int(reproducer_enabled), comments
+    if reproducer_enabled:
+        assert "*Triage Reasoning*: Commit abc is the fix." in comments[0], comments[0]
 
 
 @pytest.mark.asyncio

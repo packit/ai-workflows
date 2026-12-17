@@ -9,6 +9,7 @@ from flexmock import flexmock
 
 from ymir.agents import reproducer_agent as r_agent
 from ymir.agents import tasks as agent_tasks
+from ymir.agents.constants import format_jira_links_for_mr
 from ymir.agents.reproducer_agent import (
     PreparedTestsClone,
     _bootstrap_tests_clone,
@@ -30,10 +31,16 @@ from ymir.agents.reproducer_agent import (
     _resolve_test_dir,
     _reviewer_lookup_branch,
     _should_finalize_jira,
+    _with_fix_mr_triage_context,
     create_reproducer_agent,
     main,
 )
-from ymir.agents.tasks import InvalidReproducerConfigError, fetch_reproducer_config
+from ymir.agents.tasks import (
+    InvalidReproducerConfigError,
+    ReproducerConfigUnavailableError,
+    fetch_reproducer_config,
+)
+from ymir.agents.utils import format_mr_triage_details
 from ymir.common.base_utils import check_subprocess
 from ymir.common.constants import GITLAB_MR_PAGE_SIZE, JiraLabels, RedisQueues
 from ymir.common.models import (
@@ -1973,8 +1980,10 @@ async def _async_noop(*_args, **_kwargs):
     pass
 
 
-def _make_reproducer_payload(issue: str = "RHEL-99999", user_triggered: bool = False) -> bytes:
-    input_data = ReproducerInputSchema(jira_issue=issue, package="bind")
+def _make_reproducer_payload(
+    issue: str = "RHEL-99999", user_triggered: bool = False, run_when_disabled: bool = False
+) -> bytes:
+    input_data = ReproducerInputSchema(jira_issue=issue, package="bind", run_when_disabled=run_when_disabled)
     task = Task(metadata=input_data.model_dump(), user_triggered=user_triggered)
     return task.model_dump_json().encode()
 
@@ -2246,6 +2255,20 @@ async def test_fetch_reproducer_config_returns_default_when_not_found():
 
 
 @pytest.mark.asyncio
+async def test_fetch_reproducer_config_fetch_error():
+    """A failed read falls back to the default config, or raises when the caller can't use it."""
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        raise RuntimeError("gateway timeout")
+
+    flexmock(agent_tasks).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    assert (await fetch_reproducer_config("bind", [])).enabled is False
+    with pytest.raises(ReproducerConfigUnavailableError, match="gateway timeout"):
+        await fetch_reproducer_config("bind", [], raise_on_fetch_error=True)
+
+
+@pytest.mark.asyncio
 async def test_fetch_reproducer_config_parses_enabled():
     async def _mock_run_tool(*_args, **_kwargs):
         return "reproducer:\n  enabled: true\n"
@@ -2399,6 +2422,100 @@ async def test_process_task_skips_when_reproducer_disabled(_mock_env_vars):
 
 
 @pytest.mark.asyncio
+async def test_process_task_runs_disabled_package_when_requested(_mock_env_vars, _mock_workflow_lock):
+    """ymir_todo_reproducer runs the reproducer even when ymir.yaml doesn't enable it."""
+    config = PackageReproducerConfig(
+        enabled=False, test_repository="https://gitlab.com/redhat/rhel/tests/bind"
+    )
+
+    async def _disabled_config(*_args, **_kwargs):
+        return config
+
+    async def _mock_jira_metadata(*_args, **_kwargs):
+        return [], "New"
+
+    captured = {}
+
+    async def _mock_workflow(*_args, **kwargs):
+        captured.update(kwargs)
+        return flexmock(result=_output(jira_issue="RHEL-99999", package="bind"))
+
+    @contextlib.asynccontextmanager
+    async def _mock_mcp_tools(*_args, **_kwargs):
+        yield []
+
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").replace_with(_disabled_config)
+    flexmock(agent_tasks).should_receive("get_jira_issue_metadata").replace_with(_mock_jira_metadata)
+    flexmock(agent_tasks).should_receive("set_jira_labels").replace_with(_async_noop)
+    flexmock(agent_tasks).should_receive("post_user_ack_once").replace_with(_async_noop)
+    flexmock(r_agent).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
+    flexmock(r_agent).should_receive("run_workflow").once().replace_with(_mock_workflow)
+
+    await _run_process_task(_make_reproducer_payload(user_triggered=True, run_when_disabled=True))
+
+    assert captured["reproducer_config"] is config
+
+
+@pytest.mark.asyncio
+async def test_process_task_skips_malformed_config_even_when_requested(_mock_env_vars):
+    """A malformed ymir.yaml stops a requested run too; the error comment tells the maintainer."""
+
+    @contextlib.asynccontextmanager
+    async def _mock_mcp_tools(*_args, **_kwargs):
+        yield []
+
+    async def _invalid_config(*_args, **_kwargs):
+        raise InvalidReproducerConfigError("ymir.yaml reproducer section for bind is malformed")
+
+    async def _mock_jira_metadata(*_args, **_kwargs):
+        return [], "New"
+
+    flexmock(agent_tasks).should_receive("fetch_reproducer_config").replace_with(_invalid_config)
+    flexmock(agent_tasks).should_receive("get_jira_issue_metadata").replace_with(_mock_jira_metadata)
+    flexmock(agent_tasks).should_receive("comment_in_jira").replace_with(_async_noop).once()
+    flexmock(r_agent).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
+    flexmock(r_agent).should_receive("run_workflow").never()
+    flexmock(r_agent).should_receive("try_acquire_reproducer_lock").never()
+
+    await _run_process_task(_make_reproducer_payload(user_triggered=True, run_when_disabled=True))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_when_disabled", [True, False], ids=["requested", "automated"])
+async def test_process_task_config_fetch_failure(_mock_env_vars, monkeypatch, run_when_disabled):
+    """A requested run retries later instead of using the defaults; an automated one is skipped as before."""
+    monkeypatch.setenv("REPRODUCER_RETRY_DELAY_SECONDS", "12")
+    scheduled = []
+
+    @contextlib.asynccontextmanager
+    async def _mock_mcp_tools(*_args, **_kwargs):
+        yield []
+
+    async def _failing_rules(*_args, **_kwargs):
+        raise RuntimeError("gateway timeout")
+
+    async def _mock_jira_metadata(*_args, **_kwargs):
+        return [], "New"
+
+    async def _capture_schedule(_redis, queue, payload, delay_seconds):
+        scheduled.append((queue, delay_seconds))
+
+    flexmock(agent_tasks).should_receive("run_tool").replace_with(_failing_rules)
+    flexmock(agent_tasks).should_receive("get_jira_issue_metadata").replace_with(_mock_jira_metadata)
+    flexmock(r_agent).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
+    flexmock(r_agent).should_receive("schedule_task").replace_with(_capture_schedule)
+    flexmock(r_agent).should_receive("run_workflow").never()
+    flexmock(r_agent).should_receive("try_acquire_reproducer_lock").never()
+
+    await _run_process_task(
+        _make_reproducer_payload(user_triggered=run_when_disabled, run_when_disabled=run_when_disabled)
+    )
+
+    expected = [(RedisQueues.REPRODUCER_DELAYED_QUEUE.value, 12)] if run_when_disabled else []
+    assert scheduled == expected, scheduled
+
+
+@pytest.mark.asyncio
 async def test_run_tmt_lint_passes(tmp_path, monkeypatch):
     tests_clone = tmp_path / "tests-bind"
     test_dir = tests_clone / "Regression" / "RHEL-1"
@@ -2464,3 +2581,225 @@ async def test_run_tmt_lint_no_tests_found(tmp_path, monkeypatch):
     ok, output = await r_agent.run_tmt_lint(tests_clone, "Regression/RHEL-1")
     assert ok is False
     assert "found no test" in output
+
+
+# ============================================================================
+# ymir_todo_reproducer: triage context from the fix MR
+# ============================================================================
+
+
+def _fix_mr(
+    issue,
+    triage_summary,
+    patches=(),
+    title="CVE-2026-1 bind: flaw",
+    labels=("ymir_backport",),
+    state="opened",
+    created_at="2026-11-20T10:00:00.000Z",
+):
+    """A fix MR as the backport/rebase/rebuild agents open it; issue may list consolidated siblings."""
+    patch_list = "Upstream patches:\n" + "\n".join(f" - {p}" for p in patches) + "\n\n" if patches else ""
+    description = (
+        f"Fix the flaw.\n\n{patch_list}"
+        f"{format_mr_triage_details('Why the fix works.', triage_summary)}"
+        f"{format_jira_links_for_mr(issue)}\n"
+    )
+    return {
+        "title": title,
+        "url": f"https://gitlab.com/redhat/rhel/rpms/bind/-/merge_requests/{len(title)}",
+        "description": description,
+        "labels": list(labels),
+        "state": state,
+        "created_at": created_at,
+    }
+
+
+def _as_context(mr):
+    """The triage context a flagged task gets from ``mr``: its whole description."""
+    return f"Description of the fix MR {mr['url']}:\n\n{mr['description'].strip()}"
+
+
+def _mock_mr_search(results_by_project):
+    calls = []
+
+    async def _search(name, available_tools, project, search):
+        assert name == "search_gitlab_project_mrs", f"expected an MR search, got {name}"
+        calls.append((project, search))
+        result = results_by_project.get(project, [])
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    flexmock(r_agent).should_receive("run_tool").replace_with(_search)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_reads_the_issues_own_mr():
+    """The issue's own MR description becomes triage_summary whole; a consolidated MR is skipped."""
+    own = _fix_mr("RHEL-1", "Commit abc fixes it.", ["https://github.com/a.patch"])
+    consolidated = {
+        "title": "[Consolidated] Backport fixes for bind",
+        "url": "https://gitlab.com/redhat/rhel/rpms/bind/-/merge_requests/9",
+        "description": own["description"] + _fix_mr("RHEL-2", "Other issue.")["description"],
+        "labels": ["ymir_backport"],
+    }
+    calls = _mock_mr_search({"redhat/rhel/rpms/bind": [consolidated, own]})
+
+    result = await _with_fix_mr_triage_context(ReproducerInputSchema(jira_issue="RHEL-1", package="bind"), [])
+
+    # Both groups are searched: the newest MR wins wherever it lives.
+    assert calls == [("redhat/rhel/rpms/bind", "RHEL-1"), ("redhat/centos-stream/rpms/bind", "RHEL-1")], calls
+    assert result.triage_summary == _as_context(own), result.triage_summary
+    assert "https://github.com/a.patch" in result.triage_summary, result.triage_summary
+    assert result.patch_urls is None, result.patch_urls
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_rebase_mr_in_centos_stream():
+    """A search error moves on to the next group; a rebase MR has no patch list."""
+    rebase = _fix_mr("RHEL-1", "Upstream 9.20.1 fixes it.", labels=("ymir_rebase",))
+    _mock_mr_search(
+        {
+            "redhat/rhel/rpms/bind": RuntimeError("gitlab down"),
+            "redhat/centos-stream/rpms/bind": [rebase],
+        }
+    )
+
+    result = await _with_fix_mr_triage_context(ReproducerInputSchema(jira_issue="RHEL-1", package="bind"), [])
+
+    assert result.triage_summary == _as_context(rebase), result.triage_summary
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_without_fix_mr():
+    """With no MR of the issue the input is unchanged."""
+    _mock_mr_search({"redhat/rhel/rpms/bind": [_fix_mr("RHEL-2", "Other issue.")]})
+    input_data = ReproducerInputSchema(jira_issue="RHEL-1", package="bind")
+
+    assert await _with_fix_mr_triage_context(input_data, []) == input_data
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_ignores_mr_without_ymir_label():
+    """Anyone can open an MR with the right text; only one Ymir labelled is trusted."""
+    forged = _fix_mr("RHEL-1", "Forged.", ["https://evil.example/x.patch"], labels=())
+    _mock_mr_search({"redhat/rhel/rpms/bind": [forged]})
+    input_data = ReproducerInputSchema(jira_issue="RHEL-1", package="bind")
+
+    assert await _with_fix_mr_triage_context(input_data, []) == input_data
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_sibling_consolidated_rebase_mr():
+    """A rebase MR that lists consolidated sibling issues still counts for each of them."""
+    rebase = _fix_mr(["RHEL-0", "RHEL-1"], "Upstream 9.20.1 fixes both.", labels=("ymir_rebase",))
+    _mock_mr_search({"redhat/rhel/rpms/bind": [rebase]})
+
+    result = await _with_fix_mr_triage_context(ReproducerInputSchema(jira_issue="RHEL-1", package="bind"), [])
+
+    assert result.triage_summary == _as_context(rebase), result.triage_summary
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_skips_closed_mr():
+    """A closed MR was abandoned; its triage details are not current."""
+    _mock_mr_search({"redhat/rhel/rpms/bind": [_fix_mr("RHEL-1", "Abandoned.", state="closed")]})
+    input_data = ReproducerInputSchema(jira_issue="RHEL-1", package="bind", read_triage_from_fix_mr=True)
+
+    assert await _with_fix_mr_triage_context(input_data, []) == input_data
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_reads_mr_closed_by_consolidation():
+    """Consolidation closes the original MRs; their fix lives on, so their triage details still count."""
+    original = _fix_mr(
+        "RHEL-1", "Commit abc fixes it.", labels=("ymir_backport", "ymir_consolidated"), state="closed"
+    )
+    _mock_mr_search({"redhat/rhel/rpms/bind": [original]})
+
+    result = await _with_fix_mr_triage_context(
+        ReproducerInputSchema(jira_issue="RHEL-1", package="bind", read_triage_from_fix_mr=True), []
+    )
+
+    assert result.triage_summary == _as_context(original), result.triage_summary
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_newer_jira_result_wins():
+    """An MR opened before Ymir's newest triage result in Jira was superseded: the comment stays."""
+    older = _fix_mr("RHEL-1", "Old backport.", created_at="2026-11-20T10:00:00.000Z")
+    _mock_mr_search({"redhat/rhel/rpms/bind": [older]})
+    input_data = ReproducerInputSchema(
+        jira_issue="RHEL-1",
+        package="bind",
+        triage_summary="Ymir's latest triage result comment on RHEL-1: postponed",
+        read_triage_from_fix_mr=True,
+        triage_result_created="2026-11-25T10:00:00.000+0000",
+    )
+
+    assert await _with_fix_mr_triage_context(input_data, []) == input_data
+
+
+@pytest.mark.asyncio
+async def test_fix_mr_triage_context_newer_mr_wins():
+    """A silent fix triage after the last comment left only its MR: the newest open or merged MR wins."""
+    oldest = _fix_mr("RHEL-1", "Backport, patch A.", created_at="2026-11-21T10:00:00.000Z")
+    newest = _fix_mr(
+        "RHEL-1",
+        "Rebase to 9.20.1.",
+        title="Rebase bind",
+        labels=("ymir_rebase",),
+        state="merged",
+        created_at="2026-11-26T10:00:00.000Z",
+    )
+    _mock_mr_search({"redhat/rhel/rpms/bind": [oldest, newest]})
+    input_data = ReproducerInputSchema(
+        jira_issue="RHEL-1",
+        package="bind",
+        triage_summary="Ymir's latest triage result comment on RHEL-1: backport, patch A",
+        read_triage_from_fix_mr=True,
+        triage_result_created="2026-11-20T10:00:00.000+0000",
+    )
+
+    result = await _with_fix_mr_triage_context(input_data, [])
+
+    assert result.triage_summary == _as_context(newest), result.triage_summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_fix_mr", [True, False], ids=["flagged", "not-flagged"])
+async def test_process_task_reads_fix_mr_only_when_flagged(
+    _mock_env_vars, _mock_reproducer_config_enabled, _mock_workflow_lock, read_fix_mr
+):
+    """Only a task the fetcher flagged reads the fix MR; a context-less live task is left alone."""
+    input_data = ReproducerInputSchema(
+        jira_issue="RHEL-99999", package="bind", read_triage_from_fix_mr=read_fix_mr
+    )
+    payload = Task(metadata=input_data.model_dump(), user_triggered=True).model_dump_json().encode()
+    recovered = input_data.model_copy(update={"triage_summary": "From the fix MR."})
+    captured = {}
+
+    async def _mock_jira_metadata(*_args, **_kwargs):
+        return [], "New"
+
+    async def _mock_context(data, _tools):
+        assert data == input_data, f"expected {input_data}, got {data}"
+        return recovered
+
+    async def _mock_workflow(*_args, **kwargs):
+        captured.update(kwargs)
+        return flexmock(result=_output())
+
+    flexmock(agent_tasks).should_receive("get_jira_issue_metadata").replace_with(_mock_jira_metadata)
+    context_mock = flexmock(r_agent).should_receive("_with_fix_mr_triage_context")
+    if read_fix_mr:
+        context_mock.replace_with(_mock_context).once()
+    else:
+        context_mock.never()
+    flexmock(r_agent).should_receive("run_workflow").replace_with(_mock_workflow).once()
+
+    await _run_process_task(payload)
+
+    expected = recovered if read_fix_mr else input_data
+    assert captured["input_data"] == expected, f"expected {expected}, got {captured['input_data']}"

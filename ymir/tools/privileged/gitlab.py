@@ -1926,7 +1926,8 @@ class SearchGitlabProjectMrsTool(
     description = """
     Searches for merge requests in a GitLab project matching a search string
     (typically a JIRA issue key). Returns a list of matching MRs with their
-    project, iid, url, title, description, state, and merged_at timestamp.
+    project, iid, url, title, description, state, merged_at timestamp,
+    labels and created_at timestamp.
     """
     input_schema = SearchGitlabProjectMrsToolInput
 

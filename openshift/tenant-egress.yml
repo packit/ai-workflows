@@ -107,6 +107,11 @@ spec:
     - type: Allow
       to:
         dnsName: vertexai.googleapis.com
+    # Vertex AI global endpoint; litellm uses this when
+    # GOOGLE_VERTEX_LOCATION=global.
+    - type: Allow
+      to:
+        dnsName: aiplatform.googleapis.com
     - type: Allow
       to:
         dnsName: googleapis.com
@@ -142,6 +147,142 @@ spec:
     - type: Allow
       to:
         dnsName: o490301.ingest.us.sentry.io
+    # SourceForge download mirrors
+    - type: Allow
+      to:
+        dnsName: altushost-bul.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: altushost-swe.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: cfhcable.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: cytranet-dal.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: cytranet.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: deac-ams.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: deac-fra.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: deac-riga.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: freefr.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: gigenet.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: iweb.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: ixpeering.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: jaist.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: jztkft.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: kumisystems.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: liquidtelecom.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: managedway.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: megalink.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: nav.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: nchc.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: netactuate.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: netcologne.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: netix.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: onboardcloud.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: phoenixnap.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: pilotfiber.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: psychz.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: razaoinfo.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: sf-eu-introserv-1.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: sf-eu-introserv-2.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: sf-eu-introserv-3.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: sf-west-interserver-1.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: sf-west-interserver-2.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: sinalbr.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: sitsa.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: tenet.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: twds.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: udomain.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: ufpr.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: unlimited.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: versaweb.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: vorboss.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: webwerks.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: yer.dl.sourceforge.net
+    - type: Allow
+      to:
+        dnsName: zenlayer.dl.sourceforge.net
 
     # ==========================================================================
     # Remote sources referenced by RHEL and CentOS Stream spec files (generated)
@@ -1629,6 +1770,10 @@ spec:
     - type: Allow
       to:
         dnsName: nmstate.io
+    # nodejs
+    - type: Allow
+      to:
+        dnsName: nodejs.org
     # attr
     - type: Allow
       to:

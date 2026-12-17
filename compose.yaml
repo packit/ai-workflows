@@ -20,6 +20,7 @@ x-beeai-env: &beeai-env
   AUTO_CHAIN: ${AUTO_CHAIN:-true}
   TRIAGE_ENQUEUE_REPRODUCER: ${TRIAGE_ENQUEUE_REPRODUCER:-true}
   REQUESTS_CA_BUNDLE: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+  SSL_CERT_FILE: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
   SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-development}
 
 # Base template for BeeAI agents
@@ -89,6 +90,7 @@ services:
       # (https://fedoraproject.org/wiki/Changes/droppingOfCertPemFile); use the
       # canonical extracted bundle path instead.
       - REQUESTS_CA_BUNDLE=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+      - SSL_CERT_FILE=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
       # SAFETY: These default to false for production agents, but MUST be true for E2E tests.
       # The E2E Makefile targets set them in the environment before invoking compose
       # (e.g., MOCK_JIRA=true DRY_RUN=true make run-triage-agent-e2e-tests) so the

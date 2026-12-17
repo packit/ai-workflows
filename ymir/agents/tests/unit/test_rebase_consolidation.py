@@ -72,6 +72,14 @@ def test_add_jira_tickets_recognizes_unusual_separator_in_resolves_footer(tmp_pa
     assert spec.read_text() == original
 
 
+def test_add_jira_tickets_preserves_space_separated_resolves_keys(tmp_path):
+    spec = tmp_path / "package.spec"
+    spec.write_text(_spec("* Mon Sep 14 2026 Ymir <ymir@example.com> - 1-1\n- Resolves: RHEL-100 RHEL-200\n"))
+
+    assert add_jira_tickets_to_latest_changelog_entry(spec, ["RHEL-100", "RHEL-200", "RHEL-300"])
+    assert spec.read_text().endswith("- Resolves: RHEL-100 RHEL-200\n- Resolves: RHEL-300\n")
+
+
 def test_add_jira_tickets_recognizes_and_extends_suffix_references(tmp_path):
     spec = tmp_path / "package.spec"
     spec.write_text(

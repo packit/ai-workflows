@@ -664,6 +664,7 @@ def test_extract_jira_suffix_requires_trailing_reference(line):
         ("- Resolves: RHEL-1 -- Fix the issue", " -- "),
         ("- Resolves: RHEL-1: Fix the issue", ": "),
         ("- Resolves: RHEL-1; Fix the issue", "; "),
+        ("- Resolves: RHEL-1 Fix the issue", " "),
     ],
 )
 def test_parse_changelog_reference_supports_inline_delimiters(line, delimiter):
@@ -684,7 +685,25 @@ def test_parse_changelog_reference_supports_multiple_issue_separators():
     assert reference.render(issues=["RHEL-10", "RHEL-20"]) == ("- Resolves: RHEL-10/RHEL-20 - Fix the issue")
 
 
-@pytest.mark.parametrize("line", ["- Resolves: RHEL-1", "- Resolves: RHEL-1 arbitrary prose"])
+def test_parse_changelog_reference_supports_sssd_style_description():
+    reference = parse_changelog_reference(
+        "- Resolves: RHEL-325945 CVE-2026-146567 sssd: Idp provider maps Entra ID groups"
+    )
+
+    assert reference is not None
+    assert reference.is_inline
+    assert reference.issues == ("RHEL-325945",)
+    assert reference.description == "CVE-2026-146567 sssd: Idp provider maps Entra ID groups"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "- Resolves: RHEL-1",
+        "- Resolves: RHEL-1 RHEL-2",
+        "- Resolves: RHEL-1 and RHEL-2",
+    ],
+)
 def test_parse_changelog_reference_does_not_guess_unknown_inline_formats(line):
     reference = parse_changelog_reference(line)
 

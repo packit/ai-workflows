@@ -1570,8 +1570,16 @@ def parse_changelog_reference(line: str) -> ChangelogReference | None:
         return None
 
     rest = match.group("rest")
+    # A bare space is ambiguous with space-separated Jira references. Keep
+    # those lines as standalone metadata so title rewriting cannot discard an
+    # additional issue key.
+    bare_space_description = rest.startswith(" ") and not _JIRA_KEY_RE.search(rest)
     delimiter = next(
-        (candidate for candidate in (" -- ", " - ", ": ", "; ") if rest.startswith(candidate)),
+        (
+            candidate
+            for candidate in (" -- ", " - ", ": ", "; ", " ")
+            if rest.startswith(candidate) and (candidate != " " or bare_space_description)
+        ),
         None,
     )
     description = rest[len(delimiter) :] if delimiter else None

@@ -1,9 +1,18 @@
-"""Verify whether an existing package build used a fixed dependency."""
+"""Verify whether an existing package build used a fixed dependency.
+
+For consumers whose only exposure to the vulnerable code is a dynamically
+linked shared library (delivery mode ``runtime_shared_library``), the verdict
+is ``not_directly_vulnerable``: the fix reaches the consumer at runtime
+through the dependency's rebuilt shared object, so ``installed_pkgs.log``
+(buildroot evidence) is deliberately bypassed — it says nothing about runtime
+linkage.
+"""
 
 import asyncio
 import logging
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 
 import httpx
@@ -31,6 +40,8 @@ from ymir.common.installed_packages import (
     get_installable_rpm_names,
     inspect_dependency_use,
 )
+from ymir.common.link_mode import LinkMode, classify_dependency_consumption
+from ymir.common.models import DeliveryMode
 from ymir.common.utils import run_tool
 from ymir.common.version_utils import get_fix_version_variants
 
@@ -54,6 +65,7 @@ class StreamStatus(StrEnum):
 class VerificationVerdict(StrEnum):
     ALREADY_FIXED = "already_fixed"
     REBUILD_NEEDED = "rebuild_needed"
+    NOT_DIRECTLY_VULNERABLE = "not_directly_vulnerable"
     CLARIFICATION = "clarification"
 
 
@@ -72,6 +84,8 @@ class VerificationReason(StrEnum):
     UNRESOLVED_SUBPACKAGE_NEEDS_VERIFICATION = "unresolved_subpackage_needs_verification"
     SUBPACKAGE_MATCH_NEEDS_VERIFICATION = "subpackage_match_needs_verification"
     ARCHITECTURE_DEPENDENCY_CONFLICT = "architecture_dependency_conflict"
+    VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY = "vulnerable_code_in_dynamic_dependency"
+    HEADER_EXPOSURE_NOT_ASSESSED = "header_exposure_not_assessed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +106,7 @@ class VerificationDetails:
     tags: tuple[str, ...] = ()
     rpm_names: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
+    linked_sonames: tuple[str, ...] = ()
     branch: str | None = None
 
 
@@ -102,6 +117,7 @@ class VerificationReport:
     selected: BuildReference | None = None
     dependency_evidence: DependencyEvidence | None = None
     reason: VerificationReason | None = None
+    linked_sonames: tuple[str, ...] = ()
 
     def describe(self, max_chars: int | None = None) -> str:
         """Render immutable evidence while retaining key facts under a size cap."""
@@ -115,6 +131,8 @@ class VerificationReport:
         observed = "Observed dependency: " + (", ".join(str(nevr) for nevr in used) or "not established")
         problems = [ref.detail for ref in self.references if ref.detail]
         fixed_lines = [selected, required, observed]
+        if self.linked_sonames:
+            fixed_lines.append("Linked libraries: " + ", ".join(self.linked_sonames))
         if self.reason:
             fixed_lines.append(f"Reason: {self.reason.value}")
         if problems:
@@ -182,6 +200,16 @@ class VerificationRequest:
     available_tools: tuple[Tool, ...]
     jira_issue: str | None = None
     downstream_component: str | None = None
+    # Source-aware delivery verdict from the applicability agent (if available).
+    delivery: DeliveryMode = DeliveryMode.UNKNOWN
+    # Header/ABI exposure assessment from the applicability agent: True/False
+    # when the agent assessed it, None when it was not assessed at all (agent
+    # failure, skipped check, non-CVE request). The spec-only fallback must not
+    # terminate a ticket without it.
+    applicability_header_exposure: bool | None = None
+    # Needed for the deterministic fallback classification inside the verifier.
+    dependency_component: str | None = None
+    spec_path: Path | None = None
 
 
 def _parse_reference(issue: object, state: Literal["closed", "active"]) -> BuildReference:
@@ -348,6 +376,7 @@ def _outcome(
         selected=selected,
         dependency_evidence=dependency_evidence,
         reason=reason,
+        linked_sonames=details.linked_sonames if details is not None else (),
     )
     return VerificationOutcome(
         verdict=verdict,
@@ -519,34 +548,131 @@ async def _verify_package_built_with_fixed_dependency(
 ) -> VerificationOutcome:
     """Return a typed verdict based on Jira, Brew stream membership and build logs."""
     references = await _discover_references(request)
-    if not references:
-        return _outcome(request, references, VerificationVerdict.REBUILD_NEEDED)
-    try:
-        candidate_build_ids = tuple(
-            ref.build.build_id
-            for ref in references
-            if ref.build is not None and ref.build.build_id is not None
-        )
-        stream = await get_stream_builds(request.package, request.fix_version, candidate_build_ids)
-    except PermanentValidationError as error:
-        invalid = BuildReference(
-            issue_key=request.jira_issue or "verification",
-            state="closed",
-            raw_nvr=None,
-            problem=ReferenceProblem.INVALID_METADATA,
-            detail=str(error),
-        )
+
+    # 1a. Applicability already established a dynamic consumer: the fix
+    # reaches the package through the dependency's shared object, so no
+    # rebuild is needed regardless of build references.
+    if request.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY:
         return _outcome(
             request,
-            (*references, invalid),
-            VerificationVerdict.CLARIFICATION,
-            reason=VerificationReason.STREAM_VERIFICATION_UNAVAILABLE,
+            references,
+            VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+            reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
         )
-    references = tuple(_classify_stream(ref, stream) for ref in references)
-    selected_or_outcome = _select_build(request, references, stream)
-    if isinstance(selected_or_outcome, VerificationOutcome):
-        return selected_or_outcome
-    selected = selected_or_outcome
+
+    selected: BuildReference | None = None
+    selection_outcome: VerificationOutcome | None = None
+    if references:
+        try:
+            candidate_build_ids = tuple(
+                ref.build.build_id
+                for ref in references
+                if ref.build is not None and ref.build.build_id is not None
+            )
+            stream = await get_stream_builds(request.package, request.fix_version, candidate_build_ids)
+        except PermanentValidationError as error:
+            invalid = BuildReference(
+                issue_key=request.jira_issue or "verification",
+                state="closed",
+                raw_nvr=None,
+                problem=ReferenceProblem.INVALID_METADATA,
+                detail=str(error),
+            )
+            return _outcome(
+                request,
+                (*references, invalid),
+                VerificationVerdict.CLARIFICATION,
+                reason=VerificationReason.STREAM_VERIFICATION_UNAVAILABLE,
+            )
+        references = tuple(_classify_stream(ref, stream) for ref in references)
+        selected_or_outcome = _select_build(request, references, stream)
+        if isinstance(selected_or_outcome, VerificationOutcome):
+            # Spec declarations must not override a clarification: invalid Jira
+            # build references are a data problem a human needs to fix, and the
+            # spec may also be stale relative to the shipped build.
+            if selected_or_outcome.verdict != VerificationVerdict.REBUILD_NEEDED:
+                return selected_or_outcome
+            selection_outcome = selected_or_outcome
+        else:
+            selected = selected_or_outcome
+
+            # 2. Run the deterministic classifier with the selected consumer
+            # build so its auto-generated RPM Requires sonames are included
+            # (the spec may not declare them explicitly). LinkMode.STATIC /
+            # VENDORED / UNKNOWN fall through to the normal path below.
+            # Unlike the spec-only fallback below, this path may terminate the
+            # ticket without a header-exposure assessment: the selected build's
+            # own auto-generated Requires are evidence about what actually
+            # shipped, and the residual inline-code risk is documented as a
+            # limitation of the deterministic layer.
+            if (
+                request.delivery == DeliveryMode.UNKNOWN
+                and request.dependency_component
+                and request.spec_path
+                and selected.build
+            ):
+                evidence = await asyncio.to_thread(
+                    classify_dependency_consumption,
+                    spec_path=request.spec_path,
+                    dependency_component=request.dependency_component,
+                    dependency_build=request.fixed_dependency,
+                    consumer_build=selected.build,
+                )
+                if evidence.mode == LinkMode.DYNAMIC:
+                    return _outcome(
+                        request,
+                        references,
+                        VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+                        selected=selected,
+                        reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+                        details=VerificationDetails(linked_sonames=evidence.dynamic_sonames),
+                    )
+
+    # 1b. No consumer build could be inspected (no references at all, or none
+    # selectable): the spec's explicit Requires sonames carry the signal.
+    # ``selected is None`` is what makes this true: once a build was selected,
+    # its RPM evidence (matched, absent or incompatible) is authoritative and
+    # the spec is never allowed to override what actually shipped. This runs
+    # last so that a real build's RPM Requires always take precedence over
+    # possibly stale spec declarations.
+    if (
+        selected is None
+        and request.delivery == DeliveryMode.UNKNOWN
+        and request.dependency_component
+        and request.spec_path
+    ):
+        evidence = await asyncio.to_thread(
+            classify_dependency_consumption,
+            spec_path=request.spec_path,
+            dependency_component=request.dependency_component,
+            dependency_build=request.fixed_dependency,
+            consumer_build=None,
+        )
+        if evidence.mode == LinkMode.DYNAMIC:
+            # Spec declarations alone cannot rule out header or inline-code
+            # exposure — only a source-level assessment that explicitly found
+            # it absent may terminate the ticket. Without one, hand the
+            # linkage evidence to a human instead of closing.
+            if request.applicability_header_exposure is False:
+                return _outcome(
+                    request,
+                    references,
+                    VerificationVerdict.NOT_DIRECTLY_VULNERABLE,
+                    reason=VerificationReason.VULNERABLE_CODE_IN_DYNAMIC_DEPENDENCY,
+                    details=VerificationDetails(linked_sonames=evidence.dynamic_sonames),
+                )
+            return _outcome(
+                request,
+                references,
+                VerificationVerdict.CLARIFICATION,
+                reason=VerificationReason.HEADER_EXPOSURE_NOT_ASSESSED,
+                details=VerificationDetails(linked_sonames=evidence.dynamic_sonames),
+            )
+
+    if selection_outcome is not None:
+        return selection_outcome
+    if not references:
+        return _outcome(request, references, VerificationVerdict.REBUILD_NEEDED)
     active_problems = tuple(
         ref
         for ref in references

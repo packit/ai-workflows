@@ -31,6 +31,7 @@ from ymir.common.models import (
     ApplicabilityResult,
     ConsolidatedIssue,
     CVEEligibilityResult,
+    DeliveryMode,
     RebuildData,
     Resolution,
     TriageEligibility,
@@ -65,6 +66,7 @@ def build_rebuild_siblings_jql(
         excluded_labels=[
             JiraLabels.TRIAGED_NOT_AFFECTED.value,
             JiraLabels.TRIAGED_ALREADY_FIXED.value,
+            JiraLabels.TRIAGED_NOT_DIRECTLY_VULNERABLE.value,
             JiraLabels.TRIAGED_BACKPORT.value,
             JiraLabels.TRIAGED_REBASE.value,
             *JiraLabels.deferred_triage_labels(),
@@ -214,21 +216,21 @@ async def find_rebuild_siblings(
                     and unpacked_sources
                     and target_branch
                     and cve_id
-                    and not await _check_sibling_applicability(
-                        candidate_key=candidate_key,
-                        cve_id=cve_id,
-                        package=rebuild_data.package,
-                        target_branch=target_branch,
-                        dep_component=analysis.dependency_component,
-                        dep_issue_key=analysis.dependency_issue,
-                        local_clone=local_clone,
-                        unpacked_sources=unpacked_sources,
-                        available_tools=available_tools,
+                    and (
+                        exclusion := await _check_sibling_applicability(
+                            candidate_key=candidate_key,
+                            cve_id=cve_id,
+                            package=rebuild_data.package,
+                            target_branch=target_branch,
+                            dep_component=analysis.dependency_component,
+                            dep_issue_key=analysis.dependency_issue,
+                            local_clone=local_clone,
+                            unpacked_sources=unpacked_sources,
+                            available_tools=available_tools,
+                        )
                     )
                 ):
-                    summary_lines.append(
-                        f"* {candidate_key} — excluded ({cve_id} does not affect {rebuild_data.package})"
-                    )
+                    summary_lines.append(f"* {candidate_key} — excluded ({exclusion})")
                     continue
 
                 if target_branch and analysis.dependency_issue and analysis.dependency_component:
@@ -422,8 +424,15 @@ async def _check_sibling_applicability(
     local_clone: Path,
     unpacked_sources: Path,
     available_tools: list[Tool],
-) -> bool:
-    """Run CVE applicability check for a sibling issue. Returns True if affected/inconclusive."""
+) -> str | None:
+    """Run CVE applicability check for a sibling issue.
+
+    Returns None if the sibling is affected and should be included in the
+    rebuild, or a human-readable exclusion reason otherwise (not affected, or
+    affected only through a runtime shared library — such a sibling must keep
+    its own triage so it can be resolved as not-directly-vulnerable instead
+    of being stamped as rebuilt).
+    """
     logger.info(f"Running applicability check for sibling {candidate_key} ({cve_id})")
     try:
         local_tool_options = {"working_directory": local_clone}
@@ -448,10 +457,27 @@ async def _check_sibling_applicability(
 
         if not result.is_affected:
             logger.info(f"Sibling {candidate_key} CVE not applicable: {result.justification_category}")
-            return False
+            return f"{cve_id} does not affect {package}"
+
+        if (
+            dep_component
+            and result.delivery == DeliveryMode.RUNTIME_SHARED_LIBRARY
+            and result.header_or_abi_exposure is not True
+        ):
+            # Including this sibling would stamp it TRIAGED_REBUILD and block
+            # the not-directly-vulnerable resolution its own triage would
+            # produce. Excluded siblings stay untriaged and eligible.
+            logger.info(
+                f"Sibling {candidate_key} consumes {dep_component} as a runtime shared "
+                "library — excluding from rebuild"
+            )
+            return (
+                f"{candidate_key} only links {dep_component} as a runtime shared library "
+                "(not directly vulnerable)"
+            )
 
         logger.info(f"Sibling {candidate_key} CVE confirmed applicable")
-        return True
+        return None
     except Exception as e:
         logger.warning(f"Applicability check failed for sibling {candidate_key}: {e}")
-        return True
+        return None

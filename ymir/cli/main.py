@@ -2,9 +2,11 @@
 
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from dotenv import load_dotenv
@@ -12,6 +14,11 @@ from dotenv import load_dotenv
 from ymir.cli.compose import run_agent, start_services, stop_services
 
 logger = logging.getLogger(__name__)
+
+# The --rules-file copy lives in the work directory, which compose mounts into
+# the MCP gateway at GIT_REPO_BASEPATH. The gateway resolves the relative path
+# in LOCAL_RULES_FILE against that mount point.
+LOCAL_RULES_RELATIVE_PATH = ".local-rules/AGENTS.md"
 
 app = typer.Typer(
     name="ymir",
@@ -97,6 +104,15 @@ def triage(
         "--work-dir",
         help="Directory for working files (git clones). Created as a temp dir if not specified.",
     ),
+    rules_file: Annotated[
+        str | None,
+        typer.Option(
+            "--rules-file",
+            help="Local AGENTS.md to use instead of the package's maintainer rules from the "
+            "rules repository, e.g. to test rules before publishing them. Shared rules are "
+            "still fetched from GitLab.",
+        ),
+    ] = None,
 ) -> None:
     """Run triage analysis on a single Jira issue."""
     secrets_dir = Path(secrets).resolve()
@@ -122,6 +138,13 @@ def triage(
             os.environ["MOCK_JIRA"] = "true"
             os.environ["JIRA_MOCK_FILES_HOST"] = str(Path(mock_jira).resolve())
 
+        rules_file_path = None
+        if rules_file:
+            rules_file_path = Path(rules_file).resolve()
+            if not rules_file_path.is_file():
+                logger.error("Rules file not found: %s", rules_file_path)
+                raise typer.Exit(1)
+
         check_credentials(mock_jira=bool(mock_jira))
 
         if work_dir:
@@ -129,6 +152,13 @@ def triage(
             work_dir_path.mkdir(parents=True, exist_ok=True)
         else:
             work_dir_path = Path(tempfile.mkdtemp(prefix="ymir-"))
+
+        if rules_file_path:
+            local_rules = work_dir_path / LOCAL_RULES_RELATIVE_PATH
+            local_rules.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rules_file_path, local_rules)
+            os.environ["LOCAL_RULES_FILE"] = LOCAL_RULES_RELATIVE_PATH
+            logger.info("Using local maintainer rules from %s", rules_file_path)
 
         compose_path = Path(compose_file).resolve()
         issue_upper = issue.upper()

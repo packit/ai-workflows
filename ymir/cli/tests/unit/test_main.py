@@ -737,3 +737,75 @@ class TestEnvVarRestoration:
 
         env_after = {k: os.environ.get(k) for k in env_before}
         assert env_after == env_before
+
+
+class TestRuleFile:
+    def _run(self, tmp_path, rules_file, work_dir):
+        secrets_dir = _make_secrets(tmp_path)
+        captured_env = {}
+
+        def _capture_env(*_args, **_kwargs):
+            captured_env["LOCAL_RULES_FILE"] = os.environ.get("LOCAL_RULES_FILE")
+
+        flexmock(cli_main).should_receive("check_credentials")
+        flexmock(cli_main).should_receive("start_services")
+        flexmock(cli_main).should_receive("stop_services")
+        flexmock(cli_main).should_receive("run_agent").replace_with(_capture_env)
+        flexmock(os, environ={})
+
+        triage(
+            issue="RHEL-99999",
+            dry_run=True,
+            force_cve_triage=False,
+            secrets=str(secrets_dir),
+            compose_file="compose.yaml",
+            mock_jira=None,
+            work_dir=str(work_dir),
+            rules_file=rules_file,
+        )
+        return captured_env
+
+    def test_rules_file_copied_into_work_dir_and_exported(self, tmp_path):
+        rules = tmp_path / "my-AGENTS.md"
+        rules.write_text("# local rules\n", encoding="utf-8")
+        work_dir = tmp_path / "work"
+
+        captured_env = self._run(tmp_path, str(rules), work_dir)
+
+        assert captured_env["LOCAL_RULES_FILE"] == cli_main.LOCAL_RULES_RELATIVE_PATH
+        copied = work_dir / cli_main.LOCAL_RULES_RELATIVE_PATH
+        assert copied.read_text(encoding="utf-8") == "# local rules\n"
+
+    def test_rules_file_env_restored_after_run(self, tmp_path):
+        rules = tmp_path / "AGENTS.md"
+        rules.write_text("# local rules\n", encoding="utf-8")
+
+        self._run(tmp_path, str(rules), tmp_path / "work")
+
+        assert "LOCAL_RULES_FILE" not in os.environ
+
+    def test_no_rules_file_leaves_env_unset(self, tmp_path):
+        work_dir = tmp_path / "work"
+
+        captured_env = self._run(tmp_path, None, work_dir)
+
+        assert captured_env["LOCAL_RULES_FILE"] is None
+        assert not (work_dir / cli_main.LOCAL_RULES_RELATIVE_PATH).exists()
+
+    def test_missing_rules_file_exits_before_starting_services(self, tmp_path):
+        secrets_dir = _make_secrets(tmp_path)
+        flexmock(cli_main).should_receive("start_services").never()
+        flexmock(cli_main).should_receive("run_agent").never()
+        flexmock(os, environ={})
+
+        with pytest.raises(typer.Exit):
+            triage(
+                issue="RHEL-99999",
+                dry_run=True,
+                force_cve_triage=False,
+                secrets=str(secrets_dir),
+                compose_file="compose.yaml",
+                mock_jira=None,
+                work_dir=str(tmp_path / "work"),
+                rules_file=str(tmp_path / "does-not-exist.md"),
+            )

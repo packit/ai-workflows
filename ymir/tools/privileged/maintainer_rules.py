@@ -1,6 +1,7 @@
 import logging
 import os
 from enum import Enum, auto
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 import aiohttp
@@ -14,6 +15,7 @@ from ymir.common.http_utils import aiohttp_get_with_retries
 from ymir.tools.base import CloneableTool as Tool
 from ymir.tools.base import tool_error_context
 from ymir.tools.constants import RULES_NAMESPACE
+from ymir.tools.privileged.shared_rules import SHARED_RULES_REPO
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,29 @@ logger = logging.getLogger(__name__)
 # callers must classify output before parsing it. Fetch failures raise instead,
 # so an error can never be mistaken for file content.
 RULES_NOT_FOUND_PREFIX = "No maintainer rules found"
+
+# Path to a local AGENTS.md that replaces the package's published rules, so
+# maintainers can try rules out (e.g. with ``ymir triage --rules-file``) before
+# pushing them to the rules repository. A relative path is resolved against
+# GIT_REPO_BASEPATH, the directory the CLI shares with the gateway container.
+LOCAL_RULES_FILE_ENV = "LOCAL_RULES_FILE"
+DEFAULT_RULES_FILE = "AGENTS.md"
+
+
+def get_local_rules_file() -> Path | None:
+    """Return the configured local rules file, or None when none is configured."""
+    value = os.getenv(LOCAL_RULES_FILE_ENV, "").strip()
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        path = Path(os.getenv("GIT_REPO_BASEPATH", ".")) / path
+    return path
+
+
+def _uses_local_rules_file(package: str, file_path: str) -> bool:
+    """Only a package's own AGENTS.md is replaced; shared rules still come from GitLab."""
+    return package != SHARED_RULES_REPO and PurePosixPath(file_path) == PurePosixPath(DEFAULT_RULES_FILE)
 
 
 class RulesOutcome(Enum):
@@ -69,6 +94,18 @@ class MaintainerRulesTool(Tool[MaintainerRulesInput, ToolRunOptions, StringToolO
         options: ToolRunOptions | None,
         context: RunContext,
     ) -> StringToolOutput:
+        local_file = get_local_rules_file()
+        if local_file is not None and _uses_local_rules_file(tool_input.package, tool_input.file_path):
+            logger.warning(
+                "Using local maintainer rules from %s for package %s instead of the rules repository",
+                local_file,
+                tool_input.package,
+            )
+            try:
+                return StringToolOutput(result=local_file.read_text(encoding="utf-8"))
+            except OSError as e:
+                raise ToolError(f"Cannot read local maintainer rules file {local_file}: {e}") from e
+
         project_path = quote(f"{RULES_NAMESPACE}/{tool_input.package}", safe="")
         file_path = quote(tool_input.file_path, safe="")
         url = f"{GITLAB_API_URL}/projects/{project_path}/repository/files/{file_path}/raw?ref=main"

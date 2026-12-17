@@ -100,6 +100,11 @@ services:
       - ALLOW_RHEL_CONFIG_OVERRIDE=${ALLOW_RHEL_CONFIG_OVERRIDE:-false}
       - JIRA_DRY_RUN=${JIRA_DRY_RUN:-false}
       - SHARED_RULES_ENABLED=${SHARED_RULES_ENABLED:-true}
+      # Local AGENTS.md used instead of the package's published maintainer rules.
+      # Set by `ymir triage --rules-file`, which copies the file into the shared
+      # work directory; a relative path is resolved against GIT_REPO_BASEPATH.
+      # Empty (the default) means rules are fetched from GitLab as usual.
+      - LOCAL_RULES_FILE=${LOCAL_RULES_FILE:-}
       - TESTING_FARM_DRY_RUN=${TESTING_FARM_DRY_RUN:-false}
       - TESTING_FARM_COMPOSE_FILTER=${TESTING_FARM_COMPOSE_FILTER:-}
       - GIT_REPO_BASEPATH=/git-repos

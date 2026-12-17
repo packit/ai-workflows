@@ -31,6 +31,8 @@ spec:
           value: "c9s"
         - name: REQUESTS_CA_BUNDLE
           value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        - name: SSL_CERT_FILE
+          value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
         - name: OPENINFERENCE_HIDE_INPUT_MESSAGES
           value: "true"
         envFrom:

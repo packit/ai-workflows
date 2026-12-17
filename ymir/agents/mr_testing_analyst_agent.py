@@ -1271,28 +1271,18 @@ async def run_mr_testing_analyst(
 
             state.linked_issue_keys = _extract_linked_issues(state.mr_description, commit_messages)
             if not state.linked_issue_keys:
-                logger.info("No linked Jira issues found on %s, nothing to analyze", state.mr_url)
-                # This MR will never have anything for this agent to analyze,
-                # so (outside gating mode, which never labels) advance its
-                # label past mr_testing_completed here -- otherwise a
-                # scheduler polling on that label would keep re-queuing this
-                # MR for analysis forever.
-                if not state.gating:
-                    await _mark_mr_analyzed(state.mr_url, mr_tools, state.dry_run)
-                state.result = MrTestingAnalystResult(
-                    analyzed=False,
-                    summary=(
-                        "No `Resolves: RHEL-XXXXX` line found in the commits or "
-                        f"description of {state.mr_url}."
-                    ),
+                # The results are still analyzed and reported. Only the per-issue steps (CVE verification,
+                # untested issues, Jira comments) need linked issues, and the agent skips them. Labels change
+                # only once a run reports analyzed=true, so this never claims an analysis that was not done.
+                logger.info(
+                    "No linked Jira issues found on %s; skipping the per-issue verification", state.mr_url
                 )
-                return Workflow.END
-
-            logger.info("Linked issues for %s: %s", state.mr_url, state.linked_issue_keys)
-            # Trace under the Jira keys this MR resolves, not the MR URL. The trace server indexes
-            # spans by this key and splits it on commas, so several keys fit in one value.
-            if span_processor is not None:
-                span_processor.set_jira_issue(",".join(state.linked_issue_keys))
+            else:
+                logger.info("Linked issues for %s: %s", state.mr_url, state.linked_issue_keys)
+                # Trace under the Jira keys this MR resolves, not the MR URL. The trace server indexes
+                # spans by this key and splits it on commas, so several keys fit in one value.
+                if span_processor is not None:
+                    span_processor.set_jira_issue(",".join(state.linked_issue_keys))
             return "fetch_test_results"
 
         async def fetch_test_results(state: MrTestingAnalystWorkflowState):

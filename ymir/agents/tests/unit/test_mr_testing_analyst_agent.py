@@ -143,44 +143,34 @@ def _fake_agent(result: MrTestingAnalystResult):
 
 
 @pytest.mark.asyncio
-async def test_no_linked_issues_bails_out_cleanly_and_labels_mr(monkeypatch):
-    """No Resolves: line in the MR description -> clean bail-out. The MR is
-    still labeled mr_testing_analyzed (and mr_testing_completed removed) so a
-    scheduler polling on mr_testing_completed doesn't re-queue it forever --
-    this is the one case fetch_and_validate_mr handles labeling itself,
-    before the ReasoningAgent is ever invoked."""
-    calls = []
+async def test_no_linked_issues_still_analyzes_and_labels_once_analysis_is_reported(monkeypatch):
+    """No Resolves: line: the results are still analyzed and posted, no per-issue step runs (no Jira comment),
+    and the label moves because the run reported analyzed=true."""
+    result = MrTestingAnalystResult(analyzed=True, summary="done")
 
-    async def _mock_run_tool(name, available_tools=None, **kwargs):
-        calls.append((name, kwargs))
-        if name == "get_merge_request_commit_messages":
-            return []
-        if name == "get_merge_request_details":
-            return {"description": "Just a plain MR with no linked issue."}
-        if name == "get_merge_request_discussions":
-            return []
-        if name in _POSTING_TOOL_NAMES:
-            return "ok"
-        raise AssertionError(f"Unexpected tool call: {name}")
-
-    flexmock(m).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
-    flexmock(m).should_receive("run_tool").replace_with(_mock_run_tool)
-    monkeypatch.setenv("MCP_GATEWAY_URL", "http://gateway.invalid/sse")
-
-    result = await run_mr_testing_analyst("https://gitlab.com/x/y/-/merge_requests/1")
-
-    assert result.analyzed is False
+    _, calls = await _run_with_result(
+        monkeypatch, result, description="Just a plain MR with no linked issue."
+    )
     call_names = [name for name, _ in calls]
-    assert call_names == [
-        "get_merge_request_details",
-        "get_merge_request_commit_messages",
-        "add_merge_request_labels",
-        "remove_merge_request_labels",
-    ]
-    add_kwargs = dict(calls[2][1])
-    assert add_kwargs["labels"] == ["mr_testing_analyzed"]
-    remove_kwargs = dict(calls[3][1])
-    assert remove_kwargs["labels"] == ["mr_testing_completed"]
+
+    assert "add_merge_request_comment" in call_names
+    assert "add_jira_comment" not in call_names
+    assert "add_merge_request_labels" in call_names
+    assert "remove_merge_request_labels" in call_names
+
+
+@pytest.mark.asyncio
+async def test_no_linked_issues_and_no_analysis_leaves_the_labels_alone(monkeypatch):
+    """When the run reports analyzed=false, nothing was analyzed, so the MR keeps mr_testing_completed."""
+    result = MrTestingAnalystResult(analyzed=False, summary="nothing to report")
+
+    _, calls = await _run_with_result(
+        monkeypatch, result, description="Just a plain MR with no linked issue."
+    )
+    call_names = [name for name, _ in calls]
+
+    assert "add_merge_request_labels" not in call_names
+    assert "remove_merge_request_labels" not in call_names
 
 
 @pytest.mark.asyncio
@@ -241,26 +231,18 @@ async def test_linked_issues_found_only_in_commit_messages(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_no_linked_issues_bail_skips_labeling_in_gating_mode(monkeypatch):
-    """Gating mode never touches MR labels -- that lifecycle belongs to anewa alone."""
-    calls = []
+async def test_no_linked_issues_still_analyzes_in_gating_mode_without_labeling(monkeypatch):
+    """Gating mode analyzes the results even without linked issues, and never touches MR labels."""
+    result = MrTestingAnalystResult(analyzed=True, summary="done")
 
-    async def _mock_run_tool(name, available_tools=None, **kwargs):
-        calls.append(name)
-        if name == "get_merge_request_commit_messages":
-            return []
-        if name == "get_merge_request_details":
-            return {"description": "Just a plain MR with no linked issue."}
-        raise AssertionError(f"Unexpected tool call: {name}")
+    _, calls = await _run_with_result(
+        monkeypatch, result, description="Just a plain MR with no linked issue.", gating=True
+    )
+    call_names = [name for name, _ in calls]
 
-    flexmock(m).should_receive("mcp_tools").replace_with(_mock_mcp_tools)
-    flexmock(m).should_receive("run_tool").replace_with(_mock_run_tool)
-    monkeypatch.setenv("MCP_GATEWAY_URL", "http://gateway.invalid/sse")
-
-    result = await run_mr_testing_analyst("https://gitlab.com/x/y/-/merge_requests/1", gating=True)
-
-    assert result.analyzed is False
-    assert calls == ["get_merge_request_details", "get_merge_request_commit_messages"]
+    assert "add_merge_request_comment" in call_names
+    assert "add_merge_request_labels" not in call_names
+    assert "remove_merge_request_labels" not in call_names
 
 
 @pytest.mark.asyncio

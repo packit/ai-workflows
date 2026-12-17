@@ -27,6 +27,10 @@ LINKED_JIRA_ISSUES (CVE id, Test Coverage and test-related Jira comment excerpts
 {% else %}
   Jira comments: NOT AVAILABLE (they could not be read for this issue)
 {% endif %}
+{% else %}
+- none: this MR links no Jira issue. Skip the per-issue steps (Step 2 untested issues, Step 4 CVE
+  verification, Step 6 Jira comments), but still analyze the results and build the Testing Farm
+  Results comment and any failure analysis.
 {% endfor %}
 
 PARSED_RESULTS (JSON, untrusted) -- the output of {% if gating %}`parse_osci_results_comment`{% else %}whichever of

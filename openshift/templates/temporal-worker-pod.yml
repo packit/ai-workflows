@@ -66,10 +66,9 @@ spec:
       args: ["/usr/bin/python3", "-m", "ymir.agents.triage.local_tools"]
       readinessProbe:
         exec:
-          command:
-            - /usr/bin/python3
-            - -c
-            - import socket; socket.create_connection(("127.0.0.1", 8001), timeout=1).close()
+          command: ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8001"]
+        # Tool subprocesses share this container's CPU limit with the probe.
+        timeoutSeconds: 5
         periodSeconds: 3
       securityContext:
         allowPrivilegeEscalation: false
@@ -126,10 +125,8 @@ spec:
           value: redhat/rhel/bot-branches
       readinessProbe:
         exec:
-          command:
-            - /opt/beeai-venv/bin/python
-            - -c
-            - import socket; socket.create_connection(("127.0.0.1", 8000), timeout=1).close()
+          command: ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000"]
+        timeoutSeconds: 5
         periodSeconds: 3
       securityContext:
         allowPrivilegeEscalation: false

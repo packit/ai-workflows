@@ -26,7 +26,7 @@ This skill uses the following tools. Do not restrict tool usage — use any tool
 - `fetch_gitlab_mr_notes` — Fetch comments/notes from a GitLab merge request
 
 **Web Fetch:**
-- `fetch_greenwave` — Fetch the OSCI gating status page from GreenWave Monitor for a given build NVR. Call by fetching the URL `https://gating-status.osci.redhat.com/query?nvr=<NVR>`. Returns the HTML content of the gating status page which contains test results and their pass/fail status.
+- `fetch_greenwave` — Fetch the OSCI gating status page from GreenWave Monitor for a given build NVR. Call by fetching the URL described in "GreenWave URL" below. Returns the HTML content of the gating status page which contains test results and their pass/fail status.
 
 **Other:**
 - Bash tool for shell commands
@@ -38,6 +38,15 @@ The following JIRA custom field IDs are used in this workflow:
 - **Fixed in Build**: `customfield_10578` — contains the build NVR
 - **Test Coverage**: `customfield_10638` — multi-value field; valid values include `Manual`, `Automated`, `RegressionOnly`, `New Test Coverage`
 - **Preliminary Testing**: `customfield_10879` — single-value field with a `value` key (e.g., `"Pass"`)
+
+## GreenWave URL
+
+The GreenWave Monitor URL depends on the type of build in **Fixed in Build**:
+
+- **RPM build** (e.g. `foo-1.2.3-4.el9`): `https://gating-status.osci.redhat.com/query?nvr=<build_nvr>`
+- **Module build** (e.g. `example-module-stable-8040020240101120000.abcdef12`, i.e. `<name>-<stream>-<version>.<context>` where the version is 14 or more digits and the context is 8 hex characters): `https://gating-status.osci.redhat.com/query?type=redhat-module&nvr=<build_nvr>&product=rhel-<N>`, where `<N>` is the first digit of the module version (the RHEL major version, e.g. `8040020240101120000` is `rhel-8`).
+
+**Never query a module build as the default `koji_build` item type.** It applies the wrong gating policy and reports every required test as missing (e.g. "Of 6 required tests, 6 results missing"), which looks like a failure but is not meaningful. The `product` parameter is mandatory for module builds: without it the page still returns HTTP 200 but only shows a "Product version is required" form.
 
 ## Attention Template
 
@@ -127,10 +136,10 @@ You have two sources of test results to check. Attempt to check all available so
 **Source 1: GreenWave / OSCI Gating Status**
 
 If `build_nvr` is available (not null):
-- Fetch the GreenWave gating status page by retrieving the URL: `https://gating-status.osci.redhat.com/query?nvr=<build_nvr>`
+- Fetch the GreenWave gating status page by retrieving the URL described in "GreenWave URL" above (RPM or module form, depending on `build_nvr`).
 - The HTML page shows which gating test jobs ran and whether they passed or failed.
 - All required/gating tests must pass.
-- The GreenWave Monitor URL is `https://gating-status.osci.redhat.com/query?nvr=<build_nvr>` — when linking to gating results in your comment, ONLY use this exact URL pattern. Do NOT invent or guess any other URLs for gating results.
+- When linking to gating results in your comment, ONLY use the exact URL you fetched, built per "GreenWave URL" above. Do NOT invent or guess any other URLs for gating results.
 
 If `build_nvr` is null, skip this source.
 

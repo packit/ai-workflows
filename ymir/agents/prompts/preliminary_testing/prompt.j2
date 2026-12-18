@@ -16,9 +16,12 @@ available sources, and make your decision based on whichever results you can obt
    the fetch_greenwave tool with the BUILD_NVR to check the OSCI gating results.
    The HTML page will show which gating test jobs ran and whether they passed or
    failed. All required/gating tests must pass.
-   The GreenWave Monitor URL is https://gating-status.osci.redhat.com/query?nvr=BUILD_NVR
-   — when linking to gating results in your comment, ONLY use this exact URL pattern.
+   The first line of the tool output is the GreenWave Monitor URL that was queried
+   — when linking to gating results in your comment, ONLY use that exact URL.
    Do NOT invent or guess any other URLs for gating results.
+   Module builds (NVRs such as example-module-stable-8040020240101120000.abcdef12) are
+   queried as redhat-module items by the tool; never query or link them as koji_build
+   items, which reports every required test as missing.
    If BUILD_NVR is None, skip this source.
 
 2. **OSCI results in MR comments**: If JIRA_PULL_REQUESTS contains linked merge

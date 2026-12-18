@@ -1,4 +1,5 @@
 import logging
+import re
 from urllib.parse import quote as urlquote
 from urllib.parse import urlparse
 
@@ -18,9 +19,36 @@ logger = logging.getLogger(__name__)
 
 GREENWAVE_URL = "https://gating-status.osci.redhat.com"
 
+# Module build NVRs look like ``<name>-<stream>-<version>.<context>``, e.g.
+# ``example-module-stable-8040020240101120000.abcdef12``. Stream names cannot contain
+# hyphens in an NVR (they become underscores), while module names can.
+_MODULE_NVR_RE = re.compile(r"^.+-[^-]+-(?P<version>\d{14,})\.[0-9a-f]{8}$")
+
+
+def greenwave_query_url(nvr: str) -> str:
+    """
+    Build the GreenWave Monitor URL for a build NVR.
+
+    Module builds must be queried with ``type=redhat-module``. Querying them as the default
+    ``koji_build`` item type applies the wrong gating policy and reports every required test
+    as missing. The product cannot be auto-detected from a module NVR (it has no dist tag),
+    and the page then silently asks for it, so it is derived from the module version, which
+    starts with the RHEL major version.
+    """
+    if match := _MODULE_NVR_RE.match(nvr):
+        product = f"rhel-{match.group('version')[0]}"
+        return f"{GREENWAVE_URL}/query?type=redhat-module&nvr={urlquote(nvr)}&product={product}"
+    return f"{GREENWAVE_URL}/query?nvr={urlquote(nvr)}"
+
 
 class FetchGreenWaveInput(BaseModel):
-    nvr: str = Field(description="NVR (Name-Version-Release) of the build to check gating status for")
+    nvr: str = Field(
+        description=(
+            "NVR (Name-Version-Release) of the build to check gating status for. "
+            "Module build NVRs (e.g. example-module-stable-8040020240101120000.abcdef12) "
+            "are supported and queried as redhat-module items automatically."
+        )
+    )
 
 
 class FetchGreenWaveTool(Tool[FetchGreenWaveInput, ToolRunOptions, StringToolOutput]):
@@ -33,9 +61,11 @@ class FetchGreenWaveTool(Tool[FetchGreenWaveInput, ToolRunOptions, StringToolOut
     name = "fetch_greenwave"  # type: ignore
     timeout = 120
     description = (  # type: ignore
-        "Fetch the OSCI gating status page from GreenWave Monitor for a given build NVR. "
-        "Returns the HTML content of the gating status page which contains test results "
-        "and their pass/fail status. Use this to determine if gating tests have passed."
+        "Fetch the OSCI gating status page from GreenWave Monitor for a given build NVR "
+        "(RPM build or module build). The first line of the output is the GreenWave Monitor "
+        "URL that was queried, followed by the HTML content of the gating status page which "
+        "contains test results and their pass/fail status. Use this to determine if gating "
+        "tests have passed."
     )
     input_schema = FetchGreenWaveInput  # type: ignore
 
@@ -51,7 +81,7 @@ class FetchGreenWaveTool(Tool[FetchGreenWaveInput, ToolRunOptions, StringToolOut
         options: ToolRunOptions | None,
         context: RunContext,
     ) -> StringToolOutput:
-        url = f"{GREENWAVE_URL}/query?nvr={urlquote(input.nvr)}"
+        url = greenwave_query_url(input.nvr)
         logger.info("Fetching GreenWave gating status from %s", url)
 
         try:
@@ -63,7 +93,7 @@ class FetchGreenWaveTool(Tool[FetchGreenWaveInput, ToolRunOptions, StringToolOut
             ):
                 if response.status == 200:
                     html = await response.text()
-                    return StringToolOutput(result=html)
+                    return StringToolOutput(result=f"GreenWave Monitor URL: {url}\n{html}")
                 text = await response.text()
                 logger.error(
                     "GreenWave request failed with status %d: %s",

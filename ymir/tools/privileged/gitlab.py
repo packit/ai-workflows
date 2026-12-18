@@ -1671,9 +1671,42 @@ class ResolveMergeRequestDiscussionTool(
         return StringToolOutput(result=f"Resolved discussion {tool_input.discussion_id}")
 
 
+# Pipelines followed below the root of a pipeline tree. Bounded so one odd tree cannot run away.
+_MAX_PIPELINE_TREE_SIZE = 20
+
+
 class GetPipelineJobTraceToolInput(BaseModel):
     merge_request_url: str = Field(description="Any MR URL for the job's project (only the project is used)")
     job_id: str = Field(description="Pipeline job ID")
+    root_pipeline_id: str | None = Field(
+        default=None,
+        description="Root pipeline of the job, e.g. the OSCI bot's pipeline. When given, the job may be in "
+        "that pipeline or in a child pipeline of the same project reached through a bridge job.",
+    )
+
+
+def _mr_pipeline_refs(mr: GitlabPullRequest) -> list[Any]:
+    return list(mr._raw_pr.pipelines.list(get_all=True))
+
+
+def _pipeline_tree_job_ids(repo: Any, root_pipeline_id: str) -> set[str]:
+    """Job IDs of a pipeline and of the child pipelines it triggers in the same project (through bridge jobs).
+    Pipelines of other projects are not followed. Bounded by _MAX_PIPELINE_TREE_SIZE pipelines."""
+    job_ids: set[str] = set()
+    pending = [str(root_pipeline_id)]
+    seen: set[str] = set()
+    while pending and len(seen) < _MAX_PIPELINE_TREE_SIZE:
+        pipeline_id = pending.pop()
+        if pipeline_id in seen:
+            continue
+        seen.add(pipeline_id)
+        pipeline = repo.pipelines.get(pipeline_id)
+        job_ids.update(str(job.id) for job in pipeline.jobs.list(get_all=True))
+        for bridge in pipeline.bridges.list(get_all=True):
+            downstream = getattr(bridge, "downstream_pipeline", None) or {}
+            if int(downstream.get("project_id") or -1) == int(repo.id) and downstream.get("id"):
+                pending.append(str(downstream["id"]))
+    return job_ids
 
 
 class GetPipelineJobTraceTool(Tool[GetPipelineJobTraceToolInput, ToolRunOptions, JSONToolOutput[dict]]):
@@ -1714,10 +1747,16 @@ class GetPipelineJobTraceTool(Tool[GetPipelineJobTraceToolInput, ToolRunOptions,
 
             def get_trace() -> str | None:
                 repo = mr.target_project.gitlab_repo
-                mr_job_ids: set[str] = set()
-                for pipeline_ref in mr._raw_pr.pipelines.list(get_all=True):
-                    pipeline = repo.pipelines.get(pipeline_ref.id)
-                    mr_job_ids.update(str(job.id) for job in pipeline.jobs.list(get_all=True))
+                refs = _mr_pipeline_refs(mr)
+                if tool_input.root_pipeline_id is not None:
+                    if str(tool_input.root_pipeline_id) not in {str(ref.id) for ref in refs}:
+                        return None
+                    mr_job_ids = _pipeline_tree_job_ids(repo, tool_input.root_pipeline_id)
+                else:
+                    mr_job_ids = set()
+                    for pipeline_ref in refs:
+                        pipeline = repo.pipelines.get(pipeline_ref.id)
+                        mr_job_ids.update(str(job.id) for job in pipeline.jobs.list(get_all=True))
                 if str(tool_input.job_id) not in mr_job_ids:
                     return None
                 job = repo.jobs.get(tool_input.job_id)

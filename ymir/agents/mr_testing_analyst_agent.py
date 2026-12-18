@@ -16,14 +16,9 @@ from urllib.parse import urlparse
 from xml.etree.ElementTree import ParseError
 
 import aiohttp
-from beeai_framework.agents.requirement.requirements.conditional import (
-    ConditionalRequirement,
-)
 from beeai_framework.errors import FrameworkError
 from beeai_framework.memory import UnconstrainedMemory
 from beeai_framework.middleware.trajectory import GlobalTrajectoryMiddleware
-from beeai_framework.tools import Tool
-from beeai_framework.tools.think import ThinkTool
 from beeai_framework.workflows import Workflow
 from pydantic import BaseModel, Field
 
@@ -48,6 +43,7 @@ from ymir.common.utils import extract_text_from_adf, init_sentry
 from ymir.common.utils import run_tool as run_local_tool
 from ymir.tools.unprivileged.greenwave import FetchTestingFarmResultsTool
 from ymir.tools.unprivileged.mr_testing import (
+    OSCI_RESULT_STAGES,
     FormatMrTestingCommentTool,
     ParseMrTestResultsTool,
     ParseNewaMrCommentTool,
@@ -300,22 +296,12 @@ def create_mr_testing_analyst_agent(
         unconstrained=is_reasoning_enabled(),
         tool_call_checker=get_tool_call_checker_config(),
         tools=[
-            ThinkTool(),
             *log_tools,
         ]
         + [t for t in mr_tools if t.name in _GATEWAY_TOOL_NAMES],
         memory=UnconstrainedMemory(),
         # Testing Farm output is large and the agent rarely needs it again; stubs keep it re-fetchable
         elided_tool_names=["fetch_testing_farm_results"],
-        requirements=[
-            ConditionalRequirement(
-                ThinkTool,
-                force_at_step=1,
-                force_after=Tool,
-                consecutive_allowed=False,
-                only_success_invocations=False,
-            ),
-        ],
         middlewares=[GlobalTrajectoryMiddleware(pretty=True, target=get_trajectory_writeable())],
     )
 
@@ -579,24 +565,53 @@ async def _download_results_xml(session: aiohttp.ClientSession, artifacts_url: s
     return None
 
 
-def _failed_log_urls_of(suites: list[JunitSuite]) -> list[tuple[str, str]]:
-    return [
-        (case.name, href)
-        for suite in suites
-        for case in suite.testcases
-        if case.status in ("failed", "error")
-        for href in case.log_urls
-    ]
+# A failed testcase's log entry: (testcase name, log name as Testing Farm labels it, log URL)
+LogEntry = tuple[str, str, str]
 
 
-def _failed_test_log_urls(results_xml: str) -> list[tuple[str, str]]:
-    """(testcase name, log URL) for every log of each failed or errored testcase in a JUnit results file."""
+def _failed_log_entries_of(suites: list[JunitSuite]) -> list[LogEntry]:
+    """Every log of each failed or errored testcase, de-duplicated by (testcase, URL) in file order."""
+    entries: list[LogEntry] = []
+    seen: set[tuple[str, str]] = set()
+    for suite in suites:
+        for case in suite.testcases:
+            if case.status not in ("failed", "error"):
+                continue
+            for log_name, href in case.logs:
+                if (case.name, href) not in seen:
+                    seen.add((case.name, href))
+                    entries.append((case.name, log_name, href))
+    return entries
+
+
+def _bounded_label(value: str, limit: int = 200) -> str:
+    """A Testing Farm label for the agent to read: control characters removed, length bounded.
+    Not markdown-escaped, since nothing renders it."""
+    return _CONTROL_CHARS_RE.sub("", value)[:limit]
+
+
+def _log_priority(log_name: str) -> int:
+    """Structured reports first (rpminspect's result.json says what was found), then text logs, then the rest;
+    HTML pages and directories last. Only the order matters: it decides which logs survive the per-job cap."""
+    name = log_name.lower()
+    basename = name.rsplit("/", 1)[-1]
+    if name.endswith((".json", ".yaml", ".yml", ".xml")):
+        return 0
+    if name.endswith((".log", ".txt", ".out")) or basename.startswith("testout"):
+        return 1
+    if name.endswith(".html") or basename.endswith("dir"):
+        return 3
+    return 2
+
+
+def _failed_test_log_urls(results_xml: str) -> list[LogEntry]:
+    """(testcase name, log name, log URL) for every log of each failed or errored testcase in a JUnit file."""
     try:
         suites = parse_junit_text(results_xml)
     except ParseError as e:
         logger.warning("Failed to parse results.xml: %s", e)
         return []
-    return _failed_log_urls_of(suites)
+    return _failed_log_entries_of(suites)
 
 
 _COUNT_LABELS = (("failed", "fail"), ("error", "error"), ("passed", "pass"), ("skipped", "skip"))
@@ -610,26 +625,33 @@ def _count_label(counts: dict[str, int]) -> str | None:
 
 async def _download_test_logs(
     session: aiohttp.ClientSession,
-    log_pairs: list[tuple[str, str]],
+    log_entries: list[LogEntry],
     logs_dir: Path,
     run_files: RunFileRegistry,
 ) -> list[dict[str, str]]:
-    """Save each (testcase name, log URL) pair under logs_dir and register it with the run's file registry.
-    Returns {test, file_id} for every log saved."""
+    """Save each log under logs_dir and register it with the run's file registry.
+    Returns {test, name, file_id} for every log saved. name is the Testing Farm label of the log,
+    bounded and as plain text."""
     logs_dir.mkdir(parents=True, exist_ok=True)
     semaphore = asyncio.Semaphore(TEST_LOG_CONCURRENCY)
 
-    async def save(index: int, test_name: str, url: str) -> dict[str, str] | None:
+    async def save(index: int, test_name: str, log_name: str, url: str) -> dict[str, str] | None:
         async with semaphore:
             body = await _download_bytes(session, url)
         if body is None:
             return None
-        # The generated name never takes anything from the URL, so it can not escape logs_dir or collide.
+        # The generated file name takes nothing from the URL or label, so it cannot escape or collide.
         path = _inside(logs_dir / f"log-{index:03d}.txt", run_files.root)
         path.write_bytes(body)
-        return {"test": test_name, "file_id": run_files.register(path)}
+        return {
+            "test": _bounded_label(test_name),
+            "name": _bounded_label(log_name),
+            "file_id": run_files.register(path),
+        }
 
-    saved = await asyncio.gather(*(save(i, name, url) for i, (name, url) in enumerate(log_pairs)))
+    saved = await asyncio.gather(
+        *(save(i, test, name, url) for i, (test, name, url) in enumerate(log_entries))
+    )
     return [entry for entry in saved if entry is not None]
 
 
@@ -644,20 +666,37 @@ def _job_id(value: Any) -> int | None:
     return None
 
 
-def _authoritative_job_id(job: dict[str, Any], pipeline_id: str | None) -> int | None:
-    """The job's ID, only if it belongs to the pipeline the results comment reports on: a job record naming
-    another pipeline, or a job URL naming another job, is not used. get_pipeline_job_trace checks the job
-    against the MR's own pipelines on the GitLab side as well."""
+def _authoritative_job_id(job: dict[str, Any]) -> int | None:
+    """The job's ID, unless its URL names another job. Jobs of child pipelines (the OSCI bot's test jobs
+    run in one) are accepted here: get_pipeline_job_trace checks on the GitLab side that each job belongs
+    to the OSCI pipeline tree of the MR."""
     job_id = _job_id(job.get("id"))
     if job_id is None:
-        return None
-    job_pipeline = job.get("pipeline_id")
-    if pipeline_id and job_pipeline is not None and str(job_pipeline) != str(pipeline_id):
         return None
     url_match = re.search(r"/-/jobs/(\d+)", str(job.get("url") or ""))
     if url_match and int(url_match.group(1)) != job_id:
         return None
     return job_id
+
+
+def _failed_suites(path: Path) -> list[JunitSuite]:
+    """The failed and errored testcases of a results file on disk, streamed (their messages are not kept)."""
+    parser = JunitStreamParser(statuses=frozenset({"failed", "error"}), max_message_chars=0)
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(64 * 1024), b""):
+            parser.feed(chunk)
+    return parser.close()
+
+
+def _merge_log_entries(first: list[LogEntry], second: list[LogEntry]) -> list[LogEntry]:
+    """Both lists in order, without repeating a (testcase, URL) pair."""
+    seen: set[tuple[str, str]] = set()
+    merged: list[LogEntry] = []
+    for test, name, url in [*first, *second]:
+        if (test, url) not in seen:
+            seen.add((test, url))
+            merged.append((test, name, url))
+    return merged
 
 
 async def _fetch_gating_job_test_files(
@@ -667,6 +706,7 @@ async def _fetch_gating_job_test_files(
     job_id: int | None,
     run_files: RunFileRegistry,
     results_cache: ResultsFileCache,
+    root_pipeline_id: str | None = None,
 ) -> dict[str, Any]:
     """Find one gating test job's Testing Farm run, then get its results file (through the run's results
     cache) and download the logs of every failed or errored testcase into <run dir>/job-<id>/. Every file
@@ -684,12 +724,10 @@ async def _fetch_gating_job_test_files(
 
     # The privileged tool checks the job belongs to the MR's pipelines and returns only the Testing Farm
     # request it printed, never the raw trace.
-    extracted = await run_tool(
-        "get_pipeline_job_trace",
-        available_tools=mr_tools,
-        merge_request_url=mr_url,
-        job_id=str(job_id),
-    )
+    trace_args: dict[str, Any] = {"merge_request_url": mr_url, "job_id": str(job_id)}
+    if root_pipeline_id is not None:
+        trace_args["root_pipeline_id"] = str(root_pipeline_id)
+    extracted = await run_tool("get_pipeline_job_trace", available_tools=mr_tools, **trace_args)
     if isinstance(extracted, str):
         extracted = json.loads(extracted)
     artifacts_url = _artifact_url((extracted or {}).get("artifacts_url"))
@@ -719,12 +757,28 @@ async def _fetch_gating_job_test_files(
     result["result_summary"] = _count_label(totals)
     result["results_file_id"] = run_files.register(results_path)
 
+    # results-junit.xml can name a failed testcase without the links that explain it (rpminspect's report is
+    # linked only from results.xml), so the full file is read too when a failure has no link in the first one.
+    log_entries = _failed_log_entries_of(suites)
+    if any(
+        not case.logs for suite in suites for case in suite.testcases if case.status in ("failed", "error")
+    ):
+        full_path = await results_cache.results_xml_for(session, artifacts_url)
+        if full_path is not None and full_path != results_path:
+            try:
+                log_entries = _merge_log_entries(
+                    log_entries, _failed_log_entries_of(_failed_suites(full_path))
+                )
+            except ParseError as e:
+                logger.warning("Could not parse the full results file of job %s: %s", job_id, e)
+
+    log_entries = [entry for entry in log_entries if _is_test_artifacts_url(entry[2])]
+    log_entries.sort(key=lambda entry: _log_priority(entry[1]))  # stable: file order within each priority
     job_dir = _inside(run_files.root / f"{_JOB_DIR_PREFIX}{job_id}", run_files.root)
-    log_pairs = [pair for pair in _failed_log_urls_of(suites) if _is_test_artifacts_url(pair[1])]
     result["logs"] = await _download_test_logs(
-        session, log_pairs[:TEST_LOG_MAX_PER_JOB], job_dir / "logs", run_files
+        session, log_entries[:TEST_LOG_MAX_PER_JOB], job_dir / "logs", run_files
     )
-    result["logs_skipped"] = max(0, len(log_pairs) - TEST_LOG_MAX_PER_JOB)
+    result["logs_skipped"] = max(0, len(log_entries) - TEST_LOG_MAX_PER_JOB)
     if result["logs_skipped"]:
         logger.warning("Skipped %d failed-test logs for job %s (per-job cap)", result["logs_skipped"], job_id)
     return result
@@ -1099,12 +1153,30 @@ async def _render_comments(
     # One verification comment per issue with an identified test
     component = _component_from_mr_url(state.mr_url)
     coverage_blocks: dict[str, str] = {}
+    # Gating: each job's own result, for the Plan / job column and the list of jobs without an outcome
+    gating_jobs: dict[str, dict[str, Any]] | None = None
+    if source == "gating":
+        gating_jobs = {
+            name: {
+                "status": job.get("status"),
+                "artifacts_url": job.get("artifacts_url"),
+                "result_summary": job.get("result_summary"),
+                "results_available": job.get("results_file_id") is not None,
+            }
+            for name, job in (parsed.get("test_jobs") or {}).items()
+        }
     for issue in issues:
         ctx = contexts[issue.jira_key]
         if issue.coverage == "tested":
             status_key = f"cve_{ctx.cve_id or issue.jira_key}_status"
-            archs = list(issue.fixed_results)
-            fixed_map = _status_map(issue.fixed_results, status_key)
+            # Gating: a job whose testcase did not run has no row; anewa keeps its own table as before
+            outcomes = (
+                {arch: o for arch, o in issue.fixed_results.items() if o != "not_run"}
+                if source == "gating"
+                else issue.fixed_results
+            )
+            archs = list(outcomes)
+            fixed_map = _status_map(outcomes, status_key)
             unfixed_map = _status_map(issue.unfixed_results, status_key) if issue.unfixed_results else None
             if unfixed_map is not None:
                 unfixed_map = {arch: unfixed_map.get(arch, {}) for arch in archs}
@@ -1123,6 +1195,7 @@ async def _render_comments(
                         nvr=parsed.get("nvr"),
                         journal_urls=issue.journal_urls or None,
                         unfixed_results_by_arch=unfixed_map,
+                        test_jobs=gating_jobs,
                     ),
                 )
             )
@@ -1134,6 +1207,7 @@ async def _render_comments(
                 architectures=archs,
                 results_by_arch=fixed_map,
                 unfixed_results_by_arch=unfixed_map,
+                test_jobs=gating_jobs,
             )
         elif issue.coverage == "untested":
             coverage_blocks[issue.jira_key] = await _format(
@@ -1188,10 +1262,13 @@ def _gating_not_ready_reason(parsed: dict[str, Any]) -> str | None:
     """Why a gating results comment can not be analyzed yet, or None when its jobs have all finished."""
     if not parsed.get("found"):
         return "No OSCI bot results comment was found on this MR."
+    # Only the result stages gate the analysis: the bot's own summary job (report_results) keeps running
+    # until after it has written this comment, so counting it would make the MR wait forever.
     unfinished = sorted(
         name
         for name, job in (parsed.get("jobs") or {}).items()
-        if str(job.get("status") or "").strip().lower() in _UNFINISHED_JOB_STATUSES
+        if job.get("stage") in OSCI_RESULT_STAGES
+        and str(job.get("status") or "").strip().lower() in _UNFINISHED_JOB_STATUSES
     )
     if unfinished:
         return f"The gating pipeline is still running ({', '.join(unfinished)} not finished)."
@@ -1429,18 +1506,21 @@ async def run_mr_testing_analyst(
                 timeout=RESULTS_FILE_TIMEOUT, headers={"User-Agent": YMIR_USER_AGENT}
             ) as session:
                 for job_name, job in sorted(state.parsed_results.get("test_jobs", {}).items()):
-                    job_id = _authoritative_job_id(job, state.osci_pipeline_id)
+                    job_id = _authoritative_job_id(job)
                     if job_id is None and job.get("id") is not None:
                         logger.warning(
-                            "Not fetching job %r of %s: its id is not a job of pipeline %s",
-                            job_name,
-                            state.mr_url,
-                            state.osci_pipeline_id,
+                            "Not fetching job %r of %s: its id is not valid", job_name, state.mr_url
                         )
                     try:
                         job.update(
                             await _fetch_gating_job_test_files(
-                                session, mr_tools, state.mr_url, job_id, run_files, results_cache
+                                session,
+                                mr_tools,
+                                state.mr_url,
+                                job_id,
+                                run_files,
+                                results_cache,
+                                root_pipeline_id=state.osci_pipeline_id,
                             )
                         )
                     except Exception as e:

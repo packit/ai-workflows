@@ -24,8 +24,13 @@ class JunitTestcase:
     name: str
     status: str
     message: str
-    log_urls: list[str] = field(default_factory=list)
+    # (log name, log URL) for every <log> of the testcase, e.g. ("data/result.json", "https://...")
+    logs: list[tuple[str, str]] = field(default_factory=list)
     classname: str = ""
+
+    @property
+    def log_urls(self) -> list[str]:
+        return [href for _, href in self.logs]
 
 
 @dataclass
@@ -90,13 +95,17 @@ class JunitStreamParser:
                     if index >= self._offset and (self._limit is None or index < self._offset + self._limit):
                         if self._max_message_chars is not None:
                             message = message[: self._max_message_chars]
-                        log_urls = [href for log in element.iter("log") if (href := log.get("href"))]
+                        logs = [
+                            (log.get("name") or "", href)
+                            for log in element.iter("log")
+                            if (href := log.get("href"))
+                        ]
                         self._current.testcases.append(
                             JunitTestcase(
                                 element.get("name") or "unknown",
                                 status,
                                 message,
-                                log_urls,
+                                logs,
                                 element.get("classname") or "",
                             )
                         )

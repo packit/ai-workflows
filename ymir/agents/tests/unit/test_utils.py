@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+from litellm.types.utils import ModelResponse
 
 from ymir.agents import utils
 
@@ -78,10 +79,6 @@ def test_vertex_anthropic_request_retains_cache_injection_points(
 
 
 def test_empty_reply_logger_reports_reply_parts_without_text(caplog):
-    from litellm.types.utils import ModelResponse
-
-    from ymir.agents import utils
-
     empty = ModelResponse(
         model="claude-sonnet-5-5",
         choices=[

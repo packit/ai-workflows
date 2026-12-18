@@ -2966,3 +2966,81 @@ async def test_clone_repository_retries_http_error(mock_git_repo_basepath, caplo
         )
 
     assert caplog.text.count("retrying") == gitlab_module.GIT_SUBPROCESS_MAX_RETRIES - 1
+
+
+def _pipeline_tree_mr_mock(job_trace: bytes):
+    """MR whose root pipeline 1 (project 100) triggers child pipeline 2 in the same project through a bridge,
+    and pipeline 3 in another project (200). Job 40 is in pipeline 2, job 50 in pipeline 3."""
+    trace_job = flexmock().should_receive("trace").and_return(job_trace).mock()
+    jobs_manager = flexmock()
+    jobs_manager.should_receive("get").with_args("40").and_return(trace_job)
+    jobs_manager.should_receive("get").with_args("50").never()
+
+    def pipeline(job_ids, bridges):
+        return flexmock(
+            jobs=flexmock(list=lambda **kw: [flexmock(id=int(j)) for j in job_ids]),
+            bridges=flexmock(list=lambda **kw: bridges),
+        )
+
+    pipelines = {
+        1: pipeline([10], [flexmock(downstream_pipeline={"id": 2, "project_id": 100})]),
+        2: pipeline([40], [flexmock(downstream_pipeline={"id": 3, "project_id": 200})]),
+        3: pipeline([50], []),
+    }
+    repo = flexmock(
+        id=100,
+        jobs=jobs_manager,
+        pipelines=flexmock(get=lambda pid: pipelines[int(pid)]),
+    )
+    raw_pr = flexmock(pipelines=flexmock(list=lambda **kw: [flexmock(id=1)]))
+    return flexmock(_raw_pr=raw_pr, target_project=flexmock(gitlab_repo=repo))
+
+
+async def _run_trace(mr, job_id: str, root_pipeline_id: str | None):
+    flexmock(GitlabService).should_receive("get_project_from_url").and_return(
+        flexmock().should_receive("get_pr").and_return(mr).mock()
+    )
+    return (
+        await GetPipelineJobTraceTool().run(
+            input={
+                "merge_request_url": "https://gitlab.com/a/b/-/merge_requests/1",
+                "job_id": job_id,
+                "root_pipeline_id": root_pipeline_id,
+            }
+        )
+    ).result
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace_accepts_a_job_of_a_child_pipeline_of_the_same_project():
+    """The OSCI test jobs run in a child pipeline of the MR's root pipeline; reached through its bridge."""
+    mr = _pipeline_tree_mr_mock(
+        b"Testing Farm Result: https://artifacts.osci.redhat.com/testing-farm/abc-123\n"
+    )
+
+    result = await _run_trace(mr, "40", "1")
+
+    assert result == {
+        "request_id": "abc-123",
+        "artifacts_url": "https://artifacts.osci.redhat.com/testing-farm/abc-123",
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace_does_not_follow_a_bridge_into_another_project():
+    mr = _pipeline_tree_mr_mock(
+        b"Testing Farm Result: https://artifacts.osci.redhat.com/testing-farm/abc-123\n"
+    )
+
+    with pytest.raises(Exception, match="not part of"):
+        await _run_trace(mr, "50", "1")
+
+
+@pytest.mark.asyncio
+async def test_get_pipeline_job_trace_rejects_a_root_that_is_not_an_mr_pipeline():
+    mr = _pipeline_tree_mr_mock(
+        b"Testing Farm Result: https://artifacts.osci.redhat.com/testing-farm/abc-123\n"
+    )
+
+    with pytest.raises(Exception, match="not part of"):
+        await _run_trace(mr, "40", "999")

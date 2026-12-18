@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import asynccontextmanager
 
@@ -170,8 +171,6 @@ async def test_search_tool_names_an_unexpected_failure_instead_of_a_generic_tool
 @pytest.mark.asyncio
 async def test_concurrent_requests_for_one_file_download_it_once(tmp_path):
     """A search and a fetch of the same plan can run in parallel; they must share one download."""
-    import asyncio
-
     calls = []
 
     class _Slow:
@@ -300,8 +299,6 @@ async def test_cache_total_budget_counts_files_already_cached(tmp_path):
 
 @pytest.mark.asyncio
 async def test_cache_removes_partial_download_when_cancelled(tmp_path):
-    import asyncio
-
     class _Hanging:
         async def iter_chunked(self, n):
             yield b"<testsuites>"

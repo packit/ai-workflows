@@ -15,9 +15,11 @@ from ymir.agents.mr_testing_analyst_agent import (
     IssueAnalysis,
     MrTestingAnalystResult,
     _extract_linked_issues,
+    _local_mr_tools,
     run_mr_testing_analyst,
 )
 from ymir.common.models import ErrorListEntry, Task
+from ymir.common.utils import run_tool
 from ymir.tools.unprivileged.testing_farm_results import ResultsFileCache
 
 _EMPTY_PARSE_MR_TEST_RESULTS = {
@@ -1207,9 +1209,9 @@ _JUNIT_RESULTS = f"""<?xml version="1.0" encoding="UTF-8"?>
 
 def test_failed_test_log_urls_collects_only_failed_and_errored_testcases():
     assert m._failed_test_log_urls(_JUNIT_RESULTS) == [
-        ("/tests/fail", f"{_TF_ARTIFACTS}/fail/testout.log"),
-        ("/tests/error", f"{_TF_ARTIFACTS}/error/journal.txt"),
-        ("/tests/error", "https://evil.example.com/steal"),
+        ("/tests/fail", "testout.log", f"{_TF_ARTIFACTS}/fail/testout.log"),
+        ("/tests/error", "journal.txt", f"{_TF_ARTIFACTS}/error/journal.txt"),
+        ("/tests/error", "evil", "https://evil.example.com/steal"),
     ]
 
 
@@ -1332,7 +1334,8 @@ async def test_fetch_gating_job_test_files_does_not_download_without_artifacts_u
         ({"id": 5, "url": "https://gitlab.com/x/y/-/jobs/5", "pipeline_id": 123}, 5),
         ({"id": "5"}, 5),
         # A job record naming another pipeline, or a URL naming another job, is not used
-        ({"id": 5, "pipeline_id": 999}, None),
+        # A job of a child pipeline is accepted; the GitLab side checks the pipeline tree
+        ({"id": 5, "pipeline_id": 999}, 5),
         ({"id": 5, "url": "https://gitlab.com/x/y/-/jobs/6"}, None),
         ({"id": ".."}, None),
         ({"id": None}, None),
@@ -1341,7 +1344,7 @@ async def test_fetch_gating_job_test_files_does_not_download_without_artifacts_u
     ],
 )
 def test_authoritative_job_id(job, expected):
-    assert m._authoritative_job_id(job, "123") == expected
+    assert m._authoritative_job_id(job) == expected
 
 
 @pytest.mark.asyncio
@@ -1384,7 +1387,7 @@ async def test_gating_run_fetches_test_logs_and_removes_local_copies(monkeypatch
         **_DEFAULT_PARSE_OSCI,
         "test_jobs": {
             "osci.tier0": {"id": 1, "status": "success", "stage": "test"},
-            # Not a job of the analyzed pipeline: its trace is never requested
+            # A job of a child pipeline: its own pipeline_id differs, the root pipeline is what is checked
             "osci.tier1": {"id": 2, "status": "success", "stage": "test", "pipeline_id": 999},
         },
     }
@@ -1396,7 +1399,9 @@ async def test_gating_run_fetches_test_logs_and_removes_local_copies(monkeypatch
         gating=True,
     )
 
-    assert [kwargs["job_id"] for name, kwargs in calls if name == "get_pipeline_job_trace"] == ["1"]
+    traced = [kwargs for name, kwargs in calls if name == "get_pipeline_job_trace"]
+    assert [kwargs["job_id"] for kwargs in traced] == ["1", "2"]
+    assert all(kwargs["root_pipeline_id"] == "123" for kwargs in traced)
     assert len(created) == 1
     assert not Path(created[0]).exists()
 
@@ -1600,9 +1605,6 @@ async def test_a_comment_already_on_the_mr_is_not_posted_again(monkeypatch):
 @pytest.mark.asyncio
 async def test_in_process_parsing_tool_result_is_plain_data_like_over_mcp():
     """The agent reads parse results as a dict; in-process tools must give plain data, not a model."""
-    from ymir.agents.mr_testing_analyst_agent import _local_mr_tools
-    from ymir.common.utils import run_tool
-
     parsed = await run_tool("parse_mr_test_results", available_tools=_local_mr_tools(), comments=[])
 
     assert isinstance(parsed, dict)
@@ -1627,3 +1629,121 @@ def test_analyst_gets_no_formatter_and_only_run_scoped_readers_in_gating_mode(tm
     names = {getattr(t, "name", None) for t in captured["tools"]}
     assert {"view_run_file", "search_run_file", "get_merge_request_discussions"} <= names
     assert not names & {"view", "search_text", "format_mr_testing_comment", "add_merge_request_comment"}
+
+
+def test_gating_readiness_ignores_the_running_summary_job_but_not_a_running_test_job():
+    summary_only = {
+        "found": True,
+        "all_passed": True,
+        "jobs": {
+            "osci.tier0": {"status": "success", "stage": "test"},
+            "report_results": {"status": "running", "stage": "summary"},
+        },
+    }
+    assert m._gating_not_ready_reason(summary_only) is None
+
+    plan_still_running = {
+        "found": True,
+        "all_passed": None,
+        "jobs": {"/plans/tier1-public": {"status": "running", "stage": "test"}},
+    }
+    assert "still running" in m._gating_not_ready_reason(plan_still_running)
+
+
+# results-junit.xml names the failed testcase but has no links; results.xml (the full file) has the links
+_JUNIT_WITHOUT_LINKS = """<testsuites><testsuite name="/rpminspect">
+  <testcase name="/rpminspect/rpminspect" classname="tests"><failure message="failed."/></testcase>
+</testsuite></testsuites>"""
+_FULL_RESULTS_WITH_LINKS = f"""<testsuites><testsuite name="/rpminspect">
+  <testcase name="/rpminspect/rpminspect" classname="tests">
+    <failure message="failed."/>
+    <logs>
+      <log name="testout.log" href="{_TF_ARTIFACTS}/rp/testout.log"/>
+      <log name="log_dir" href="{_TF_ARTIFACTS}/rp/log_dir"/>
+      <log name="data/result.json" href="{_TF_ARTIFACTS}/rp/result.json"/>
+    </logs>
+  </testcase>
+</testsuite></testsuites>"""
+
+
+@pytest.mark.asyncio
+async def test_failed_testcase_without_links_takes_them_from_results_xml_in_priority_order(
+    monkeypatch, tmp_path
+):
+    bodies = {
+        f"{_TF_ARTIFACTS}/rp/testout.log": b"TEXT",
+        f"{_TF_ARTIFACTS}/rp/result.json": b"FINDINGS",
+        f"{_TF_ARTIFACTS}/rp/log_dir": b"DIR",
+    }
+
+    async def _fake_download(session, url, max_bytes=None):
+        return bodies.get(url)
+
+    async def _fake_run_tool(name, available_tools=None, **kwargs):
+        return {"request_id": "abc", "artifacts_url": _TF_ARTIFACTS}
+
+    monkeypatch.setattr(m, "_download_bytes", _fake_download)
+    monkeypatch.setattr(m, "run_tool", _fake_run_tool)
+    run_files = m.RunFileRegistry(tmp_path)
+    junit = tmp_path / "junit.xml"
+    junit.write_text(_JUNIT_WITHOUT_LINKS, encoding="utf-8")
+    full = tmp_path / "full.xml"
+    full.write_text(_FULL_RESULTS_WITH_LINKS, encoding="utf-8")
+    cache = flexmock(
+        file_for=lambda session, url: _async_value(junit),
+        results_xml_for=lambda session, url: _async_value(full),
+    )
+
+    result = await m._fetch_gating_job_test_files(None, [], _MR_URL, 123, run_files, cache)
+
+    # Structured report first (the finding), then the text log, then the directory
+    assert [entry["name"] for entry in result["logs"]] == ["data/result.json", "testout.log", "log_dir"]
+    assert run_files.read_text(result["logs"][0]["file_id"]) == "FINDINGS"
+    assert all(entry["test"] == "/rpminspect/rpminspect" for entry in result["logs"])
+
+
+@pytest.mark.asyncio
+async def test_failed_testcase_without_links_keeps_results_junit_when_results_xml_is_missing(
+    monkeypatch, tmp_path
+):
+    async def _fake_run_tool(name, available_tools=None, **kwargs):
+        return {"request_id": "abc", "artifacts_url": _TF_ARTIFACTS}
+
+    monkeypatch.setattr(m, "run_tool", _fake_run_tool)
+    run_files = m.RunFileRegistry(tmp_path)
+    junit = tmp_path / "junit.xml"
+    junit.write_text(_JUNIT_WITHOUT_LINKS, encoding="utf-8")
+    cache = flexmock(
+        file_for=lambda session, url: _async_value(junit),
+        results_xml_for=lambda session, url: _async_value(None),
+    )
+
+    result = await m._fetch_gating_job_test_files(None, [], _MR_URL, 123, run_files, cache)
+
+    assert result["result_summary"] == "1 fail"
+    assert result["logs"] == []
+    assert result["logs_skipped"] == 0
+
+
+def test_log_priority_puts_structured_reports_first_and_html_and_directories_last():
+    names = ["log_dir", "viewer.html", "results.yaml", "testout.log", "data/result.json", "freshclam"]
+
+    # Within one priority the file's own order is kept
+    assert sorted(names, key=m._log_priority) == [
+        "results.yaml",
+        "data/result.json",
+        "testout.log",
+        "freshclam",
+        "log_dir",
+        "viewer.html",
+    ]
+
+
+def test_merge_log_entries_keeps_one_entry_per_testcase_and_url():
+    first = [("/t", "a.log", "https://x/a")]
+    second = [("/t", "a", "https://x/a"), ("/t", "b.json", "https://x/b")]
+
+    assert m._merge_log_entries(first, second) == [
+        ("/t", "a.log", "https://x/a"),
+        ("/t", "b.json", "https://x/b"),
+    ]

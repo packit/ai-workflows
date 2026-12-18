@@ -121,7 +121,16 @@ class ResultsFileCache:
 
         A candidate that is not well-formed results XML, or is over a byte limit, is discarded and the
         next candidate is tried."""
-        for url in results_urls(artifact_url) or []:
+        return await self._first_usable(session, results_urls(artifact_url) or [])
+
+    async def results_xml_for(self, session: aiohttp.ClientSession, artifact_url: str) -> Path | None:
+        """Path of the full results.xml, which holds the artifact links. Unlike file_for, this never falls
+        back to results-junit.xml, which omits those links."""
+        candidates = [url for url in results_urls(artifact_url) or [] if url.endswith("/results.xml")]
+        return await self._first_usable(session, candidates)
+
+    async def _first_usable(self, session: aiohttp.ClientSession, urls: list[str]) -> Path | None:
+        for url in urls:
             path = self._directory / f"{hashlib.sha256(url.encode()).hexdigest()[:24]}.xml"
             # The agent can run a search and a fetch of the same plan at once. The lock makes the second
             # caller wait for the first download, instead of writing the same partial file at the same time.

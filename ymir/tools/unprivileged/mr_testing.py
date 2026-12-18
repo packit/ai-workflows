@@ -766,6 +766,10 @@ _OSCI_JOB_LI_RE = re.compile(
 )
 
 
+# Stages whose jobs make up the OSCI bot's gating result. Its summary job (report_results) is not one.
+OSCI_RESULT_STAGES = frozenset({"check", "build", "test"})
+
+
 def _job_status_is_pass(status: str | None) -> bool:
     return status == "✅" or (status or "").strip().lower() == "success"
 
@@ -876,13 +880,19 @@ def parse_osci_results_comment(comments: list[dict[str, Any]]) -> dict[str, Any]
     if not jobs:
         jobs = _parse_osci_job_sections(body)
 
-    test_jobs = {name: info for name, info in jobs.items() if info.get("stage") == "test" and "." in name}
+    # Testing Farm's tmt plans are named "/plans/<name>" in some pipelines and dot-namespaced ("osci.tier0")
+    # in others; both are test jobs. Scaffolding in the same stage (generate_test_jobs) has neither name.
+    test_jobs = {
+        name: info
+        for name, info in jobs.items()
+        if info.get("stage") == "test" and ("." in name or name.startswith("/plans/"))
+    }
 
     # allow_failure jobs stay in `jobs` (their failures are still reported) but do not gate the MR.
     relevant_jobs = {
         name: info
         for name, info in jobs.items()
-        if info.get("stage") in ("check", "build", "test") and not info.get("allow_failure")
+        if info.get("stage") in OSCI_RESULT_STAGES and not info.get("allow_failure")
     }
     all_passed = (
         all(_job_status_is_pass(info.get("status")) for info in relevant_jobs.values())
@@ -1389,6 +1399,32 @@ def _group_archs_by_verdict(verdicts: dict[str, str]) -> dict[str, list[str]]:
     return grouped
 
 
+def _gating_job_result_label(job: dict[str, Any] | None, target: str) -> str:
+    """A gating job's own result: its GitLab status and testcase counts, e.g. ``success (6 pass)``."""
+    if not job:
+        return "—"
+    status = _convert_emoji_markup(job.get("status") or "❓ unknown", target)
+    summary = job.get("result_summary")
+    return f"{status} ({summary})" if summary else status
+
+
+def _gating_other_jobs_note(test_jobs: dict[str, dict[str, Any]], recorded: set[str]) -> str:
+    """Gating jobs with no recorded outcome for this testcase, each with the reason (empty if none)."""
+    lines = []
+    for name in sorted(test_jobs):
+        if name in recorded:
+            continue
+        job = test_jobs[name]
+        if not job.get("results_available", True):
+            reason = "Results unavailable"
+        elif not job.get("result_summary"):
+            reason = "No testcase results"
+        else:
+            reason = "Not recorded"
+        lines.append(f"- `{name}`: {reason}")
+    return "\n**Other gating jobs:**\n" + "\n".join(lines) + "\n" if lines else ""
+
+
 def _format_cve_verification_markdown(
     cve_id: str | None,
     jira_key: str,
@@ -1401,6 +1437,7 @@ def _format_cve_verification_markdown(
     journal_urls: dict[str, str] | None = None,
     unfixed_results_by_arch: dict[str, dict[str, Any]] | None = None,
     target: str = "gitlab",
+    test_jobs: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Format the Test Verification comment in markdown, for a GitLab MR
     by default (pass target="jira" for Jira-safe plain unicode emoji).
@@ -1460,6 +1497,43 @@ def _format_cve_verification_markdown(
                 f"{warn} **The fix for {subject} could not be fully verified on all architectures** "
                 "-- see Fix Verification above."
             )
+    elif test_jobs is not None:
+        # Gating: one row per job with a recorded outcome for this testcase (the agent passes only those in
+        # architectures). The other jobs are listed below the table, each with the reason there is no outcome.
+        headers = ["Plan / job", "Plan / job result", "Test Result", "Test Path"]
+        rows = []
+        recorded = set(architectures)
+        for arch in architectures:
+            status = results_by_arch.get(arch, {}).get(f"cve_{subject}_status", "UNKNOWN")
+            if not _cve_status_is_pass(status):
+                all_passed = False
+            job_label = _gating_job_result_label(test_jobs.get(arch), target)
+            rows.append([arch, job_label, _convert_emoji_markup(status, target), f"`{test_path}`"])
+        results_table = (
+            _format_markdown_table(headers, rows)
+            if rows
+            else "No gating job has a recorded result for this testcase."
+        )
+        fix_verification_section = _gating_other_jobs_note(test_jobs, recorded)
+        if not rows:
+            gating_status = f"{warn} not verified"
+            closing_note = (
+                f"{warn} **No gating job has a recorded result for {subject}**, so it was not verified."
+            )
+        elif all_passed:
+            gating_status = "passed where it ran"
+            closing_note = "The testcase passed on every gating job where it ran."
+        else:
+            gating_status = f"{_render_emoji('❌', target)} failed"
+            failing = [
+                a
+                for a in architectures
+                if not _cve_status_is_pass(results_by_arch.get(a, {}).get(f"cve_{subject}_status", "UNKNOWN"))
+            ]
+            closing_note = (
+                f"{warn} **The testcase failed where it ran: {', '.join(failing)}** -- see the table "
+                "above and the job logs."
+            )
     else:
         headers = ["Architecture", "Test Result", "Test Path"]
         rows = []
@@ -1499,17 +1573,22 @@ def _format_cve_verification_markdown(
 
     journal_section = "\n".join(journal_lines) if journal_lines else ""
 
-    if all_passed:
+    if test_jobs is not None:
+        test_status = gating_status
+    elif all_passed:
         test_status = f"{check} passed"
     elif unfixed_results_by_arch is not None and "not fixed" not in verdicts.values():
         test_status = f"{warn} not verified"
     else:
         test_status = f"{_render_emoji('❌', target)} failed"
-    phases_line = (
-        "- All test phases (Setup, Test, Cleanup) passed successfully"
-        if all_passed
-        else "- Not all test phases passed on every architecture -- see the table above"
-    )
+    if test_jobs is not None:
+        phases_line = ""
+    else:
+        phases_line = (
+            "- All test phases (Setup, Test, Cleanup) passed successfully"
+            if all_passed
+            else "- Not all test phases passed on every architecture -- see the table above"
+        )
 
     template = _TEMPLATES["cve_verification_markdown"]
     return template.format(
@@ -1517,7 +1596,7 @@ def _format_cve_verification_markdown(
         subject_phrase=subject_phrase,
         jira_key=jira_key,
         component=component,
-        nvr=nvr or "",
+        nvr=nvr or component,
         results_table=results_table,
         fix_verification_section=fix_verification_section,
         journal_links=journal_section,
@@ -1615,6 +1694,7 @@ def _format_jira_issue_coverage(
     unfixed_results_by_arch: dict[str, dict[str, Any]] | None = None,
     reason: str = "",
     jira_key: str | None = None,
+    test_jobs: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Build the per-issue test coverage block used inside the single Jira
     summary comment. Statuses are keyed like the verification comment: by the CVE id,
@@ -1645,6 +1725,25 @@ def _format_jira_issue_coverage(
         return _TEMPLATES["jira_issue_coverage_found_unfixed_fixed"].format(
             results_table=results_table, verdict_lines=verdict_lines
         )
+
+    if test_jobs is not None:
+        # Gating: only the jobs with a recorded outcome for this testcase get a row; the rest are listed below
+        headers = ["Plan / job", "Plan / job result", "Test Result"]
+        rows = [
+            [
+                arch,
+                _gating_job_result_label(test_jobs.get(arch), "jira"),
+                results_by_arch.get(arch, {}).get(status_key, "UNKNOWN"),
+            ]
+            for arch in architectures
+        ]
+        table = (
+            _format_jira_table(headers, rows)
+            if rows
+            else "No gating job has a recorded result for this testcase."
+        )
+        note = _gating_other_jobs_note(test_jobs, set(architectures))
+        return _TEMPLATES["jira_issue_coverage_found"].format(results_table=table + note)
 
     headers = ["Architecture", "Test Result"]
     rows = [[arch, results_by_arch.get(arch, {}).get(status_key, "UNKNOWN")] for arch in architectures]
@@ -1827,6 +1926,7 @@ class FormatMrTestingCommentTool(Tool[FormatMrTestingCommentInput, ToolRunOption
                 journal_urls=input.journal_urls,
                 unfixed_results_by_arch=input.unfixed_results_by_arch,
                 target=input.target,
+                test_jobs=input.test_jobs,
             )
 
         elif input.action == "untested_issues_markdown":
@@ -1849,6 +1949,7 @@ class FormatMrTestingCommentTool(Tool[FormatMrTestingCommentInput, ToolRunOption
                 unfixed_results_by_arch=input.unfixed_results_by_arch,
                 reason=input.reason,
                 jira_key=input.jira_key,
+                test_jobs=input.test_jobs,
             )
 
         elif input.action == "jira_summary_comment":

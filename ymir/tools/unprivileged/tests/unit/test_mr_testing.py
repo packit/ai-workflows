@@ -1,4 +1,7 @@
+import json
+
 import pytest
+from beeai_framework.tools import ToolError
 
 from ymir.tools.unprivileged.mr_testing import (
     ExtractTfRequestFromJobTraceTool,
@@ -521,8 +524,6 @@ async def test_format_test_failures_markdown_history():
 
 @pytest.mark.asyncio
 async def test_format_missing_required_field_raises():
-    from beeai_framework.tools import ToolError
-
     with pytest.raises(ToolError):
         await FormatMrTestingCommentTool().run(input={"action": "jira_summary_comment"})
 
@@ -940,8 +941,6 @@ async def test_verification_does_not_treat_an_unrecorded_unfixed_result_as_a_fai
 
 
 def test_cve_verdict_only_reads_recorded_results():
-    from ymir.tools.unprivileged.mr_testing import _cve_verdict
-
     assert _cve_verdict("❌ fail", "✅ pass") == "verified"
     assert _cve_verdict("✅ pass", "✅ pass") == "inconclusive"
     assert _cve_verdict("❓ unknown", "✅ pass") == "fixed only"
@@ -1144,3 +1143,128 @@ async def test_gitlab_and_jira_formatters_agree_on_unrun_fixed_test():
     for text in (gitlab.result, jira.result):
         assert "could not be verified" in text
         assert "still fails on the fixed build" not in text
+
+
+def _osci_body(jobs: dict) -> str:
+    return "<!--RESULTS_COMMENT-->\n<!--RESULTS_DATA\n" + json.dumps({"jobs": jobs}) + "\n-->"
+
+
+def test_osci_plan_jobs_without_a_dot_in_their_name_are_test_jobs():
+    """Testing Farm's tmt plans are named /plans/<name>; they are gating test jobs too."""
+    body = _osci_body(
+        {
+            "/plans/tier1-public": {"id": 1, "status": "failed", "stage": "test", "allow_failure": False},
+            "/plans/others-internal": {"id": 2, "status": "success", "stage": "test", "allow_failure": True},
+            "generate_test_jobs": {"id": 3, "status": "success", "stage": "test", "allow_failure": False},
+        }
+    )
+
+    result = parse_osci_results_comment([{"id": 1, "body": body}])
+
+    assert set(result["test_jobs"]) == {"/plans/tier1-public", "/plans/others-internal"}
+    assert result["all_passed"] is False
+
+
+def test_osci_running_summary_job_does_not_count_against_the_result():
+    body = _osci_body(
+        {
+            "osci.tier0": {"id": 1, "status": "success", "stage": "test", "allow_failure": False},
+            "report_results": {"id": 2, "status": "running", "stage": "summary", "allow_failure": True},
+        }
+    )
+
+    result = parse_osci_results_comment([{"id": 1, "body": body}])
+
+    assert result["all_passed"] is True
+
+
+def _gating_jobs_frr():
+    """The frr MR 43 case: six plans, one of which has the issue's testcase; the others have other testcases,
+    and one has no testcases at all."""
+    return {
+        "/plans/others-internal": {
+            "status": "success",
+            "result_summary": "1 pass",
+            "results_available": True,
+        },
+        "/plans/others-public": {"status": "failed", "result_summary": "1 fail", "results_available": True},
+        "/plans/tier1-internal": {
+            "status": "failed",
+            "result_summary": "1 fail, 2 pass",
+            "results_available": True,
+        },
+        "/plans/tier2-tier3-internal": {
+            "status": "success",
+            "result_summary": "6 pass",
+            "results_available": True,
+        },
+        "/plans/tier2-tier3-public": {"status": "success", "result_summary": None, "results_available": True},
+        "/plans/tier1-public": {"status": "failed", "result_summary": None, "results_available": False},
+    }
+
+
+@pytest.mark.asyncio
+async def test_gating_verification_shows_only_the_job_that_ran_the_testcase():
+    out = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "cve_verification_markdown",
+            "jira_key": "RHEL-174669",
+            "cve_id": "CVE-2026-37457",
+            "architectures": ["/plans/tier2-tier3-internal"],
+            "results_by_arch": {"/plans/tier2-tier3-internal": {"cve_CVE-2026-37457_status": "✅ pass"}},
+            "component": "frr",
+            "plan_name": "/plans/tier2-tier3-internal",
+            "test_path": "/Security/CVE-2026-37457",
+            "test_jobs": _gating_jobs_frr(),
+        }
+    )
+    comment = out.result
+
+    assert "| Plan / job | Plan / job result | Test Result | Test Path |" in comment
+    assert "success (6 pass)" in comment
+    assert "passed where it ran" in comment
+    assert "UNKNOWN" not in comment
+    assert "Package tested: `frr`" in comment
+    assert "`/plans/others-internal`: Not recorded" in comment
+    assert "`/plans/tier2-tier3-public`: No testcase results" in comment
+    assert "`/plans/tier1-public`: Results unavailable" in comment
+
+
+@pytest.mark.asyncio
+async def test_gating_verification_reports_a_failure_where_the_testcase_ran():
+    out = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "cve_verification_markdown",
+            "jira_key": "RHEL-1",
+            "cve_id": "CVE-2026-1",
+            "architectures": ["/plans/tier1-internal"],
+            "results_by_arch": {"/plans/tier1-internal": {"cve_CVE-2026-1_status": "❌ fail (failed)"}},
+            "component": "frr",
+            "plan_name": "/plans/tier1-internal",
+            "test_path": "/Security/CVE-2026-1",
+            "test_jobs": _gating_jobs_frr(),
+        }
+    )
+
+    assert "was executed and **❌ failed**" in out.result or "was executed and **:x: failed**" in out.result
+    assert "failed where it ran" in out.result
+
+
+@pytest.mark.asyncio
+async def test_gating_verification_is_not_verified_when_no_job_recorded_the_testcase():
+    out = await FormatMrTestingCommentTool().run(
+        input={
+            "action": "cve_verification_markdown",
+            "jira_key": "RHEL-1",
+            "cve_id": "CVE-2026-1",
+            "architectures": [],
+            "results_by_arch": {},
+            "component": "frr",
+            "plan_name": "/plans/tier1-internal",
+            "test_path": "/Security/CVE-2026-1",
+            "test_jobs": _gating_jobs_frr(),
+        }
+    )
+
+    assert "not verified" in out.result
+    assert "No gating job has a recorded result" in out.result

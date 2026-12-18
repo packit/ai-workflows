@@ -3,6 +3,7 @@ from urllib.parse import quote
 
 import pytest
 
+import ymir.common.gitlab_api as gitlab_api
 from ymir.common.constants import ALLOWED_GITLAB_HOSTS
 from ymir.common.github_api import github_headers
 from ymir.common.gitlab_api import (
@@ -365,8 +366,6 @@ async def test_jira_requests_retry_rate_limits(method, monkeypatch):
 @pytest.mark.asyncio
 async def test_search_gitlab_project_mrs_sends_only_the_filters_that_are_set(monkeypatch):
     """A missing search string must not reach GitLab as null; label and draft filters must be sent."""
-    import ymir.common.gitlab_api as gitlab_api
-
     seen = {}
 
     async def fake_get(path, *, params=None, **kwargs):

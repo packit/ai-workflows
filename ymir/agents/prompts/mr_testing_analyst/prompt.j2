@@ -55,8 +55,10 @@ Python has already fetched the Testing Farm data for every job in `test_jobs` an
 these fields to each job's entry: `artifacts_url` (the job's Testing Farm artifacts, or
 null), `result_summary` (testcase counts such as "1 fail, 4 pass", or null),
 `results_file_id` (ID of the job's downloaded results file, or null), `logs` (list of
-`{test, file_id}`: the downloaded logs of each failed or errored testcase) and
-`logs_skipped` (how many failed-test logs were not downloaded).
+`{test, name, file_id}`: the downloaded logs of each failed or errored testcase; `name` is
+the log's label from Testing Farm, e.g. `data/result.json` for rpminspect's structured report)
+and `logs_skipped` (how many failed-test logs were not downloaded). The logs are listed in
+priority order: structured reports first, then text logs, directories and HTML pages last.
 
 Read those files with `view_run_file` (by `file_id`; paginate with `offset`/`limit`) and
 `search_run_file`. They accept only the file IDs listed in PARSED_RESULTS -- no paths, no
@@ -129,7 +131,8 @@ architectures it already knows from PARSED_RESULTS; any other key is ignored.
 
 If any test failed or errored, first gather history from earlier analyses (below), then
 analyze each failure ({% if gating %}using the downloaded `logs` of each failed test, by
-file ID{% else %}using `fetch_testing_farm_results` / `search_testing_farm_results` as
+file ID -- read structured reports (`.json`, `.yaml`) first and quote their findings, not
+only the console summary{% else %}using `fetch_testing_farm_results` / `search_testing_farm_results` as
 needed{% endif %}) and add one `failures` entry per failed test with `test_name`,
 `architectures` (list), `result` (`FAILED` or `ERROR`), `phase`, `what_happened`,
 `key_error` (a few verbatim lines), `likely_cause`, `assessment`, and optional `history`

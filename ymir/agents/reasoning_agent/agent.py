@@ -65,6 +65,7 @@ class ReasoningAgent(BaseAgent[ReasoningAgentOutput]):
         save_intermediate_steps: bool = True,
         enable_context_management: bool = False,
         context_protected_tool_names: Sequence[str] = (),
+        elided_tool_names: Sequence[str] = (),
         templates: dict[ReasoningAgentTemplatesKeys, PromptTemplate[Any] | ReasoningAgentTemplateFactory]
         | ReasoningAgentTemplates
         | None = None,
@@ -79,6 +80,7 @@ class ReasoningAgent(BaseAgent[ReasoningAgentOutput]):
         self._final_answer_as_tool = final_answer_as_tool
         self._enable_context_management = enable_context_management
         self._context_protected_tool_names = tuple(context_protected_tool_names)
+        self._elided_tool_names = tuple(elided_tool_names)
         self._unconstrained = unconstrained
         self._requirements = [] if unconstrained else list(requirements or [])
         template_defaults: dict[str, Any] = {
@@ -116,6 +118,7 @@ class ReasoningAgent(BaseAgent[ReasoningAgentOutput]):
             unconstrained=self._unconstrained,
             enable_context_management=self._enable_context_management,
             context_protected_tool_names=self._context_protected_tool_names,
+            elided_tool_names=self._elided_tool_names,
             validate_output=kwargs.get("validate_output"),
         )
         new_messages = self._process_input(
@@ -219,6 +222,7 @@ class ReasoningAgent(BaseAgent[ReasoningAgentOutput]):
             final_answer_as_tool=self._final_answer_as_tool,
             enable_context_management=self._enable_context_management,
             context_protected_tool_names=self._context_protected_tool_names,
+            elided_tool_names=self._elided_tool_names,
             name=self._meta.name,
             description=self._meta.description,
             middlewares=self.middlewares.copy(),

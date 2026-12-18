@@ -13,10 +13,15 @@ from ymir.tools.unprivileged.text import (
     InsertAfterSubstringToolInput,
     InsertTool,
     InsertToolInput,
+    RunFileRegistry,
+    SearchRunFileTool,
+    SearchRunFileToolInput,
     SearchTextTool,
     SearchTextToolInput,
     StrReplaceTool,
     StrReplaceToolInput,
+    ViewRunFileTool,
+    ViewRunFileToolInput,
     ViewTool,
     ViewToolInput,
 )
@@ -263,3 +268,75 @@ async def test_search_text(tmp_path, pattern, expected_output):
         assert result == expected_output
     else:
         assert e.value.message.endswith("No matches found")
+
+
+def _run_dir(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    log = run_dir / "job-1" / "log-000.txt"
+    log.parent.mkdir()
+    log.write_text("first\nsecond ERROR here\nthird\n")
+    return run_dir, log
+
+
+@pytest.mark.asyncio
+async def test_run_file_readers_read_registered_files_by_id(tmp_path):
+    run_dir, log = _run_dir(tmp_path)
+    registry = RunFileRegistry(run_dir)
+    file_id = registry.register(log)
+
+    view = await ViewRunFileTool(registry=registry).run(
+        input=ViewRunFileToolInput(file_id=file_id, offset=1, limit=1)
+    )
+    search = await SearchRunFileTool(registry=registry).run(
+        input=SearchRunFileToolInput(file_id=file_id, pattern="ERROR")
+    )
+
+    assert view.result == "second ERROR here\n"
+    assert search.result == "2:second ERROR here\n"
+
+
+@pytest.mark.asyncio
+async def test_run_file_readers_refuse_anything_not_registered(tmp_path):
+    """Files outside the run, or not registered by it, can neither be read nor searched, whatever ID or
+    path the model passes."""
+    run_dir, log = _run_dir(tmp_path)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOKEN=hunter2\n")
+    registry = RunFileRegistry(run_dir)
+    registry.register(log)
+
+    for file_id in (str(secret), "../secret.txt", "file-2", str(log)):
+        with pytest.raises(ToolError):
+            await ViewRunFileTool(registry=registry).run(input=ViewRunFileToolInput(file_id=file_id))
+        with pytest.raises(ToolError):
+            await SearchRunFileTool(registry=registry).run(
+                input=SearchRunFileToolInput(file_id=file_id, pattern="TOKEN")
+            )
+
+
+def test_run_file_registry_rejects_symlinks_directories_and_escapes(tmp_path):
+    run_dir, _ = _run_dir(tmp_path)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOKEN=hunter2\n")
+    link = run_dir / "link.txt"
+    link.symlink_to(secret)
+    registry = RunFileRegistry(run_dir)
+
+    for path in (link, secret, run_dir / "job-1", run_dir / "job-1" / ".." / ".." / "secret.txt"):
+        with pytest.raises(ValueError):
+            registry.register(path)
+
+
+@pytest.mark.asyncio
+async def test_run_file_replaced_by_a_symlink_after_registration_is_refused(tmp_path):
+    run_dir, log = _run_dir(tmp_path)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOKEN=hunter2\n")
+    registry = RunFileRegistry(run_dir)
+    file_id = registry.register(log)
+    log.unlink()
+    log.symlink_to(secret)
+
+    with pytest.raises(ToolError):
+        await ViewRunFileTool(registry=registry).run(input=ViewRunFileToolInput(file_id=file_id))

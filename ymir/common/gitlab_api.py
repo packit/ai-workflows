@@ -71,17 +71,26 @@ async def gitlab_api_get(
 
 async def search_gitlab_project_mrs(
     project: str,
-    search: str,
+    search: str | None = None,
     *,
     state: str | None = None,
+    label: str | None = None,
+    exclude_drafts: bool = False,
     gitlab_url: str = GITLAB_URL,
     session=None,
 ) -> list[dict[str, Any]]:
-    """Search a project's MRs and normalize response keys for consumers."""
+    """Search a project's MRs and normalize response keys for consumers. Filters that are None
+    or False are left out of the query, so GitLab never receives a null value."""
     path = f"projects/{quote(project, safe='')}/merge_requests"
-    params: dict[str, str] = {"search": search}
+    params: dict[str, str] = {}
+    if search is not None:
+        params["search"] = search
     if state is not None:
         params["state"] = state
+    if label is not None:
+        params["labels"] = label
+    if exclude_drafts:
+        params["wip"] = "no"
     data = await gitlab_api_get(path, params=params, gitlab_url=gitlab_url, session=session)
     return [
         {

@@ -13,18 +13,21 @@ graph TD
 
     FETCHER["Jira Issue Fetcher<br/>(Cron Job)<br/>jira_issue_fetcher.py<br/><br/>Direct API Access"]
 
-    FETCHER -->|"Push Tasks"| REDIS_IN
+    FETCHER -->|"Submit triage request"| TEMPORAL
+    TEMPORAL["Temporal triage workflow"]
+    TEMPORAL --> TRIAGE["Triage Agent"]
 
     subgraph Redis["Redis Queues"]
         direction TB
-        REDIS_IN["Input Queues:<br/>triage_queue"]
         REDIS_OUT["Output Queues:<br/>rebase_queue_*<br/>backport_queue_*<br/>clarification_needed_queue<br/>error_list<br/>open_ended_analysis_list"]
     end
 
-    REDIS_IN -->|"Consume"| AGENTS
+    REDIS_OUT -->|"Consume downstream tasks"| AGENTS
 
-    AGENTS["AI Agents:<br/>Triage Agent<br/>Rebase Agent<br/>Backport Agent<br/><br/>Use MCP Tools Only"]
+    AGENTS["AI Agents:<br/>Rebase Agent<br/>Backport Agent"]
 
+    TRIAGE -->|"Call Tools"| MCP
+    TRIAGE -->|"Publish downstream work"| REDIS_OUT
     AGENTS -->|"Call Tools"| MCP
     AGENTS -->|"Push Results"| REDIS_OUT
 
@@ -59,7 +62,7 @@ or its `MOCK_JIRA` implementation and `flexmock` dependency.
 ### Python Services (Direct Jira API Access)
 
 Traditional Python services that make direct HTTP calls to Jira:
-- **Jira Issue Fetcher** - Two CronJobs querying Jira on a schedule and pushing matches to the Redis triage queue: a main sweep against a saved Jira filter (query maintained in the separate [`cve-scope`](https://gitlab.cee.redhat.com/jotnar-project/cve-scope) repo) and a `ymir_todo`-label sweep. Uses `requests` library for direct API calls.
+- **Jira Issue Fetcher** - Two CronJobs querying Jira on a schedule and submitting matches to Temporal triage. They run a main sweep against a saved Jira filter (query maintained in the separate [`cve-scope`](https://gitlab.cee.redhat.com/jotnar-project/cve-scope) repo) and a `ymir_todo`-label sweep. Uses `requests` library for direct API calls.
 
 *The fetcher does NOT use the MCP Server; it calls Jira directly. QE agents use the MCP tools for Jira operations.*
 
@@ -78,19 +81,19 @@ FastMCP server that provides controlled tools for AI agents:
 sequenceDiagram
     participant Fetcher as Jira Issue Fetcher
     participant Jira as Jira API
-    participant Redis as Redis Queue
+    participant Temporal as Temporal triage
 
-    Fetcher->>Jira: POST /rest/api/2/search<br/>JQL: saved filter "CVE work to do"<br/>(query maintained in cve-scope repo)
+    Fetcher->>Jira: POST /rest/api/3/search/jql<br/>JQL: saved filter "CVE work to do"<br/>(query maintained in cve-scope repo)
     Jira-->>Fetcher: Issues [{key, labels}]
-    Fetcher->>Fetcher: Deduplicate & Filter<br/>(skip if Ymir labels exist)
-    Fetcher->>Redis: Push Task to triage_queue<br/>{metadata: {issue: "RHEL-12345"}}
+    Fetcher->>Fetcher: Deduplicate & Filter<br/>(check Ymir labels and triggers)
+    Fetcher->>Temporal: Submit triage request for RHEL-12345
 ```
 
 **Key Features:**
 - Pagination: 500 issues/page
 - Rate limiting: 5 calls/second
 - Exponential backoff on failures
-- Deduplication across all Redis queues
+- Deduplication against downstream Redis work and per-issue Temporal workflows
 
 ### 2. MCP Server Tools → Jira (READ/WRITE)
 
@@ -149,7 +152,7 @@ flowchart TD
     START([Jira Issue Created])
     FETCH[Jira Issue Fetcher<br/>Queries Jira]
     FILTER{Has Ymir<br/>labels?}
-    REDIS[(Redis<br/>triage_queue)]
+    TEMPORAL[Temporal triage workflow]
     TRIAGE[Triage Agent]
     DECIDE{Resolution<br/>Type?}
 
@@ -157,23 +160,22 @@ flowchart TD
     BACKPORT[Backport Queue]
     CLARIFY[Clarification Queue]
     ANALYSIS[Open-Ended Analysis List]
-    ERROR[Error List]
 
     PROCESS[Rebase/Backport<br/>Agents]
     UPDATE[Update Jira]
 
     START --> FETCH
     FETCH --> FILTER
-    FILTER -->|No or retry_needed| REDIS
-    FILTER -->|Yes| START
-    REDIS --> TRIAGE
+    FILTER -->|Eligible trigger| TEMPORAL
+    FILTER -->|Not eligible| START
+    TEMPORAL --> TRIAGE
     TRIAGE --> DECIDE
 
     DECIDE -->|Rebase| REBASE
     DECIDE -->|Backport| BACKPORT
     DECIDE -->|Needs Info| CLARIFY
     DECIDE -->|Open-Ended Analysis| ANALYSIS
-    DECIDE -->|Error| ERROR
+    TRIAGE -->|Exhausted retries| UPDATE
 
     REBASE --> PROCESS
     BACKPORT --> PROCESS
@@ -211,4 +213,4 @@ All components authenticate using:
 
 ---
 
-**Last Updated:** 2026-03-03
+**Last Updated:** 2026-12-03

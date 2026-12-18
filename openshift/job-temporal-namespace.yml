@@ -1,0 +1,54 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: temporal-namespace-
+spec:
+  activeDeadlineSeconds: 120
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: temporal-namespace
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: namespace
+          image: temporal:admin-tools
+          imagePullPolicy: Always
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              temporal operator cluster health
+              if ! temporal operator namespace describe; then
+                temporal operator namespace create --retention 7d || temporal operator namespace describe
+              fi
+          envFrom:
+            - configMapRef:
+                name: temporal-triage-env
+          volumeMounts:
+            - name: temporal-tls
+              mountPath: /etc/temporal-tls
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: temporal-tls
+          secret:
+            secretName: temporal-mtls  # pragma: allowlist secret
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: client.crt, path: client.crt}
+              - {key: client.key, path: client.key}

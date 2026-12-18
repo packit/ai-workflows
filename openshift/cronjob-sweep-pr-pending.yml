@@ -35,6 +35,8 @@ spec:
             - configMapRef:
                 name: endpoints-env
             - configMapRef:
+                name: temporal-triage-env
+            - configMapRef:
                 name: jira-env
             - secretRef:
                 name: jira-env
@@ -60,6 +62,9 @@ spec:
                 drop:
                 - ALL
             volumeMounts:
+            - name: temporal-tls
+              mountPath: /etc/temporal-tls
+              readOnly: true
             - mountPath: /etc/pki/service-ca
               name: service-ca
               readOnly: true
@@ -71,6 +76,13 @@ spec:
           schedulerName: default-scheduler
           terminationGracePeriodSeconds: 30
           volumes:
+          - name: temporal-tls
+            secret:
+              secretName: temporal-mtls  # pragma: allowlist secret
+              items:
+                - {key: ca.crt, path: ca.crt}
+                - {key: client.crt, path: client.crt}
+                - {key: client.key, path: client.key}
           - name: service-ca
             configMap:
               name: service-ca-bundle

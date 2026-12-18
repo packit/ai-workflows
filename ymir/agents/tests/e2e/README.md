@@ -42,7 +42,7 @@ unless explicitly listed.
 If running pytest directly, you MUST set the env vars:
 
 ```bash
-MOCK_JIRA=true DRY_RUN=true pytest ymir/agents/tests/e2e/test_triage.py
+MOCK_JIRA=true DRY_RUN=true pytest ymir/agents/triage/tests/e2e/test_triage.py
 ```
 
 #### In CI/CD

@@ -48,3 +48,18 @@ def test_default_processor_uses_the_deployment_workstream(monkeypatch):
     processor.on_start(span, None)
 
     assert span.attributes[observability.WORKSTREAM_ATTRIBUTE] == "SE"
+
+
+def test_shared_controller_does_not_infer_a_workstream():
+    processor = observability.AgentSpanProcessor(include_workstream=False)
+    span = _RecordingSpan()
+    processor.on_start(span, None)
+    assert observability.WORKSTREAM_ATTRIBUTE not in span.attributes
+
+
+def test_explicit_span_workstream_is_preserved():
+    processor = observability.AgentSpanProcessor(workstream="PE")
+    span = _RecordingSpan()
+    span.attributes[observability.WORKSTREAM_ATTRIBUTE] = "SE"
+    processor.on_start(span, None)
+    assert span.attributes[observability.WORKSTREAM_ATTRIBUTE] == "SE"

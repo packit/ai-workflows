@@ -54,6 +54,14 @@ env:
 
 ---
 
+### Temporal Triage History
+
+Closed Temporal workflows are retained for seven days in the OpenShift deployment.
+Their history contains triage inputs, model outputs, tool results, and downstream
+payloads. See [OpenShift Temporal deployment](openshift/README.md#cut-over-triage-to-temporal).
+
+---
+
 ### Redis Task Queues (Jira Interaction History) ⚠️
 
 **Current:** No TTL or eviction policy configured (indefinite retention)
@@ -61,9 +69,7 @@ env:
 **Contains:** Jira issue keys, processing metadata, workflow state, and task results
 
 **Queues:**
-- Input: `triage_queue`, `rebase_queue_c9s`, `rebase_queue_c10s`, `backport_queue_c9s`, `backport_queue_c10s`, `clarification_needed_queue`
-- Input (sustaining bucket, only used when the sustaining deployments are enabled): `triage_queue_sustaining`, `rebase_queue_{c9s,c10s}_sustaining`, `backport_queue_{c9s,c10s}_sustaining`, `rebuild_queue_{c9s,c10s}_sustaining`, each with its `_todo` priority twin
-- Delayed retries (ZSETs): `triage_queue_delayed`, `triage_queue_delayed_sustaining`
+- Input: `rebase_queue_c9s`, `rebase_queue_c10s`, `backport_queue_c9s`, `backport_queue_c10s`, `clarification_needed_queue`
 - Results: `error_list`, `open_ended_analysis_list`, `completed_rebase_list`, `completed_backport_list`
 **Recommendation:** Configure eviction policy and set TTL on completed task lists
 

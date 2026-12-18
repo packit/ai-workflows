@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-Requeue a specific `error_list` entry back onto its original trigger queue.
+Retry a specific `error_list` entry through its workflow.
 
 Only works for entries pushed by the `ErrorListEntry`-aware agents (i.e. those
 carrying `error_id`/`queue`/`task`). Legacy entries pushed before that change,
 or entries recorded for a payload that never parsed into a `Task` in the first
 place, have no `queue`/`task` to requeue and are reported as non-requeueable.
+
+Historical triage tasks are submitted to Temporal with a stable request ID.
+The error entry remains until the request passes admission. Jira labels are left to
+the Temporal workflow. Other tasks retain their original Redis retry behavior.
 
 The task's `attempts` counter is reset to 0 before requeuing. By default,
 `user_triggered` is set to False to keep acknowledgement and result comments
@@ -17,7 +21,7 @@ Cleanup runs in the MCP gateway using its Jira credentials; if it fails, the
 entry stays in error_list and no task is enqueued.
 Pass `--user-triggered` to opt into maintainer-triggered comments and labels.
 
-The entry is located and its replacement task computed here, client-side (a
+For downstream retries, the entry is located and its replacement task computed client-side (a
 plain LRANGE + local JSON parsing) rather than inside Redis: scanning and
 JSON-decoding the whole (cumulative, potentially large) error_list from
 within a Lua script would block the single-threaded server for everyone else
@@ -43,6 +47,7 @@ Usage:
 
 import argparse
 import contextlib
+import hashlib
 import json
 import re
 import secrets
@@ -56,26 +61,6 @@ from error_list import fetch_via_oc, to_elements, try_json
 # Labels owned by each workflow — only these are cleared on requeue so that
 # unrelated workflows' triggers and terminal labels are preserved.
 _WORKFLOW_LABELS: dict[str, set[str]] = {
-    "triage": {
-        "ymir_triage_in_progress",
-        "ymir_triaged",
-        "ymir_triaged_backport",
-        "ymir_triaged_rebase",
-        "ymir_triaged_rebuild",
-        "ymir_triaged_postponed",
-        "ymir_triaged_not_affected",
-        "ymir_triaged_already_fixed",
-        "ymir_triage_errored",
-        "ymir_needs_attention",
-        "ymir_cli_triage",
-        "ymir_postponed_dependency",
-        "ymir_postponed_y_stream",
-        "ymir_postponed_no_patch",
-        "ymir_postponed_pr_pending",
-        "ymir_abandoned",
-        "ymir_mr_closed",
-        "ymir_manual_branch_needed",
-    },
     "rebase": {
         "ymir_rebased",
         "ymir_rebase_errored",
@@ -117,22 +102,9 @@ def _workflow_from_queue(queue_name: str) -> str:
     return ""
 
 
-_DOWNSTREAM_OF: dict[str, list[str]] = {
-    "triage": ["rebase", "backport", "rebuild", "reproducer"],
-}
-
-
 def _labels_to_clear(queue_name: str) -> set[str]:
-    """Return the set of ymir labels that should be cleared for a given queue's workflow.
-
-    Triage is the pipeline entry point, so requeueing it also clears all
-    downstream workflow labels (rebase, backport, rebuild, reproducer).
-    """
-    workflow = _workflow_from_queue(queue_name)
-    labels = set(_WORKFLOW_LABELS.get(workflow, set()))
-    for downstream in _DOWNSTREAM_OF.get(workflow, []):
-        labels |= _WORKFLOW_LABELS.get(downstream, set())
-    return labels
+    """Return the labels the downstream queue's workflow owns."""
+    return _WORKFLOW_LABELS.get(_workflow_from_queue(queue_name), set()).copy()
 
 
 # Run in the gateway so Jira credentials stay in the cluster. The script
@@ -313,6 +285,100 @@ def atomic_requeue(
     return int(out.strip())
 
 
+def triage_request_id(
+    source_queue: str, raw_entry: str, error_id: int, bucket: str = "standard", generation: int = 0
+) -> str:
+    """Use the same update ID when retrying an ambiguous submission."""
+    digest = hashlib.sha256(f"{source_queue}\0{raw_entry}".encode()).hexdigest()
+    return f"error-list:{error_id}:admission:{bucket}:{generation}:{digest}"
+
+
+def submit_triage(
+    deployment: str,
+    issue: str,
+    request_id: str,
+    user_triggered: bool,
+    triage_only: bool,
+    force_cve_triage: bool,
+    bucket: str = "standard",
+) -> None:
+    cmd = [
+        "oc",
+        "exec",
+        f"deployment/{deployment}",
+        "--",
+        "python3",
+        "-m",
+        "ymir.agents.triage.admin",
+        "submit",
+        issue,
+        "--request-id",
+        request_id,
+        "--wait-for-admission",
+        "--json",
+    ]
+    if user_triggered:
+        cmd.append("--user-triggered")
+    if triage_only:
+        cmd.append("--triage-only")
+    if force_cve_triage:
+        cmd.append("--force-cve-triage")
+    if bucket != "standard":
+        cmd.extend(["--bucket", bucket])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=90)  # noqa: S603
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit(
+            f"error: Temporal submission could not be confirmed ({exc}); error entry retained. "
+            "Retry with the same error ID."
+        )
+    if proc.returncode:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()[:500]
+        sys.exit(
+            f"error: Temporal submission failed: {detail}; error entry retained. "
+            "Retry with the same error ID."
+        )
+    try:
+        result = json.loads(proc.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        sys.exit(
+            "error: invalid Temporal admission response; error entry retained. Retry with the same error ID."
+        )
+    if not isinstance(result, dict) or result.get("status") != "admitted":
+        detail = result.get("detail") or result.get("status") if isinstance(result, dict) else None
+        sys.exit(
+            f"error: Temporal did not admit the request ({detail or 'unknown response'}); "
+            "error entry retained. Retry with the same error ID and correct --bucket if needed."
+        )
+
+
+def remove_entry(deployment: str, source_queue: str, raw_entry: str, error_id: int) -> int:
+    """Remove only the accepted entry, staging it to avoid argument-size limits."""
+    entry_key = f"tmp:requeue_error:{error_id}:{secrets.token_hex(8)}:entry"
+    try:
+        _stage_value(deployment, entry_key, raw_entry)
+        out = run_valkey_cli(
+            deployment,
+            [
+                "EVAL",
+                """
+local raw = redis.call('GET', KEYS[2])
+local removed = 0
+if raw then removed = redis.call('LREM', KEYS[1], 1, raw) end
+redis.call('DEL', KEYS[2])
+return removed
+""",
+                "2",
+                source_queue,
+                entry_key,
+            ],
+        )
+        return int(out.strip())
+    except (SystemExit, ValueError):
+        _cleanup_staging_keys(deployment, entry_key)
+        raise
+
+
 def prepare_requeue_task(task: dict, source_queue: str, user_triggered: bool) -> tuple[str, str]:
     """Reset a task and send it to the priority queue, with optional maintainer feedback."""
     task["attempts"] = 0
@@ -336,14 +402,28 @@ def main() -> None:
         help="Deployment with Jira credentials used to clear Ymir labels (default: mcp-gateway)",
     )
     ap.add_argument(
-        "--dry-run", action="store_true", help="Print the plan without pushing or removing anything"
+        "--triage-deployment", default="triage-controller", help="Temporal triage controller deployment"
+    )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the plan without submitting it or changing the error list",
     )
     ap.add_argument(
         "--user-triggered",
         action="store_true",
         help="Set user_triggered=true for maintainer comments and labels (priority queue either way)",
     )
+    ap.add_argument("--bucket", choices=("standard", "sustaining"), help="Override the triage bucket")
+    ap.add_argument(
+        "--retry-generation",
+        type=int,
+        default=0,
+        help="Use a new generation after a confirmed rejection (default: 0)",
+    )
     args = ap.parse_args()
+    if args.retry_generation < 0:
+        ap.error("--retry-generation must be non-negative")
 
     blob = fetch_via_oc(args.queue, args.deployment)
     found = find_entry(blob, args.error_id)
@@ -353,13 +433,15 @@ def main() -> None:
 
     target_queue = entry.get("queue")
     task = entry.get("task")
-    metadata = (task or {}).get("metadata") or {}
+    metadata = task.get("metadata") or {} if isinstance(task, dict) else {}
+    if not isinstance(metadata, dict):
+        metadata = {}
     jira_issue = (
         metadata.get("jira_issue") or metadata.get("issue") or (entry.get("error") or {}).get("jira_issue")
     )
     if isinstance(jira_issue, dict):
         jira_issue = jira_issue.get("key")
-    if not target_queue or not task:
+    if not isinstance(target_queue, str) or not isinstance(task, dict) or not task:
         sys.exit(
             f"error: entry {args.error_id} ({jira_issue}) has no requeueable task "
             "(legacy entry, or a payload that never parsed into a Task) — nothing to requeue."
@@ -367,6 +449,44 @@ def main() -> None:
 
     if not isinstance(jira_issue, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*-[0-9]+", jira_issue):
         sys.exit(f"error: entry {args.error_id} has no valid Jira issue key; nothing requeued.")
+
+    if _workflow_from_queue(target_queue) == "triage":
+        bucket = args.bucket or (
+            "sustaining" if target_queue.removesuffix("_todo").endswith("_sustaining") else "standard"
+        )
+        request_id = triage_request_id(args.queue, raw, args.error_id, bucket, args.retry_generation)
+        triage_only = task.get("triage_only") is True
+        force_cve_triage = metadata.get("force_cve_triage") is True
+        print(f"Submitting error_id={args.error_id} ({jira_issue}) to Temporal (request {request_id})")
+        if args.dry_run:
+            print(f"[dry-run] Would submit via {args.triage_deployment}, then remove from {args.queue}.")
+            return
+        arguments = (
+            args.triage_deployment,
+            jira_issue,
+            request_id,
+            args.user_triggered,
+            triage_only,
+            force_cve_triage,
+        )
+        if bucket == "standard":
+            submit_triage(*arguments)
+        else:
+            submit_triage(*arguments, bucket=bucket)
+        try:
+            removed = remove_entry(args.deployment, args.queue, raw, args.error_id)
+        except (SystemExit, ValueError) as exc:
+            sys.exit(
+                f"error: Temporal admitted the request but removing the entry failed: {exc}. "
+                f"Request ID: {request_id}"
+            )
+        if not removed:
+            sys.exit(
+                f"error: Temporal admitted the request, but entry {args.error_id} was no longer "
+                f"in {args.queue}. Request ID: {request_id}"
+            )
+        print(f"✓ Admitted by Temporal and removed from {args.queue}.")
+        return
 
     old_attempts = task.get("attempts", 0)
     labels_to_remove = _labels_to_clear(target_queue)

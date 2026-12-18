@@ -1299,6 +1299,14 @@ class PackageReproducerConfig(BaseModel):
             "Existing tests keep their discovered path."
         ),
     )
+    reference_test: str | None = Field(
+        default=None,
+        description=(
+            "Optional repository-relative path to the test that best represents this "
+            "repository's conventions. The reproducer agent reads it as the primary example "
+            "when creating a new test, ahead of automatically selected recent tests."
+        ),
+    )
     fmf: PackageReproducerFmfConfig = Field(
         default_factory=PackageReproducerFmfConfig,
         description="Package-specific FMF metadata merged into the default reproducer template",
@@ -1366,6 +1374,17 @@ class PackageReproducerConfig(BaseModel):
         path = PurePosixPath(value)
         if not value.strip() or path.is_absolute() or ".." in path.parts or not path.parts:
             raise ValueError("test_directory_prefix must be a relative path without '..' segments")
+        return path.as_posix()
+
+    @field_validator("reference_test")
+    @classmethod
+    def validate_reference_test(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        path = PurePosixPath(value.strip("/"))
+        if not value.strip() or path.is_absolute() or ".." in path.parts or not path.parts:
+            raise ValueError("reference_test must be a relative path without '..' segments")
         return path.as_posix()
 
 

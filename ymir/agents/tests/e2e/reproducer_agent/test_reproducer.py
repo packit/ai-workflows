@@ -162,7 +162,11 @@ tmt --version
             "run_remote_command",
             ssh_host=ssh_host,
             command=(
-                "chmod +x /tmp/reproducer/*.sh && "
+                # make every file executable: the declared test entrypoint
+                # may not end in .sh (alternate harnesses), and the `{} +`
+                # terminator needs no backslash that could break JSON
+                # serialization in the tool call
+                "find /tmp/reproducer -maxdepth 1 -type f -exec chmod +x {} + && "
                 "cd /tmp/reproducer && mkdir -p .fmf && echo 1 > .fmf/version"
             ),
             timeout=30,
@@ -536,10 +540,17 @@ def test_reproducer_agent_artifacts(test_case: ReproducerAgentTestCase):
         )
 
     runtest = test_dir / "runtest.sh"
-    assert runtest.is_file(), f"{test_case.jira_issue}: missing runtest.sh in {test_dir}"
-
     main_fmf = test_dir / "main.fmf"
     assert main_fmf.is_file(), f"{test_case.jira_issue}: missing main.fmf in {test_dir}"
+
+    # The test must be runnable: either the conventional runtest.sh exists,
+    # or main.fmf declares a `test:` entrypoint (an alternate harness file
+    # or an inline shell command) that tmt will invoke on Testing Farm.
+    if not runtest.is_file():
+        fmf_data = yaml.safe_load(main_fmf.read_text()) or {}
+        assert fmf_data.get("test"), (
+            f"{test_case.jira_issue}: missing runtest.sh and no main.fmf `test` entrypoint in {test_dir}"
+        )
 
     jira_url = f"https://issues.redhat.com/browse/{test_case.jira_issue}"
     main_fmf_content = main_fmf.read_text()

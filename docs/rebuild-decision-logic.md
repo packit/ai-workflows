@@ -85,6 +85,30 @@ timeout failures are transient and retry.
 Build order alone never proves that the fixed dependency was available in the
 buildroot.
 
+## Answered Clarifications
+
+A clarification comment asks the maintainers a question the agents cannot
+answer from the available evidence. The triage model reads the whole comment
+thread: when any comment answers a previous clarification question about
+existing-build evidence, the model treats the answer as authoritative
+evidence, bases its resolution on it, and references that comment by its
+Jira comment id via the `maintainer_answer_comment_id` output field.
+
+The deterministic verifications always re-run — Jira data the maintainer
+may have corrected is re-read from scratch, so a corrected dependency field
+or a valid build passes on its own and an existing fix can still be
+recognized. Only the *repeated question* is suppressed: when a verification
+falls back to the same clarification that was already posted on the issue
+by a Ymir bot account (matched by the typed reason, or the findings text for
+the already-fixed cross-check), the model references an answer comment
+posted after that clarification, and the workflow
+deterministically verifies that comment — it must exist in the thread, must
+not be one of the Ymir bots' comments, and its author must be verified
+against the Red Hat Employee Jira group (the shared `is_rh_employee`
+helper the webhook uses). Only then does the model's answer-informed result
+stand instead of re-asking; a new or unverified question is always asked.
+Fail closed on any lookup error. The rebuild buildroot check always runs.
+
 ## Result Contract
 
 `verify_package_built_with_fixed_dependency()` returns an immutable

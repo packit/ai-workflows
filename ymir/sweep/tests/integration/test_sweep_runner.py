@@ -18,12 +18,12 @@ import pytest
 
 from ymir.common import CVEEligibilityResult, TriageEligibility
 from ymir.common.brew import BrewBuild
-from ymir.common.constants import JiraLabels, RedisQueues
+from ymir.common.constants import JiraLabels
 from ymir.common.models import Issue, IssueStatus
 from ymir.sweep.dependency import DependencySweep
 from ymir.sweep.no_patch import NoPatchSweep
 from ymir.sweep.pr_pending import PRPendingSweep
-from ymir.sweep.tests.integration.conftest import make_redis
+from ymir.sweep.tests.integration.conftest import make_temporal
 from ymir.sweep.tests.unit.conftest import make_issue, make_ymir_comment
 from ymir.sweep.y_stream import YStreamSweep
 
@@ -144,7 +144,7 @@ async def test_dependency_sweep_unblocks_when_build_in_buildroot(monkeypatch, ca
     # Brew first — stub that too so the test never contacts the network.
     monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
     monkeypatch.setattr("ymir.sweep.dependency.check_build_in_buildroot", _async_true)
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await DependencySweep().run(mock_redis)
 
@@ -152,8 +152,9 @@ async def test_dependency_sweep_unblocks_when_build_in_buildroot(monkeypatch, ca
     assert summary["unblocked"] == 1
     assert summary["errors"] == 0
     assert summary["still_blocked"] == 0
-    assert pushed == [RedisQueues.TRIAGE_QUEUE.value]
-    assert (issue.key, JiraLabels.YMIR_POSTPONED_DEPENDENCY.value) in captured_label_ops["remove"]
+    [intent] = pushed
+    assert intent.issue == issue.key and intent.retry_label == JiraLabels.YMIR_POSTPONED_DEPENDENCY.value
+    assert captured_label_ops["remove"] == []
 
 
 @pytest.mark.asyncio
@@ -164,7 +165,7 @@ async def test_dependency_sweep_still_blocked_when_no_fixed_in_build(monkeypatch
         "ymir.sweep.dependency.get_issue",
         lambda key, full=False: _make_blocker(fixed_in_build=None),
     )
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await DependencySweep().run(mock_redis)
 
@@ -184,7 +185,7 @@ async def test_dependency_sweep_still_blocked_when_build_not_in_buildroot(monkey
     )
     monkeypatch.setattr("ymir.sweep.dependency.resolve_brew_build", _resolve_fixed_build)
     monkeypatch.setattr("ymir.sweep.dependency.check_build_in_buildroot", _async_false)
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await DependencySweep().run(mock_redis)
 
@@ -202,7 +203,7 @@ async def test_dependency_sweep_counts_error_on_blocker_fetch_failure(monkeypatc
         raise aiohttp.ClientConnectionError("Jira unreachable")
 
     monkeypatch.setattr("ymir.sweep.dependency.get_issue", raise_http)
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await DependencySweep().run(mock_redis)
 
@@ -223,13 +224,14 @@ async def test_y_stream_sweep_unblocks_when_no_longer_pending(monkeypatch, captu
         "ymir.sweep.y_stream.CheckCveTriageEligibilityTool",
         _fake_eligibility_tool(TriageEligibility.IMMEDIATELY, reason="at least one clone shipped"),
     )
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await YStreamSweep().run(mock_redis)
 
     assert summary["unblocked"] == 1
-    assert pushed == [RedisQueues.TRIAGE_QUEUE.value]
-    assert (issue.key, JiraLabels.YMIR_POSTPONED_Y_STREAM.value) in captured_label_ops["remove"]
+    [intent] = pushed
+    assert intent.issue == issue.key and intent.retry_label == JiraLabels.YMIR_POSTPONED_Y_STREAM.value
+    assert captured_label_ops["remove"] == []
 
 
 @pytest.mark.asyncio
@@ -244,7 +246,7 @@ async def test_y_stream_sweep_still_blocked_when_pending(monkeypatch, captured_l
             pending=["RHEL-22222"],
         ),
     )
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await YStreamSweep().run(mock_redis)
 
@@ -266,13 +268,14 @@ async def test_pr_pending_sweep_unblocks_when_mr_merged(monkeypatch, captured_la
         "ymir.sweep.pr_pending.gitlab_api_get",
         lambda path, *, gitlab_url=None, params=None: {"state": "merged"},
     )
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await PRPendingSweep().run(mock_redis)
 
     assert summary["unblocked"] == 1
-    assert pushed == [RedisQueues.TRIAGE_QUEUE.value]
-    assert (issue.key, JiraLabels.YMIR_POSTPONED_PR_PENDING.value) in captured_label_ops["remove"]
+    [intent] = pushed
+    assert intent.issue == issue.key and intent.retry_label == JiraLabels.YMIR_POSTPONED_PR_PENDING.value
+    assert captured_label_ops["remove"] == []
 
 
 @pytest.mark.asyncio
@@ -283,7 +286,7 @@ async def test_pr_pending_sweep_transitions_to_no_patch_when_mr_closed(monkeypat
         "ymir.sweep.pr_pending.gitlab_api_get",
         lambda path, *, gitlab_url=None, params=None: {"state": "closed"},
     )
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await PRPendingSweep().run(mock_redis)
 
@@ -302,7 +305,7 @@ async def test_pr_pending_sweep_still_blocked_when_mr_open(monkeypatch, captured
         "ymir.sweep.pr_pending.gitlab_api_get",
         lambda path, *, gitlab_url=None, params=None: {"state": "opened"},
     )
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await PRPendingSweep().run(mock_redis)
 
@@ -323,7 +326,7 @@ async def test_no_patch_sweep_requeues_up_to_cap(monkeypatch, captured_label_ops
         make_issue(key=f"RHEL-{i}", labels=[JiraLabels.YMIR_POSTPONED_NO_PATCH.value]) for i in range(3)
     ]
     monkeypatch.setattr("ymir.sweep.base.get_current_issues", lambda jql, full=False: iter(issues))
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await NoPatchSweep().run(mock_redis)
 
@@ -331,8 +334,8 @@ async def test_no_patch_sweep_requeues_up_to_cap(monkeypatch, captured_label_ops
     assert summary["unblocked"] == 2
     assert summary["still_blocked"] == 1
     assert len(pushed) == 2
-    assert all(q == RedisQueues.TRIAGE_QUEUE.value for q in pushed)
-    assert len(captured_label_ops["remove"]) == 2
+    assert all(i.retry_label == JiraLabels.YMIR_POSTPONED_NO_PATCH.value for i in pushed)
+    assert captured_label_ops["remove"] == []
 
 
 @pytest.mark.asyncio
@@ -346,7 +349,7 @@ async def test_no_patch_sweep_skips_in_progress_issues(monkeypatch, captured_lab
         "ymir.sweep.base.get_current_issues",
         lambda jql, full=False: iter([in_progress, eligible]),
     )
-    mock_redis, pushed = make_redis()
+    mock_redis, pushed = make_temporal(monkeypatch)
 
     summary = await NoPatchSweep().run(mock_redis)
 
@@ -354,6 +357,5 @@ async def test_no_patch_sweep_skips_in_progress_issues(monkeypatch, captured_lab
     assert summary["unblocked"] == 1
     assert summary["still_blocked"] == 1
     assert len(pushed) == 1
-    removed_keys = [key for key, _ in captured_label_ops["remove"]]
-    assert "RHEL-100" not in removed_keys
-    assert "RHEL-101" in removed_keys
+    assert pushed[0].issue == eligible.key
+    assert captured_label_ops["remove"] == []

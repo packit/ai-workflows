@@ -213,7 +213,7 @@ def test_pipelinerun_body_shape(specfile, expected_specfile, architecture, platf
     assert params["revision"] == BUILD_INPUT["revision"]
     assert params["target-branch"] == "rhel-10.1"
     assert params["koji-target"] == "DEFAULT"
-    assert params["hermetic"] == "true"
+    assert params["hermetic"] == "false"
     assert params["specfile"] == expected_specfile
     assert params["build-architectures"] == [architecture]
     assert params["build-platforms"] == [platform]

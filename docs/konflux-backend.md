@@ -54,6 +54,13 @@ Since available labels depend on the Konflux cluster, set
 `KONFLUX_BUILD_PLATFORM_S390X`, or `KONFLUX_BUILD_PLATFORM_AARCH64` in the
 gateway environment when a cluster uses a different label.
 
+Validation builds are non-hermetic (`hermetic: "false"`). The pipeline skips
+the `calculate-deps` task, which would otherwise need a second VM per
+architecture and upload a prefetched buildroot to Quay, and Mock installs build
+dependencies from the Koji repositories with network access. This makes builds
+faster. The cost is that a spec which uses the network during `%build` or
+`%check` can pass validation but fail a hermetic production build.
+
 By default, each PipelineRun has a three-hour Tekton timeout. Ymir polls for
 one additional minute to observe completion. If polling times out or the tool
 call is cancelled, Ymir requests PipelineRun cancellation and waits for a
@@ -117,10 +124,11 @@ that do not build need this because the gateway validates the token at startup.
 `make konflux-token` runs `scripts/refresh-konflux-token.sh`, which verifies you
 are logged in to the gateway cluster, then decodes
 `secret/konflux-bot-0-token` (namespace `jotnar-ymir--jotnar-ymir`) into
-`.secrets/konflux/token` (mode 0600). If Compose's `:U` mount changed the file's
-host ownership, the script uses `podman unshare` to update the same file without
-changing ownership. The next build picks it up. The delivered
-token is rotated roughly every 12h, so re-run the command whenever a build
+`.secrets/konflux/token` (mode 0600). The gateway's read-only mount preserves
+host ownership. If an older Compose setup assigned the token to a subordinate
+UID, the script uses `podman unshare` to restore host ownership and refreshes the
+file in place. The next build picks it up. The delivered token is rotated
+roughly every 12h, so re-run the command whenever a build
 starts returning 401. Logins through the cluster's direct API address
 (`https://10.5.229.33:6443`) are also accepted. Override the defaults with
 `GATEWAY_API_URL`, `GATEWAY_API_ALT_URL`, `GATEWAY_NAMESPACE`, `SECRET_NAME`,

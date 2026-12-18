@@ -595,7 +595,7 @@ experiments without a running worker.
 
 | File | Purpose |
 |------|---------|
-| `ymir/agents/triage_agent.py` | `_build_reproducer_input`, `_enqueue_reproducer`, `TRIAGE_ENQUEUE_REPRODUCER` gate |
+| `ymir/agents/triage/agent.py` | `_build_reproducer_input`, `_enqueue_reproducer`, `TRIAGE_ENQUEUE_REPRODUCER` gate |
 | `ymir/agents/reproducer_agent.py` | Workflow, queue consumer, bootstrap, MR create/adapt, lock integration |
 | `ymir/agents/tasks.py` | `fetch_reproducer_config`, `commit_push_and_open_mr`, `request_mr_qe_reviews` |
 | `ymir/agents/reasoning_agent/context_management.py` | `manage_context` tool + deferred memory compaction |
@@ -612,7 +612,7 @@ experiments without a running worker.
 | `agents_as_skills/reproducer/SKILL.md` | Skill mirror of the workflow |
 | `ymir/agents/tests/unit/test_reproducer_agent.py` | Unit tests: labels, MR helpers, blocked lock |
 | `ymir/agents/tests/unit/test_context_management.py` | Unit tests: manage_context compaction |
-| `ymir/agents/tests/unit/test_triage_agent.py` | Unit tests: enqueue input builder |
+| `ymir/agents/triage/tests/unit/test_triage_agent.py` | Unit tests: enqueue input builder |
 | `ymir/common/tests/unit/test_reproducer_lock.py` | Unit tests: create/adapt lock + blocked queue |
 | `ymir/agents/tests/e2e/reproducer_agent/` | E2E test suite (mock repos / fixtures) |
 | `openshift/deployment-reproducer-agent.yml` | Production OpenShift Deployment |

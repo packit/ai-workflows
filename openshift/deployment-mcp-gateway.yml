@@ -39,6 +39,8 @@ spec:
           value: "true"
         - name: REQUESTS_CA_BUNDLE
           value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+        - name: SSL_CERT_FILE
+          value: /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
         # Build backend: "konflux" (deployment default) or "copr". The
         # KONFLUX_* vars below are only used when BUILD_BACKEND is konflux;
         # builds then run on kflux-rhel-p01 as konflux-bot-0 (ymir-tenant),

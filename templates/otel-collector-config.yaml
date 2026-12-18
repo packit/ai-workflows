@@ -11,8 +11,19 @@ exporters:
   otlphttp/trace-server:
     endpoint: http://trace-server:8080
     encoding: json
+processors:
+  filter/trace-server:
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["temporalWorkflowID"] != nil and IsMatch(attributes["temporalWorkflowID"], "^package-stream/")'
+        - 'attributes["workflow.name"] == "PackageStreamWorkflow"'
 service:
   pipelines:
-    traces:
+    traces/phoenix:
       receivers: [otlp]
-      exporters: [otlphttp/phoenix, otlphttp/trace-server]
+      exporters: [otlphttp/phoenix]
+    traces/trace-server:
+      receivers: [otlp]
+      processors: [filter/trace-server]
+      exporters: [otlphttp/trace-server]

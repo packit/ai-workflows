@@ -60,17 +60,19 @@ if [[ -e "$TOKEN_FILE" || -L "$TOKEN_FILE" ]]; then
     echo "ERROR: $TOKEN_FILE must be a regular file, not a symlink." >&2
     exit 1
   fi
-  if [[ -O "$TOKEN_FILE" ]]; then
-    chmod 600 "$TOKEN_FILE"
-    printf '%s' "$token" > "$TOKEN_FILE"
-  elif command -v podman >/dev/null 2>&1; then
-    # The :U mount may have chown'd the file to the container UID. Podman's
-    # user namespace can write that inode without changing its ownership.
-    printf '%s' "$token" | podman unshare sh -c 'cat > "$1" && chmod 600 "$1"' _ "$TOKEN_FILE"
-  else
-    echo "ERROR: $TOKEN_FILE is owned by another user; install Podman to refresh it in place." >&2
-    exit 1
+  if [[ ! -O "$TOKEN_FILE" && "$EUID" -ne 0 ]]; then
+    # Older :U mounts left the token owned by a subordinate UID. In Podman's
+    # unshare namespace, UID/GID 0 map to the invoking host user and group.
+    # Repair the existing inode so keep-id gateways can read the mounted file.
+    if ! command -v podman >/dev/null 2>&1 ||
+       ! podman unshare chown 0:0 -- "$TOKEN_FILE" ||
+       [[ ! -O "$TOKEN_FILE" ]]; then
+      echo "ERROR: Could not restore local ownership of $TOKEN_FILE." >&2
+      exit 1
+    fi
   fi
+  chmod 600 "$TOKEN_FILE"
+  printf '%s' "$token" > "$TOKEN_FILE"
 else
   ( umask 077; printf '%s' "$token" > "$TOKEN_FILE" )
   chmod 600 "$TOKEN_FILE"

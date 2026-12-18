@@ -27,6 +27,7 @@ from ymir.agents.triage_agent import (
     _postponed_comment_exists,
     _record_auto_processing_policy,
     _resolution_label,
+    _same_question_already_answered,
     _should_defer_terminal_label,
     _should_update_jira,
     _terminal_ymir_labels,
@@ -37,6 +38,7 @@ from ymir.agents.triage_agent import (
     run_workflow,
     validate_triage_output,
 )
+from ymir.common import jira_comments
 from ymir.common.brew import (
     BrewBuild,
     PermanentValidationError,
@@ -72,6 +74,7 @@ from ymir.common.models import (
     TriageInputSchema,
     TriageOutputSchema,
 )
+from ymir.common.utils import extract_text_from_adf
 from ymir.common.version_utils import extract_downstream_package, is_modular, parse_module_stream
 
 
@@ -1578,9 +1581,49 @@ def _adf_ymir_postponed_body(resolution: Resolution, summary: str = "no upstream
     }
 
 
+def _adf_ymir_clarification_body(reason: str | None = None, extra_text: str | None = None) -> dict:
+    """Build an ADF body for a Ymir clarification comment, as Jira REST v3
+    (get_jira_details) returns it: marker + clarification-needed resolution,
+    optionally the typed verification reason and extra findings text."""
+    content = [
+        _adf_paragraph({"type": "text", "text": "Output from Ymir Triage Agent: "}),
+        _adf_paragraph(
+            {"type": "text", "text": "Resolution", "marks": [{"type": "strong"}]},
+            {"type": "text", "text": f": {Resolution.CLARIFICATION_NEEDED.value}"},
+        ),
+    ]
+    if reason:
+        content.append(
+            _adf_paragraph(
+                {"type": "text", "text": "Reason", "marks": [{"type": "strong"}]},
+                {"type": "text", "text": f": {reason}"},
+            )
+        )
+    if extra_text:
+        content.append(_adf_paragraph({"type": "text", "text": extra_text}))
+    return {"type": "doc", "version": 1, "content": content}
+
+
+YMIR_BOT_EMAIL = "ymir-bot@redhat.com"
+
+
+@pytest.fixture(autouse=True)
+def _ymir_bot_email(monkeypatch):
+    monkeypatch.setenv("JIRA_EMAIL", YMIR_BOT_EMAIL)
+
+
 def _details_with_comments(*bodies) -> dict:
-    """Wrap comment bodies (ADF dicts or plain strings) in the get_jira_details shape."""
-    return {"fields": {"comment": {"comments": [{"body": b} for b in bodies]}}}
+    """Wrap comment bodies (ADF dicts or plain strings) in the get_jira_details shape.
+
+    Bodies carrying the Ymir marker are authored by the Ymir bot account.
+    """
+    comments = []
+    for body in bodies:
+        comment = {"body": body}
+        if "Output from Ymir " in extract_text_from_adf(body):
+            comment["author"] = {"emailAddress": YMIR_BOT_EMAIL}
+        comments.append(comment)
+    return {"fields": {"comment": {"comments": comments}}}
 
 
 @pytest.mark.asyncio
@@ -1630,6 +1673,295 @@ async def test_postponed_comment_exists_false_without_marker():
     flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
 
     assert await _postponed_comment_exists("RHEL-99999", Resolution.POSTPONED_NO_PATCH, []) is False
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_true_for_matching_reason():
+    """A verified employee answer plus a prior clarification with the same
+    reason means the question was already asked and answered."""
+
+    async def _rh_employee(account_id):
+        assert account_id == "aorto"
+        return True
+
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        "a human reply",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[0]["id"] = "10000"
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee)
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_true_for_matching_findings():
+    """Without a typed reason, a prior clarification containing the same
+    findings prefix counts as the same question."""
+
+    async def _rh_employee(_account_id):
+        return True
+
+    findings = "The already-fixed build foo-1.0-2.el9 is for package bar, not foo."
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(extra_text=findings),
+        "a human reply",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[0]["id"] = "10000"
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee)
+
+    assert (
+        await _same_question_already_answered("RHEL-99999", "10001", findings=findings, available_tools=[])
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_without_comment_reference():
+    """Without a referenced answer there is nothing to verify: ask the question."""
+
+    flexmock(t_agent).should_receive("run_tool").never()
+    flexmock(jira_comments).should_receive("is_rh_employee").never()
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", None, reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_comment_not_found():
+    """A reference that matches no comment in the thread fails closed."""
+
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        "a human reply",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[0]["id"] = "10000"
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").never()
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "99999", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_ymir_comment_reference():
+    """Referencing one of Ymir's own comments never suppresses the question."""
+
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        _adf_ymir_postponed_body(Resolution.REBUILD, summary="rebuild queued"),
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").never()
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_bot_author_without_marker(monkeypatch):
+    """A Ymir bot comment is excluded by its author email even without the marker."""
+    monkeypatch.setenv("JIRA_EMAIL", "ymir-bot@redhat.com")
+
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        "bot notice without marker",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"emailAddress": "ymir-bot@redhat.com"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").never()
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_non_rh_employee():
+    """An answer from an account outside the Red Hat Employee group does not count."""
+
+    async def _rh_employee(_account_id):
+        return False
+
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        "an external collaborator's reply",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "external"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee).once()
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_without_author_account():
+    """An answer without an author account id cannot be verified: fail closed."""
+
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        "a reply without author metadata",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[1]["id"] = "10001"
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").never()
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_for_new_question():
+    """A verified answer to one question does not suppress a different question:
+    the prior clarification must record the same reason."""
+
+    async def _rh_employee(_account_id):
+        return True
+
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="active_builds_not_closed"),
+        "a human reply",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[0]["id"] = "10000"
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee)
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_without_prior_clarification():
+    """A verified answer with no prior clarification on the issue means the
+    question was never asked: nothing was answered yet."""
+
+    async def _rh_employee(_account_id):
+        return True
+
+    details = _details_with_comments(
+        _adf_ymir_postponed_body(Resolution.REBUILD, summary="rebuild queued"),
+        "a human reply",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        return details
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee)
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_same_question_answered_false_jira_lookup_failure():
+    """A failed comment lookup falls back to asking the question."""
+
+    async def _mock_run_tool(*_args, **_kwargs):
+        raise ToolError("Jira is down")
+
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_run_tool)
+
+    assert (
+        await _same_question_already_answered(
+            "RHEL-99999", "10001", reason="dependency_discovery_incomplete", available_tools=[]
+        )
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -1785,6 +2117,42 @@ def test_rebase_existing_build_evidence_converts_to_internal_already_fixed():
     assert output.data.package_nvr == "foo-1.0-2.el9"
     assert output.data.package_issue_key == "RHEL-2"
     assert output.data.target_version == "1.0"
+
+
+def test_rebase_existing_build_conversion_preserves_maintainer_answer_reference():
+    """The maintainer answer comment reference survives validation and the
+    internal rebase-to-already-fixed conversion."""
+    answer = {
+        "resolution": "rebase",
+        "maintainer_answer_comment_id": "10001",
+        "data": {
+            "package": "foo",
+            "version": "1.0",
+            "jira_issue": "RHEL-1",
+            "existing_build_nvr": "foo-1.0-2.el9",
+            "existing_build_issue_key": "RHEL-2",
+        },
+    }
+
+    normalized = validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
+    output = t_agent._convert_rebase_with_existing_build(TriageOutputSchema.model_validate_json(normalized))
+
+    assert output.resolution == Resolution.ALREADY_FIXED
+    assert output.maintainer_answer_comment_id == "10001"
+
+
+def test_triage_output_defaults_maintainer_answer_reference_to_none():
+    """Without the optional key the reference defaults to None (deterministic
+    verifications keep running)."""
+    answer = {
+        "resolution": "error",
+        "data": {"details": "boom", "jira_issue": "RHEL-1"},
+    }
+
+    normalized = validate_triage_output(json.dumps(answer), jira_issue="RHEL-1")
+    output = TriageOutputSchema.model_validate_json(normalized)
+
+    assert output.maintainer_answer_comment_id is None
 
 
 def test_validate_rebase_output_requires_complete_existing_build_evidence():
@@ -2205,6 +2573,277 @@ async def test_verify_already_fixed_retries_ticket_prefetch_outage(monkeypatch, 
     monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
 
     await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
+
+
+@pytest.mark.asyncio
+async def test_verify_already_fixed_repeated_question_not_reasked_when_answered(monkeypatch, tmp_path):
+    """The cross-check always runs. When it falls back to the same
+    clarification question a verified maintainer already answered, the
+    model's answer-informed result stands instead of re-asking."""
+
+    async def run_verification(workflow, state):
+        state.ticket_fix_version = "rhel-9.8.z"
+        state.downstream_component = "foo"
+        state.triage_result = t_agent.OutputSchema(
+            resolution=t_agent.Resolution.ALREADY_FIXED,
+            maintainer_answer_comment_id="10001",
+            data=AlreadyFixedData(
+                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
+                jira_issue=state.jira_issue,
+                package="foo",
+                package_nvr="foo-1.0-2.el9_8",
+                package_issue_key="RHEL-2",
+                target_version="1.0",
+                fix_version="rhel-9.8.z",
+            ),
+        )
+        next_step = await workflow.steps["verify_already_fixed"].handler(state)
+        assert next_step == "comment_in_jira"
+        return flexmock(state=state)
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    findings = "The already-fixed build foo-1.0-2.el9_8 could not be found in Brew."
+    # The same findings were posted as a clarification before, and a verified
+    # Red Hat employee answered afterwards.
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(extra_text=findings),
+        "the completed build is foo-1.0-2.el9_8 as you asked",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[0]["id"] = "10000"
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_details(name="", issue_key=None, **kwargs):
+        assert issue_key == "RHEL-ALREADY"
+        return details
+
+    async def _rh_employee(_account_id):
+        return True
+
+    async def _verify(**kwargs):
+        return (findings, "Please provide a build that exists in Brew.")
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_details)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee)
+    # The cross-check MUST run: only the repeated question is suppressed.
+    flexmock(t_agent).should_receive("verify_already_fixed_build").replace_with(_verify).once()
+
+    async def _config():
+        return {}
+
+    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_config)
+    flexmock(t_agent).should_receive("normalize_fix_version").replace_with(lambda version, _config: version)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
+
+    assert state.triage_result.resolution == t_agent.Resolution.ALREADY_FIXED
+    assert state.triage_result.maintainer_answer_comment_id == "10001"
+
+
+@pytest.mark.asyncio
+async def test_verify_already_fixed_runs_without_verified_answer_despite_reference(monkeypatch, tmp_path):
+    """The model reference alone is not proof: when the referenced comment
+    does not exist in the thread the cross-check still runs."""
+
+    async def run_verification(workflow, state):
+        state.ticket_fix_version = "rhel-9.8.z"
+        state.downstream_component = "foo"
+        state.triage_result = t_agent.OutputSchema(
+            resolution=t_agent.Resolution.ALREADY_FIXED,
+            maintainer_answer_comment_id="10001",
+            data=AlreadyFixedData(
+                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
+                jira_issue=state.jira_issue,
+                package="foo",
+                package_nvr="foo-1.0-2.el9_8",
+                package_issue_key="RHEL-2",
+                target_version="1.0",
+                fix_version="rhel-9.8.z",
+            ),
+        )
+        next_step = await workflow.steps["verify_already_fixed"].handler(state)
+        assert next_step == "comment_in_jira"
+        return flexmock(state=state)
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    findings = "The already-fixed build foo-1.0-2.el9_8 could not be found in Brew."
+
+    # The referenced comment id matches nothing in the thread.
+    async def details(name="", issue_key=None, **kwargs):
+        return {
+            "fields": {
+                "comment": {
+                    "comments": [
+                        {
+                            "id": "10000",
+                            "body": _adf_ymir_clarification_body(extra_text=findings),
+                        }
+                    ]
+                }
+            }
+        }
+
+    async def _verify(**kwargs):
+        return (findings, "Please provide a build.")
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    flexmock(t_agent).should_receive("verify_already_fixed_build").replace_with(_verify).once()
+
+    async def _config():
+        return {}
+
+    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_config)
+    flexmock(t_agent).should_receive("normalize_fix_version").replace_with(lambda version, _config: version)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
+
+    # The unverified reference cannot suppress the question: it is asked.
+    assert state.triage_result.resolution == t_agent.Resolution.CLARIFICATION_NEEDED
+
+
+@pytest.mark.asyncio
+async def test_verify_already_fixed_new_question_asked_despite_verified_answer(monkeypatch, tmp_path):
+    """A verified answer to one question does not suppress a different,
+    never-asked question from the cross-check."""
+
+    async def run_verification(workflow, state):
+        state.ticket_fix_version = "rhel-9.8.z"
+        state.downstream_component = "foo"
+        state.triage_result = t_agent.OutputSchema(
+            resolution=t_agent.Resolution.ALREADY_FIXED,
+            maintainer_answer_comment_id="10001",
+            data=AlreadyFixedData(
+                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
+                jira_issue=state.jira_issue,
+                package="foo",
+                package_nvr="foo-1.0-2.el9_8",
+                package_issue_key="RHEL-2",
+                target_version="1.0",
+                fix_version="rhel-9.8.z",
+            ),
+        )
+        next_step = await workflow.steps["verify_already_fixed"].handler(state)
+        assert next_step == "comment_in_jira"
+        return flexmock(state=state)
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    # A prior clarification asked a different question; the verified answer
+    # addressed that one, not the cross-check's new findings.
+    findings = "The already-fixed build foo-1.0-2.el9_8 could not be found in Brew."
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(extra_text="A different, earlier question was asked here."),
+        "an answer to that different question",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[0]["id"] = "10000"
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_details(name="", issue_key=None, **kwargs):
+        assert issue_key == "RHEL-ALREADY"
+        return details
+
+    async def _rh_employee(_account_id):
+        return True
+
+    async def _verify(**kwargs):
+        return (findings, "Please provide a build that exists in Brew.")
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_details)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee)
+    flexmock(t_agent).should_receive("verify_already_fixed_build").replace_with(_verify).once()
+
+    async def _config():
+        return {}
+
+    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_config)
+    flexmock(t_agent).should_receive("normalize_fix_version").replace_with(lambda version, _config: version)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
+
+    assert state.triage_result.resolution == t_agent.Resolution.CLARIFICATION_NEEDED
+    assert findings[:80] in state.triage_result.data.findings
+
+
+@pytest.mark.asyncio
+async def test_verify_already_fixed_skip_still_validates_ticket_fields(monkeypatch, tmp_path):
+    """An answered clarification does not bypass the ticket-field validation:
+    a model fix version that disagrees with the ticket is still clarified."""
+
+    async def run_verification(workflow, state):
+        state.ticket_fix_version = "rhel-9.9.z"
+        state.downstream_component = "foo"
+        state.triage_result = t_agent.OutputSchema(
+            resolution=t_agent.Resolution.ALREADY_FIXED,
+            maintainer_answer_comment_id="10001",
+            data=AlreadyFixedData(
+                explanation="Build foo-1.0-2.el9_8 already contains the fix.",
+                jira_issue=state.jira_issue,
+                package="foo",
+                package_nvr="foo-1.0-2.el9_8",
+                package_issue_key="RHEL-2",
+                target_version="1.0",
+                fix_version="rhel-9.8.z",
+            ),
+        )
+        next_step = await workflow.steps["verify_already_fixed"].handler(state)
+        assert next_step == "comment_in_jira"
+        return flexmock(state=state)
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    async def details(name="", issue_key=None, **kwargs):
+        return {
+            "fields": {
+                "comment": {
+                    "comments": [
+                        {"body": _adf_ymir_postponed_body(Resolution.CLARIFICATION_NEEDED)},
+                        {"body": "here is the build you asked for"},
+                    ]
+                }
+            }
+        }
+
+    async def _config():
+        return {}
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    flexmock(t_agent).should_receive("load_rhel_config").replace_with(_config)
+    flexmock(t_agent).should_receive("normalize_fix_version").replace_with(lambda version, _config: version)
+    # The Brew cross-check must never run: the ticket mismatch clarifies first.
+    flexmock(t_agent).should_receive("verify_already_fixed_build").never()
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-ALREADY", True, lambda *_: flexmock())
+
+    assert state.triage_result.resolution == t_agent.Resolution.CLARIFICATION_NEEDED
 
 
 @pytest.mark.asyncio
@@ -3426,6 +4065,155 @@ async def test_rebuild_verification_rejects_mismatched_dependency_component(monk
     findings = state.triage_result.data.findings
     for text in ("dep", "actual-dep", "RHEL-DEP", "actual-dep-1-1.el9"):
         assert text in findings
+
+
+@pytest.mark.asyncio
+async def test_rebuild_repeated_question_not_reasked_when_answered(monkeypatch, tmp_path):
+    """The already-built verification always runs. When it falls back to the
+    same clarification question a verified maintainer already answered, the
+    model's answer-informed rebuild stands instead of re-asking; the
+    buildroot check still runs."""
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    # The same typed reason was posted as a clarification before, and a
+    # verified Red Hat employee answered afterwards.
+    details = _details_with_comments(
+        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        "installed_pkgs.log shows dep-1.0, older than required",
+    )
+    comments = details["fields"]["comment"]["comments"]
+    comments[0]["id"] = "10000"
+    comments[1]["id"] = "10001"
+    comments[1]["author"] = {"accountId": "aorto"}
+
+    async def _mock_details(name="", issue_key=None, **kwargs):
+        if issue_key == "RHEL-REBUILD":
+            return details
+        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: "dep-1-1.el9"}}
+
+    async def _rh_employee(_account_id):
+        return True
+
+    async def run_verification(workflow, state):
+        state.raw_downstream_component = None
+        state.target_branch = "rhel-9.8"
+        state.triage_result = TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            maintainer_answer_comment_id="10001",
+            data=RebuildData(
+                jira_issue=state.jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+        next_step = await workflow.steps["verify_rebuild_buildroot"].handler(state)
+        assert next_step == "consolidate_rebuild_siblings"
+        return flexmock(state=state)
+
+    async def check(request):
+        return VerificationOutcome(
+            VerificationVerdict.CLARIFICATION,
+            request.fixed_dependency,
+            reason=VerificationReason.DEPENDENCY_DISCOVERY_INCOMPLETE,
+        )
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(_mock_details)
+    flexmock(jira_comments).should_receive("is_rh_employee").replace_with(_rh_employee)
+    # The verification MUST run: only the repeated question is suppressed.
+    flexmock(t_agent).should_receive("verify_package_built_with_fixed_dependency").replace_with(check).once()
+
+    async def buildroot(*args, **kwargs):
+        return True
+
+    flexmock(t_agent).should_receive("check_build_in_buildroot").replace_with(buildroot).once()
+
+    async def resolve(_nvr):
+        return BrewBuild({"name": "dep", "epoch": 0, "version": "1", "release": "1.el9"})
+
+    monkeypatch.setattr(t_agent, "resolve_brew_build", resolve)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-REBUILD", True, lambda *_: flexmock())
+
+    # The rebuild resolution stands: the maintainer's answer is not overridden.
+    assert state.triage_result.resolution == Resolution.REBUILD
+
+
+@pytest.mark.asyncio
+async def test_rebuild_verification_runs_without_verified_answer_despite_reference(monkeypatch, tmp_path):
+    """The model reference alone is not proof: when the referenced comment
+    does not exist in the thread the already-built verification still runs."""
+
+    @asynccontextmanager
+    async def tools(*args, **kwargs):
+        yield []
+
+    # The referenced comment id matches nothing in the thread.
+    async def details(name="", issue_key=None, **kwargs):
+        if issue_key == "RHEL-REBUILD":
+            return {
+                "fields": {
+                    "comment": {
+                        "comments": [
+                            {
+                                "id": "10000",
+                                "body": _adf_ymir_postponed_body(Resolution.CLARIFICATION_NEEDED),
+                            }
+                        ]
+                    }
+                }
+            }
+        return {"fields": {FIXED_IN_BUILD_CUSTOM_FIELD: "dep-1-1.el9"}}
+
+    async def run_verification(workflow, state):
+        state.raw_downstream_component = None
+        state.target_branch = "rhel-9.8"
+        state.triage_result = TriageOutputSchema(
+            resolution=Resolution.REBUILD,
+            maintainer_answer_comment_id="10001",
+            data=RebuildData(
+                jira_issue=state.jira_issue,
+                package="pkg",
+                fix_version="rhel-9.8.z",
+                dependency_issue="RHEL-DEP",
+                dependency_component="dep",
+            ),
+        )
+        next_step = await workflow.steps["verify_rebuild_buildroot"].handler(state)
+        assert next_step == "comment_in_jira"
+        return flexmock(state=state)
+
+    async def check(request):
+        return VerificationOutcome(
+            VerificationVerdict.CLARIFICATION,
+            request.fixed_dependency,
+            reason=VerificationReason.DEPENDENCY_DISCOVERY_INCOMPLETE,
+        )
+
+    flexmock(t_agent).should_receive("mcp_tools").replace_with(tools)
+    flexmock(t_agent).should_receive("get_mock_local_tool_env").and_return(None)
+    flexmock(t_agent).should_receive("run_tool").replace_with(details)
+    flexmock(t_agent).should_receive("verify_package_built_with_fixed_dependency").replace_with(check).once()
+
+    async def resolve(_nvr):
+        return BrewBuild({"name": "dep", "epoch": 0, "version": "1", "release": "1.el9"})
+
+    monkeypatch.setattr(t_agent, "resolve_brew_build", resolve)
+    monkeypatch.setattr(t_agent.Workflow, "run", run_verification)
+    monkeypatch.setenv("GIT_REPO_BASEPATH", str(tmp_path))
+
+    state = await run_workflow("RHEL-REBUILD", True, lambda *_: flexmock())
+
+    # The unverified reference cannot suppress the question: it is asked.
+    assert state.triage_result.resolution == Resolution.CLARIFICATION_NEEDED
 
 
 @pytest.mark.asyncio

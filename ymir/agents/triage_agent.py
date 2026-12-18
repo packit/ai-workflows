@@ -83,6 +83,7 @@ from ymir.common.cve import extract_cve_ids
 from ymir.common.delayed_queue import promote_due_tasks, schedule_task
 from ymir.common.error_list import clear_resolved_errors
 from ymir.common.issue_lock import issue_lock, waiting_issue_lock
+from ymir.common.jira_comments import same_question_already_answered
 from ymir.common.logging_setup import configure_logging, current_jira_issue, get_trajectory_writeable
 from ymir.common.mock_repos import get_mock_local_tool_env
 from ymir.common.models import (
@@ -203,6 +204,46 @@ async def _postponed_comment_exists(jira_issue: str, resolution: Resolution, ava
         if marker in body and resolution.value in body:
             return True
     return False
+
+
+async def _same_question_already_answered(
+    jira_issue: str,
+    answer_comment_id: str | None,
+    *,
+    reason: str | None = None,
+    findings: str | None = None,
+    available_tools,
+) -> bool:
+    """Fetch the comment thread and delegate to the shared verifier.
+
+    The fetching goes through the gateway's ``get_jira_details`` tool (which
+    honors ``MOCK_JIRA``); the deterministic interpretation of the thread —
+    Ymir-comment detection, verified Red Hat employee authorship, and
+    same-question matching — lives in
+    :func:`ymir.common.jira_comments.same_question_already_answered` so any
+    other agent can reuse it with its own comment source.
+
+    Fail closed: when the comment history cannot be inspected, keep the
+    current behavior (post the clarification) rather than failing the run.
+    """
+    if not answer_comment_id:
+        return False
+    try:
+        details = await run_tool(
+            "get_jira_details",
+            issue_key=jira_issue,
+            available_tools=available_tools,
+        )
+    except (ConnectionError, OSError, TimeoutError, ToolError) as error:
+        logger.warning("Cannot inspect comments of %s for the maintainer answer: %s", jira_issue, error)
+        return False
+    comments = details.get("fields", {}).get("comment", {}).get("comments", [])
+    return await same_question_already_answered(
+        comments,
+        answer_comment_id,
+        reason=reason,
+        findings=findings,
+    )
 
 
 # Jira rejects comment bodies longer than ~32k characters; leave headroom for
@@ -1116,6 +1157,7 @@ def _convert_rebase_with_existing_build(output: OutputSchema) -> OutputSchema:
         explanation += f"\n\nTriage summary: {data.triage_summary}"
     return OutputSchema(
         confidence=output.confidence,
+        maintainer_answer_comment_id=output.maintainer_answer_comment_id,
         resolution=Resolution.ALREADY_FIXED,
         data=AlreadyFixedData(
             explanation=explanation,
@@ -1896,6 +1938,24 @@ async def run_workflow(
             )
             if clarification is not None:
                 findings, additional_info_needed = clarification
+                # The cross-check always runs. Only when it falls back to the
+                # same clarification question a verified Red Hat employee
+                # already answered do we keep the model's answer-informed
+                # result instead of re-asking the question (which would loop).
+                if await _same_question_already_answered(
+                    state.jira_issue,
+                    state.triage_result.maintainer_answer_comment_id,
+                    findings=findings,
+                    available_tools=gateway_tools,
+                ):
+                    logger.info(
+                        "The already-fixed clarification for %s was already asked and answered "
+                        "(maintainer answer comment %s) — keeping the model's result",
+                        state.jira_issue,
+                        state.triage_result.maintainer_answer_comment_id,
+                    )
+                    logger.info(f"already-fixed build {package_nvr} accepted for {state.jira_issue}")
+                    return "comment_in_jira"
                 logger.info(
                     f"already-fixed build {package_nvr!r} for {state.jira_issue} not verified: {findings}"
                 )
@@ -2305,7 +2365,10 @@ async def run_workflow(
             fix_version = getattr(data, "fix_version", None) or ""
             package = getattr(data, "package", None)
 
-            # Check if package was already built with the fixed dependency by inspecting installed_pkgs.log
+            # The verification always runs: Jira data the maintainer may
+            # have corrected is re-read from scratch. Only a clarification
+            # that repeats an already-answered question is suppressed (see
+            # the needs_clarification handling below).
             if package and fix_version:
                 try:
                     outcome = await verify_package_built_with_fixed_dependency(
@@ -2360,7 +2423,30 @@ async def run_workflow(
                             ),
                         )
                         return comment_result()
-                    if needs_clarification:
+                    # The clarification dispatch below only runs when the
+                    # question is new: when the verification fell back to the
+                    # same clarification a verified Red Hat employee already
+                    # answered, the model's answer-informed result stands and
+                    # the flow continues to the buildroot check.
+                    clarification_answered = (
+                        needs_clarification
+                        and reason is not None
+                        and await _same_question_already_answered(
+                            state.jira_issue,
+                            state.triage_result.maintainer_answer_comment_id,
+                            reason=reason.value,
+                            available_tools=gateway_tools,
+                        )
+                    )
+                    if clarification_answered:
+                        logger.info(
+                            "The rebuild clarification (reason=%s) for %s was already asked and "
+                            "answered (maintainer answer comment %s) — keeping the model's result",
+                            reason.value,
+                            state.jira_issue,
+                            state.triage_result.maintainer_answer_comment_id,
+                        )
+                    if needs_clarification and not clarification_answered:
                         cve_id = getattr(data, "cve_id", None) or ""
 
                         if reason == VerificationReason.TIMESTAMP_COMPARISON_FAILED:

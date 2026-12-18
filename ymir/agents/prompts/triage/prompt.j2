@@ -40,6 +40,24 @@ Goal: Analyze the given issue to determine the correct course of action.
      - Additional context about the problem
      - Links to upstream fixes or patches
      - Clarifications from reporters or developers
+   * **Answered clarifications**: an earlier "Output from Ymir Triage Agent" comment
+     on this issue may have asked the maintainers a question the agents could not
+     answer automatically (e.g. confirming which dependency version a build used,
+     providing the Fixed in Build of a completed build, or validating metadata).
+     When any comment in the thread answers that question, the answer is
+     authoritative evidence for your resolution — base your decision on it and do
+     NOT ask the same question again. Every comment returned by get_jira_details
+     carries an `id` field: put the id of the comment you used as the answer in
+     the top-level output field `maintainer_answer_comment_id` so the workflow
+     can verify its author and avoid re-asking the question when the deterministic
+     verification falls back to the same one.
+     When the thread holds several questions or several candidate answers,
+     reference the comment that answers the question the current verification
+     would ask (the same builds and versions), posted after that question; if
+     no comment clearly answers it, leave the field unset.
+     Reference ONLY a human's comment (never another Ymir/automation comment) and
+     ONLY for answers about existing-build evidence; for metadata corrections
+     the Jira fields themselves must be fixed instead.
    * Look for keywords indicating the root cause of the problem
    * Identify specific error messages, log snippets, or CVE identifiers
    * Note any functions, files, or methods mentioned

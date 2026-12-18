@@ -2,7 +2,11 @@
 
 Your final answer MUST be a JSON object with two keys: `resolution` (a string)
 and `data` (an object — NOT a stringified JSON string). The `data` object must
-match the schema for the chosen resolution.
+match the schema for the chosen resolution. You may also include the optional
+string key `maintainer_answer_comment_id` at the top level — set it to the
+`id` of the comment whose content answered a previous Ymir clarification-
+needed question and that you used as evidence for your resolution; leave it
+unset when no such answer was used.
 
 **Check both JSON layers before calling `final_answer`.** Its `response`
 argument is a string containing the answer JSON. The tool-call arguments are

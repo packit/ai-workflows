@@ -133,19 +133,6 @@ class Task(BaseModel):
         """Convert to JSON string for Redis queue storage."""
         return self.model_dump_json()
 
-    @classmethod
-    def from_issue(
-        cls, issue: str, attempts: int = 0, user_triggered: bool = False, triage_only: bool = False
-    ) -> "Task":
-        """Create a task from a JIRA issue key."""
-        metadata = TriageInputSchema(issue=issue)
-        return cls(
-            metadata=metadata.model_dump(),
-            attempts=attempts,
-            user_triggered=user_triggered,
-            triage_only=triage_only,
-        )
-
 
 # ============================================================================
 # Rebase Agent Schemas
@@ -321,6 +308,24 @@ POSTPONED_RESOLUTIONS: frozenset[Resolution] = frozenset(
 )
 
 
+class ConsolidatedIssue(BaseModel):
+    """A sibling Jira issue consolidated into the same rebuild task."""
+
+    issue_key: str = Field(description="Jira issue key (e.g. RHEL-67890)")
+    cve_id: str | None = Field(
+        default=None,
+        description="CVE identifier(s) from the sibling triage or consolidation analysis",
+    )
+    dependency_issue: str | None = Field(
+        description="Key of the dependency Jira issue (e.g. RHEL-12345)",
+        default=None,
+    )
+    dependency_component: str | None = Field(
+        description="Component name of the dependency (e.g. 'golang')",
+        default=None,
+    )
+
+
 class RebaseData(BaseModel):
     """Data for rebase resolution."""
 
@@ -351,13 +356,9 @@ class RebaseData(BaseModel):
         default=None,
         description="Completed Jira issue whose Fixed in Build names existing_build_nvr",
     )
-    consolidated_issues: list["ConsolidatedIssue"] = Field(
+    consolidated_issues: list[ConsolidatedIssue] = Field(
         default_factory=list,
         description="Sibling issues consolidated into this rebase task",
-    )
-    consolidation_summary: str | None = Field(
-        default=None,
-        description="Summary of sibling consolidation analysis",
     )
 
     @model_validator(mode="after")
@@ -406,24 +407,6 @@ class BackportData(BaseModel):
         default=None,
     )
     fix_version: str | None = Field(description="Fix version in Jira (e.g., 'rhel-9.8')", default=None)
-
-
-class ConsolidatedIssue(BaseModel):
-    """A sibling Jira issue consolidated into the same rebuild task."""
-
-    issue_key: str = Field(description="Jira issue key (e.g. RHEL-67890)")
-    cve_id: str | None = Field(
-        default=None,
-        description="CVE identifier(s) from the sibling triage or consolidation analysis",
-    )
-    dependency_issue: str | None = Field(
-        description="Key of the dependency Jira issue (e.g. RHEL-12345)",
-        default=None,
-    )
-    dependency_component: str | None = Field(
-        description="Component name of the dependency (e.g. 'golang')",
-        default=None,
-    )
 
 
 class RebuildData(BaseModel):

@@ -6,8 +6,11 @@ matches the format expected by the trace-server's ``_extract_spans``.
 
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 
+import pytest
 from flexmock import flexmock
 from google.protobuf.json_format import MessageToDict
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
@@ -24,6 +27,7 @@ for _p in (_REPO_ROOT, _TRACE_SERVER_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from trace_server import server as trace_server  # noqa: E402
 from trace_server.server import _extract_spans  # noqa: E402
 
 
@@ -168,6 +172,566 @@ class TestExtractSpansAttributes:
         assert len(result) == 3
         trace_ids = {r.trace_id for r in result}
         assert len(trace_ids) >= 1
+
+
+def _temporal_payload(workflow_id, extra_attributes=None):
+    now = time.time_ns()
+    trace_id = "a" * 32
+    root_id = "b" * 16
+    attrs = {"temporalWorkflowID": {"stringValue": workflow_id}, **(extra_attributes or {})}
+    return {
+        "resourceSpans": [
+            {
+                "scopeSpans": [
+                    {
+                        "spans": [
+                            {
+                                "traceId": trace_id,
+                                "spanId": root_id,
+                                "name": "invoke_agent TriageAgent",
+                                "startTimeUnixNano": now,
+                                "endTimeUnixNano": now + 1,
+                            },
+                            {
+                                "traceId": trace_id,
+                                "spanId": "c" * 16,
+                                "parentSpanId": root_id,
+                                "name": "RunActivity:tool_call",
+                                "startTimeUnixNano": now,
+                                "attributes": [{"key": key, "value": value} for key, value in attrs.items()],
+                            },
+                        ]
+                    }
+                ]
+            }
+        ],
+    }
+
+
+@pytest.fixture
+def trace_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(trace_server, "DB_PATH", str(tmp_path / "traces.db"))
+    monkeypatch.setattr(trace_server, "_local", threading.local())
+    trace_server.init_db()
+    connection = trace_server.get_db()
+    yield connection
+    connection.close()
+
+
+def test_temporal_triage_is_searchable_by_jira_issue(trace_db):
+    payload = _temporal_payload("triage/RHEL-306459/analysis/012345")
+    trace_server.ingest_spans(payload)
+
+    traces = trace_server.query_recent_traces(0, "triage", 10)
+    assert [(item["workflow"], item["issues"], item["num_spans"]) for item in traces] == [
+        ("TriageWorkflow", ["RHEL-306459"], 2)
+    ]
+    assert len(trace_server.query_spans("RHEL-306459", {"trace_id": "a" * 32})) == 2
+
+
+def test_temporal_triage_preserves_explicit_tags():
+    spans = _extract_spans(
+        _temporal_payload(
+            "triage/RHEL-306459",
+            {
+                "jira.issue": {"stringValue": "RHEL-123"},
+                "workflow.name": {"stringValue": "ExplicitWorkflow"},
+            },
+        )
+    )
+    assert spans[1].jira_issues == ["RHEL-123"]
+    assert spans[1].workflow_name == "ExplicitWorkflow"
+
+
+@pytest.mark.parametrize(
+    "workflow_id", ["other/RHEL-306459", "triage/RHEL-306459/unrelated", "triage/bad-key"]
+)
+def test_unrelated_temporal_ids_are_not_indexed(workflow_id):
+    spans = _extract_spans(_temporal_payload(workflow_id))
+    assert all(not span.jira_issues and span.workflow_name is None for span in spans)
+
+
+def _projection_payload(trace_id, workflow_id, run_id, spans):
+    """Build the separately exported Temporal traces produced by one analysis."""
+    attrs = [
+        {"key": "temporalWorkflowID", "value": {"stringValue": workflow_id}},
+        {"key": "temporalRunID", "value": {"stringValue": run_id}},
+    ]
+    return {
+        "resourceSpans": [
+            {
+                "scopeSpans": [
+                    {
+                        "spans": [
+                            {
+                                "traceId": trace_id,
+                                "spanId": span_id,
+                                "parentSpanId": parent,
+                                "name": name,
+                                "startTimeUnixNano": start,
+                                "endTimeUnixNano": start + 1,
+                                "attributes": attrs
+                                + [
+                                    {"key": key, "value": {"stringValue": value}}
+                                    for key, value in extra.items()
+                                ],
+                            }
+                            for span_id, parent, name, start, extra in spans
+                        ]
+                    }
+                ]
+            }
+        ],
+    }
+
+
+def _agent_span(span_id, parent, agent, start):
+    return (
+        span_id,
+        parent,
+        f"invoke_agent {agent}",
+        start,
+        {
+            "gen_ai.operation.name": "invoke_agent",
+            "gen_ai.agent.name": agent,
+        },
+    )
+
+
+def test_grouped_view_combines_agent_and_activity_traces_and_resolves_raw_links(trace_db):
+    workflow_id = "triage/RHEL-306459/analysis/execution-1"
+    run_id = "analysis-run-1"
+    triage_trace, applicability_trace, activity_trace = "1" * 32, "2" * 32, "3" * 32
+    triage_agent, wrapper, chat = "b" * 16, "c" * 16, "d" * 16
+    applicability_agent, tool = "e" * 16, "f" * 16
+    trace_server.ingest_spans(
+        _projection_payload(
+            triage_trace,
+            workflow_id,
+            run_id,
+            [
+                ("a" * 16, "", "RunWorkflow:TriageAnalysisWorkflow", 100, {}),
+                _agent_span(triage_agent, "a" * 16, "TriageAgent", 101),
+                (wrapper, triage_agent, "RunActivity:tool_call", 102, {}),
+                (chat, wrapper, "chat", 103, {"gen_ai.operation.name": "chat"}),
+            ],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            applicability_trace,
+            workflow_id,
+            run_id,
+            [
+                _agent_span(applicability_agent, "", "ApplicabilityAgent", 110),
+                (tool, applicability_agent, "get_jira_details", 111, {}),
+            ],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            activity_trace,
+            workflow_id,
+            run_id,
+            [
+                ("9" * 16, "", "RunActivity:read_eligibility", 90, {}),
+            ],
+        )
+    )
+
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert len(recent) == 1
+    canonical = recent[0]["trace_id"]
+    assert len(canonical) == 32 and int(canonical, 16) >= 0
+    assert recent[0]["workflow"] == "TriageWorkflow"
+    assert recent[0]["issues"] == ["RHEL-306459"]
+
+    spans = trace_server.query_spans("RHEL-306459", {"view": "grouped", "trace_id": canonical})
+    by_id = {span["span_id"]: span for span in spans}
+    root = [span for span in spans if span["name"] == "TriageWorkflow"]
+    assert len(root) == 1
+    assert {triage_agent, applicability_agent, chat, tool} <= by_id.keys()
+    assert {wrapper, "9" * 16, "a" * 16} <= by_id.keys()
+    assert by_id[chat]["parent_span_id"] == wrapper
+    assert by_id[triage_agent]["parent_span_id"] == "a" * 16
+    assert by_id["9" * 16]["parent_span_id"] == root[0]["span_id"]
+    assert by_id[applicability_agent]["parent_span_id"] == root[0]["span_id"]
+    assert {span["trace_id"] for span in spans} == {canonical}
+    for alias in (triage_trace, applicability_trace):
+        linked = trace_server.query_spans("_", {"view": "grouped", "trace_id": alias})
+        assert {span["span_id"] for span in linked} == by_id.keys()
+
+    # The unprojected endpoint remains usable by existing API consumers.
+    raw = trace_server.query_spans("RHEL-306459", {"trace_id": triage_trace})
+    assert {span["span_id"] for span in raw} == {"a" * 16, triage_agent, wrapper, chat}
+    assert all(span["trace_id"] == triage_trace for span in raw)
+
+
+def test_grouped_view_separates_retries_and_late_batches(trace_db):
+    workflow_id = "triage/RHEL-306459/analysis/execution-1"
+    trace_server.ingest_spans(
+        _projection_payload(
+            "1" * 32,
+            workflow_id,
+            "run-1",
+            [
+                _agent_span("a" * 16, "", "TriageAgent", 100),
+            ],
+        )
+    )
+    first = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert len(first) == 1
+    canonical = first[0]["trace_id"]
+
+    # Applicability can be exported after triage; an existing detail link must grow.
+    trace_server.ingest_spans(
+        _projection_payload(
+            "2" * 32,
+            workflow_id,
+            "run-1",
+            [
+                _agent_span("b" * 16, "", "ApplicabilityAgent", 110),
+            ],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            "3" * 32,
+            workflow_id,
+            "run-2",
+            [
+                _agent_span("c" * 16, "", "TriageAgent", 120),
+            ],
+        )
+    )
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert len(recent) == 2
+    assert len({item["trace_id"] for item in recent}) == 2
+    first_spans = trace_server.query_spans("RHEL-306459", {"view": "grouped", "trace_id": canonical})
+    assert {"a" * 16, "b" * 16} <= {span["span_id"] for span in first_spans}
+    assert "c" * 16 not in {span["span_id"] for span in first_spans}
+
+
+def test_workstream_on_grouped_triage_and_late_spans(trace_db):
+    workflow_id = "triage/RHEL-306459/analysis/execution-1"
+    trace_server.ingest_spans(
+        _projection_payload("1" * 32, workflow_id, "run-1", [_agent_span("a" * 16, "", "TriageAgent", 100)])
+    )
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert recent[0]["workstream"] is None
+    trace_server.ingest_spans(
+        _projection_payload(
+            "2" * 32,
+            workflow_id,
+            "run-1",
+            [("b" * 16, "", "ApplicabilityAgent", 110, {"workstream.name": "SE"})],
+        )
+    )
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert recent[0]["workstream"] == "SE"
+    spans = trace_server.query_spans("RHEL-306459", {"view": "grouped", "trace_id": recent[0]["trace_id"]})
+    assert any(span["attributes"].get("workstream.name") == {"stringValue": "SE"} for span in spans)
+
+
+def test_workstream_span_overrides_resource_on_ingest():
+    payload = _projection_payload(
+        "1" * 32,
+        "triage/RHEL-306459/analysis/execution-1",  # pragma: allowlist secret
+        "run-1",
+        [("a" * 16, "", "TriageAgent", 100, {"workstream.name": "SE"})],
+    )
+    payload["resourceSpans"][0]["resource"] = {
+        "attributes": [{"key": "workstream.name", "value": {"stringValue": "PE"}}]
+    }
+    [span] = _extract_spans(payload)
+    assert span.workstream_name == "SE"
+
+
+def test_workstream_for_raw_root_and_mixed_group(trace_db):
+    payload = _temporal_payload("triage/RHEL-306459/analysis/012345")
+    payload["resourceSpans"][0]["resource"] = {
+        "attributes": [{"key": "workstream.name", "value": {"stringValue": "SE"}}]
+    }
+    trace_server.ingest_spans(payload)
+    assert trace_server.query_recent_traces(0, "triage", 10)[0]["workstream"] == "SE"
+
+    workflow_id = "triage/RHEL-123/analysis/other"
+    for trace_id, name in (("1" * 32, "PE"), ("2" * 32, "SE")):
+        trace_server.ingest_spans(
+            _projection_payload(
+                trace_id,
+                workflow_id,
+                "same-run",
+                [(trace_id[:16], "", "TriageAgent", 100, {"workstream.name": name})],
+            )
+        )
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert next(item for item in recent if "RHEL-123" in item["issues"])["workstream"] is None
+
+
+def test_grouped_view_retains_legacy_traces_and_activity_only_runs(trace_db):
+    trace_server.ingest_spans(
+        _projection_payload(
+            "1" * 32,
+            "triage/RHEL-10/analysis/a",
+            "run-1",
+            [
+                ("a" * 16, "", "RunActivity:read_eligibility", 100, {}),
+            ],
+        )
+    )
+    payload = _projection_payload(
+        "2" * 32,
+        "other/workflow",
+        "run-2",
+        [
+            ("b" * 16, "", "BackportWorkflow", 200, {"jira.issue": "RHEL-20"}),
+            ("c" * 16, "b" * 16, "BackportAgent", 201, {}),
+        ],
+    )
+    trace_server.ingest_spans(payload)
+
+    assert trace_server.query_issues() == ["RHEL-10", "RHEL-20"]
+    raw = trace_server.query_spans("RHEL-20", {"trace_id": "2" * 32})
+    projected = trace_server.query_spans("RHEL-20", {"view": "grouped", "trace_id": "2" * 32})
+    assert projected == raw
+    recent = trace_server.query_recent_traces(0, None, 10, group_triage=True)
+    assert [item["workflow"] for item in recent] == ["BackportWorkflow", "TriageWorkflow"]
+    assert recent[1]["issues"] == ["RHEL-10"]
+    assert recent[1]["num_spans"] == 2
+
+
+def test_grouped_browser_hides_ingress_lifecycle_but_keeps_triage_actions(trace_db):
+    rpc_trace, workflow_trace, triage_trace = (str(i) * 32 for i in range(1, 4))
+    trace_server.ingest_spans(
+        _projection_payload(
+            rpc_trace,
+            "triage/RHEL-10",
+            "",
+            [("a" * 16, "", "StartUpdateWithStartWorkflow:TriageIngressWorkflow", 100, {})],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            workflow_trace,
+            "triage/RHEL-20",
+            "ingress-only",
+            [("b" * 16, "", "RunWorkflow:TriageIngressWorkflow", 110, {})],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            triage_trace,
+            "triage/RHEL-30",
+            "triage-run",
+            [
+                ("c" * 16, "", "RunWorkflow:TriageIngressWorkflow", 120, {}),
+                ("d" * 16, "c" * 16, "RunActivity:prepare_triage_intent", 121, {}),
+                ("e" * 16, "c" * 16, "CompleteWorkflow:TriageIngressWorkflow", 122, {}),
+            ],
+        )
+    )
+
+    recent = trace_server.query_recent_traces(0, None, 10, group_triage=True)
+    assert [item["issues"] for item in recent] == [["RHEL-30"]]
+    assert trace_server.query_issues(group_triage=True) == ["RHEL-30"]
+    assert trace_server.query_issues() == ["RHEL-10", "RHEL-20", "RHEL-30"]
+    assert trace_server.query_spans("_", {"view": "grouped", "trace_id": rpc_trace}) == []
+    assert trace_server.query_spans("RHEL-20", {"view": "grouped", "trace_id": workflow_trace}) == []
+
+    spans = trace_server.query_spans("RHEL-30", {"view": "grouped", "trace_id": triage_trace})
+    by_name = {span["name"]: span for span in spans}
+    assert by_name.keys() == {"TriageWorkflow", "RunActivity:prepare_triage_intent"}
+    root_id = by_name["TriageWorkflow"]["span_id"]
+    assert by_name["RunActivity:prepare_triage_intent"]["parent_span_id"] == root_id
+    assert len(trace_server.query_spans("RHEL-30", {"trace_id": triage_trace})) == 3
+
+
+@pytest.mark.parametrize("status", ["success", "failure", "cancelled"])
+def test_grouped_terminal_marker_arrives_late_and_is_scoped_to_ingress_run(trace_db, status):
+    issue = "RHEL-30"
+    workflow = f"triage/{issue}"
+    trace_server.ingest_spans(
+        _projection_payload(
+            "1" * 32,
+            workflow,
+            "run-1",
+            [("a" * 16, "", "RunActivity:prepare_triage_intent", 100, {})],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            "2" * 32,
+            workflow,
+            "run-2",
+            [("b" * 16, "", "RunActivity:prepare_triage_intent", 110, {})],
+        )
+    )
+
+    def root(trace):
+        spans = trace_server.query_spans(issue, {"view": "grouped", "trace_id": trace})
+        assert all(not span["name"].endswith(":TriageIngressWorkflow") for span in spans)
+        return next(span for span in spans if span["name"] == "TriageWorkflow")
+
+    assert root("1" * 32)["attributes"].get("temporal.terminal") is None
+    # An SDK completion span without an explicit marker may come from a failed
+    # update handler while the workflow itself is still running.
+    trace_server.ingest_spans(
+        _projection_payload(
+            "3" * 32,
+            workflow,
+            "run-1",
+            [("c" * 16, "", "CompleteWorkflow:TriageIngressWorkflow", 120, {})],
+        )
+    )
+    assert root("1" * 32)["attributes"].get("temporal.terminal") is None
+    payload = _projection_payload(
+        "4" * 32,
+        workflow,
+        "run-1",
+        [("d" * 16, "", "Terminal:TriageIngressWorkflow", 130, {"result": status})],
+    )
+    payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"].append(
+        {"key": "ymir.triage.ingress_terminal", "value": {"boolValue": True}}
+    )
+    trace_server.ingest_spans(payload)
+    assert root("1" * 32)["attributes"]["temporal.terminal"] == {"boolValue": True}
+    assert root("2" * 32)["attributes"].get("temporal.terminal") is None
+
+
+def test_grouped_view_keeps_unlinked_ingress_and_analysis_runs_distinct(trace_db):
+    issue = "RHEL-42"
+    ingress = f"triage/{issue}"
+    trace_server.ingest_spans(
+        _projection_payload(
+            "1" * 32, ingress, "ingress-run", [("a" * 16, "", "RunActivity:provision_triage_pod", 100, {})]
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            "2" * 32, ingress, "ingress-run", [("b" * 16, "", "RunActivity:publish_triage_finding", 200, {})]
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            "3" * 32,
+            f"{ingress}/analysis/execution",
+            "analysis-run",
+            [_agent_span("c" * 16, "", "TriageAgent", 125)],
+        )
+    )
+
+    spans = trace_server.query_spans(issue, {"view": "grouped", "trace_id": "1" * 32})
+    assert {span["span_id"] for span in spans if span["parent_span_id"]} == {"a" * 16, "b" * 16}
+    assert len(trace_server.query_recent_traces(0, "triage", 10, group_triage=True)) == 2
+
+
+@pytest.mark.parametrize("correlation", ["activity_attribute", "child_span"])
+def test_grouped_view_combines_analysis_with_its_ingress_run(trace_db, correlation):
+    issue = "RHEL-42"
+    ingress = f"triage/{issue}"
+    analysis = f"{ingress}/analysis/execution"
+    ingress_trace, agent_trace, other_ingress_trace, link_trace = (str(i) * 32 for i in range(1, 5))
+    trace_server.ingest_spans(
+        _projection_payload(
+            ingress_trace,
+            ingress,
+            "ingress-run",
+            [("a" * 16, "", "RunActivity:provision_triage_pod", 100, {})],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            other_ingress_trace,
+            ingress,
+            "other-ingress-run",
+            [("b" * 16, "", "RunActivity:provision_triage_pod", 200, {})],
+        )
+    )
+    trace_server.ingest_spans(
+        _projection_payload(
+            agent_trace,
+            analysis,
+            "analysis-run",
+            [
+                _agent_span("c" * 16, "", "TriageAgent", 110),
+                _agent_span("d" * 16, "", "ApplicabilityAgent", 130),
+            ],
+        )
+    )
+    if correlation == "activity_attribute":
+        attributes = {"ymir.triage.ingress_run_id": "ingress-run"}
+        trace_server.ingest_spans(
+            _projection_payload(
+                link_trace,
+                analysis,
+                "analysis-run",
+                [("e" * 16, "", "RunActivity:read_eligibility", 80, attributes)],
+            )
+        )
+    else:
+        trace_server.ingest_spans(
+            _projection_payload(
+                link_trace,
+                analysis,
+                "analysis-run",
+                [("e" * 16, "f" * 16, "RunWorkflow:TriageAnalysisWorkflow", 90, {})],
+            )
+        )
+        trace_server.ingest_spans(
+            _projection_payload(
+                link_trace,
+                ingress,
+                "ingress-run",
+                [("f" * 16, "", "StartChildWorkflow:TriageAnalysisWorkflow", 80, {})],
+            )
+        )
+
+    recent = trace_server.query_recent_traces(0, "triage", 10, group_triage=True)
+    assert len(recent) == 2
+    grouped = trace_server.query_spans(issue, {"view": "grouped", "trace_id": ingress_trace})
+    assert {span["span_id"] for span in grouped} >= {character * 16 for character in "acde"}
+    assert all(span["span_id"] != "b" * 16 for span in grouped)
+    previous_group = trace_server._triage_trace_id(analysis, "analysis-run")
+    for alias in (agent_trace, link_trace, previous_group):
+        assert trace_server.query_spans(issue, {"view": "grouped", "trace_id": alias}) == grouped
+
+
+def test_grouped_view_reads_retained_spans_with_metadata_only_on_activities(trace_db):
+    workflow = "triage/RHEL-306459/analysis/existing-execution"
+    now = time.time_ns()
+    for trace_id, agent, root, wrapper in (
+        ("1" * 32, "TriageAgent", "a" * 16, "b" * 16),
+        ("2" * 32, "ApplicabilityAgent", "c" * 16, "d" * 16),
+    ):
+        payload = _projection_payload(
+            trace_id,
+            workflow,
+            "existing-run",
+            [
+                _agent_span(root, "", agent, now),
+                (wrapper, root, "StartActivity:agent__model_request", now + 1, {}),
+            ],
+        )
+        root_span = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        root_span["attributes"] = root_span["attributes"][2:]
+        trace_server.ingest_spans(payload)
+    trace_db.execute("CREATE TABLE triage_trace_sources (raw_trace_id TEXT)")
+    trace_db.execute("CREATE TABLE triage_trace_members (span_id TEXT)")
+    trace_db.commit()
+
+    trace_server.init_db()
+    recent = trace_server.query_recent_traces(0, None, 10, group_triage=True)
+    assert len(recent) == 1
+    assert recent[0]["num_spans"] == 5
+    assert not trace_db.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'triage_trace_%'").fetchone()
+    spans = trace_server.query_spans("RHEL-306459", {"view": "grouped"})
+    assert {s["name"] for s in spans} == {
+        "TriageWorkflow",
+        "invoke_agent TriageAgent",
+        "invoke_agent ApplicabilityAgent",
+        "StartActivity:agent__model_request",
+    }
 
 
 class TestJsonExporterSerialization:

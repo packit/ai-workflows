@@ -4078,10 +4078,15 @@ async def test_rebuild_repeated_question_not_reasked_when_answered(monkeypatch, 
     async def tools(*args, **kwargs):
         yield []
 
-    # The same typed reason was posted as a clarification before, and a
-    # verified Red Hat employee answered afterwards.
+    # The same clarification was posted before — with the actual findings text
+    # the workflow generates (no typed "Reason:" line exists in real comments)
+    # — and a verified Red Hat employee answered afterwards.
+    findings = (
+        "Dependency RPM discovery for pkg reached its safety limit before all "
+        "installed packages could be resolved to the dep source component."
+    )
     details = _details_with_comments(
-        _adf_ymir_clarification_body(reason="dependency_discovery_incomplete"),
+        _adf_ymir_clarification_body(extra_text=findings),
         "installed_pkgs.log shows dep-1.0, older than required",
     )
     comments = details["fields"]["comment"]["comments"]

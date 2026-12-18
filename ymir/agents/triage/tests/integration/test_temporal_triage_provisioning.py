@@ -243,6 +243,10 @@ def test_openshift_triage_pod_manifest(sustaining, deadline_seconds):
     assert {"name": "TEMPORAL_TASK_QUEUE", "value": pod.task_queue} in worker["env"]
     assert {"name": "MCP_BIND_HOST", "value": "127.0.0.1"} in gateway["env"]
     assert worker["readinessProbe"]["exec"]["command"][-1] == READY_FILE
+    for sidecar, port in ((local_tools, 8001), (gateway, 8000)):
+        probe = sidecar["readinessProbe"]
+        assert probe["timeoutSeconds"] == 5
+        assert probe["exec"]["command"] == ["/bin/bash", "-c", f"exec 3<>/dev/tcp/127.0.0.1/{port}"]
     assert {"name": "YMIR_TRIAGE_ISSUE", "value": pod.jira_issue} in worker["env"]
     assert worker["image"] == "beeai-agent:c10s"
     assert local_tools["image"] == worker["image"]

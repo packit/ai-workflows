@@ -5,6 +5,7 @@ matches the format expected by the trace-server's ``_extract_spans``.
 """
 
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -718,6 +719,8 @@ def test_grouped_view_reads_retained_spans_with_metadata_only_on_activities(trac
         trace_server.ingest_spans(payload)
     trace_db.execute("CREATE TABLE triage_trace_sources (raw_trace_id TEXT)")
     trace_db.execute("CREATE TABLE triage_trace_members (span_id TEXT)")
+    trace_db.execute("UPDATE trace_triage_index_state SET version = 0, dirty = 0")
+    trace_db.execute("DELETE FROM trace_triage_refs")
     trace_db.commit()
 
     trace_server.init_db()
@@ -732,6 +735,167 @@ def test_grouped_view_reads_retained_spans_with_metadata_only_on_activities(trac
         "invoke_agent ApplicabilityAgent",
         "StartActivity:agent__model_request",
     }
+
+
+def test_clean_trace_server_restart_prunes_expired_refs_without_rebuilding(trace_db, monkeypatch):
+    now = time.time_ns()
+    expired = now - (trace_server.RETENTION_DAYS + 1) * 86400 * 10**9
+    for trace_id, start in (("a" * 32, expired), ("b" * 32, now)):
+        trace_server.ingest_spans(
+            _projection_payload(
+                trace_id, "triage/RHEL-42", "run", [_agent_span("c" * 16, "", "TriageAgent", start)]
+            )
+        )
+
+    monkeypatch.setattr(trace_server, "_INDEX_TRIAGE_SPANS", "SELECT unexpected_rebuild()")
+    trace_server.init_db()
+    trace_server.init_db()
+    assert [row[0] for row in trace_db.execute("SELECT trace_id FROM trace_triage_refs")] == ["b" * 32]
+
+
+@pytest.mark.parametrize("legacy_write", ["insert", "replace", "update", "delete"])
+def test_trace_server_rebuilds_after_legacy_writer(trace_db, legacy_write):
+    trace_id = "a" * 32
+    span_id = "b" * 16
+    now = time.time_ns()
+    if legacy_write != "insert":
+        trace_server.ingest_spans(
+            _projection_payload(
+                trace_id, "triage/RHEL-42", "old-run", [_agent_span(span_id, "", "TriageAgent", now)]
+            )
+        )
+
+    # An older image writes only to spans, without loading the indexing UDFs.
+    with sqlite3.connect(trace_server.DB_PATH) as legacy:
+        legacy.execute("PRAGMA recursive_triggers = OFF")
+        if legacy_write in {"insert", "replace"}:
+            workflow = "triage/RHEL-42" if legacy_write == "insert" else "other/workflow"
+            payload = _projection_payload(
+                trace_id, workflow, "new-run", [_agent_span(span_id, "", "TriageAgent", now)]
+            )
+            [span] = _extract_spans(payload)
+            legacy.execute(
+                "INSERT OR REPLACE INTO spans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", span.as_tuple()
+            )
+        elif legacy_write == "update":
+            legacy.execute(
+                """UPDATE spans
+                   SET attributes = json_set(attributes, '$.temporalRunID.stringValue', 'new-run')
+                   WHERE trace_id = ? AND span_id = ?""",
+                (trace_id, span_id),
+            )
+        else:
+            legacy.execute("DELETE FROM spans WHERE trace_id = ? AND span_id = ?", (trace_id, span_id))
+
+    # An up-to-date writer maintains its own spans but must not clear an older writer's dirty flag.
+    trace_server.ingest_spans(
+        _projection_payload(
+            "c" * 32, "triage/RHEL-43", "current-run", [_agent_span("d" * 16, "", "TriageAgent", now)]
+        )
+    )
+    assert trace_db.execute("SELECT dirty FROM trace_triage_index_state").fetchone()[0] == 1
+    trace_server.init_db()
+
+    row = trace_db.execute(
+        "SELECT run_alias FROM trace_triage_refs WHERE trace_id = ?", (trace_id,)
+    ).fetchone()
+    if legacy_write in {"insert", "update"}:
+        assert row[0] == trace_server._triage_trace_id("triage/RHEL-42", "new-run")
+    else:
+        assert row is None
+    assert trace_db.execute("SELECT dirty FROM trace_triage_index_state").fetchone()[0] == 0
+
+
+def test_grouped_reads_do_not_correlate_unrelated_history(trace_db):
+    issue = "RHEL-42"
+    workflow = f"triage/{issue}/analysis/execution"
+    for trace_id, span_id, start in (("a" * 32, "a" * 16, 999), ("b" * 32, "b" * 16, 1100)):
+        payload = _projection_payload(
+            trace_id, workflow, "shared-run", [_agent_span(span_id, "", "TriageAgent", start)]
+        )
+        trace_server.ingest_spans(payload)
+    canonical = trace_server._triage_trace_id(workflow, "shared-run")
+
+    def read_grouped():
+        steps = 0
+
+        def count_steps():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        trace_db.set_progress_handler(count_steps, 100)
+        try:
+            recent = trace_server.query_recent_traces(900, None, 10, group_triage=True)
+            spans = trace_server.query_spans("_", {"view": "grouped", "trace_id": canonical})
+            assert trace_server.query_spans(issue, {"view": "grouped", "last": "1"}) == spans
+        finally:
+            trace_db.set_progress_handler(None, 0)
+        return recent, spans, steps
+
+    recent, spans, steps = read_grouped()
+    assert [entry["trace_id"] for entry in recent] == [canonical]
+    assert {"a" * 16, "b" * 16} <= {span["span_id"] for span in spans}
+    for number in range(1000, 1500):
+        payload = _projection_payload(
+            f"{number:032x}",
+            f"triage/RHEL-{number}/analysis/execution",
+            "old-run",
+            [_agent_span(f"{number:016x}", "", "ApplicabilityAgent", 100)],
+        )
+        trace_server.ingest_spans(payload)
+
+    recent_with_history, spans_with_history, steps_with_history = read_grouped()
+    assert recent_with_history == recent
+    assert spans_with_history == spans
+    assert steps_with_history <= steps + 10
+
+
+def test_request_read_deadline_interrupts_sqlite(trace_db, monkeypatch):
+    # HTTP trace reads get a separate read-only connection with a request deadline.
+    monkeypatch.setattr(trace_server, "_local", threading.local())
+    trace_server._local.query_deadline = time.monotonic() - 1
+    reader = trace_server.get_db()
+    try:
+        with pytest.raises(sqlite3.OperationalError) as error:
+            reader.execute("""
+                WITH RECURSIVE numbers(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 10000)
+                SELECT SUM(n) FROM numbers
+            """).fetchone()
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize(
+    "release_after", [1.5, None], ids=["lock-clears-after-one-second", "lock-outlasts-deadline"]
+)
+def test_trace_read_uses_full_deadline_for_lock_contention(trace_db, monkeypatch, release_after):
+    elapsed = 0.0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        assert not hasattr(trace_server._local, "db")
+        elapsed += seconds
+        if release_after is not None and elapsed >= release_after:
+            trace_db.rollback()
+
+    monkeypatch.setattr(trace_server, "time", flexmock(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(trace_server, "_local", threading.local())
+    trace_db.execute("BEGIN EXCLUSIVE")
+    try:
+        read_traces = trace_server.TraceHandler._read_traces
+        if release_after is not None:
+            assert read_traces(trace_server.query_issues) == []
+            assert release_after <= elapsed < trace_server.QUERY_TIMEOUT_SECONDS
+        else:
+            with pytest.raises(sqlite3.OperationalError) as error:
+                read_traces(trace_server.query_issues)
+            assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            assert elapsed == pytest.approx(trace_server.QUERY_TIMEOUT_SECONDS)
+        assert not hasattr(trace_server._local, "query_deadline")
+    finally:
+        trace_db.rollback()
 
 
 class TestJsonExporterSerialization:

@@ -94,6 +94,8 @@ PORT = int(os.environ.get("TRACE_SERVER_PORT", "8080"))
 LOG_LEVEL = os.environ.get("TRACE_LOG_LEVEL", "INFO").upper()
 MAX_PAYLOAD_SIZE = 100 * 1024 * 1024  # 100 MB
 MAX_LAST_TRACES = 900
+QUERY_TIMEOUT_SECONDS = 5.0
+QUERY_BUSY_RETRY_SECONDS = 0.05
 RETENTION_DAYS = max(1, int(os.environ.get("TRACE_RETENTION_DAYS", "14")))
 TLS_CERT_FILE = os.environ.get("TLS_CERT_FILE", "")
 TLS_KEY_FILE = os.environ.get("TLS_KEY_FILE", "")
@@ -115,15 +117,26 @@ _MIME_TYPES = {
 _STATUS_CODE_NAMES = {"STATUS_CODE_UNSET": 0, "STATUS_CODE_OK": 1, "STATUS_CODE_ERROR": 2}
 _SQL_VAR_LIMIT = 500
 _TEMPORAL_TRIAGE_ID_RE = re.compile(r"triage/([A-Z][A-Z0-9_]*-[0-9]+)(?:/analysis/[^/]+)?")
+_TRIAGE_INDEX_VERSION = 1
 
 _local = threading.local()
 
 
+def _is_sqlite_busy(error: Exception) -> bool:
+    # SQLite may report an extended busy code, such as SQLITE_BUSY_RECOVERY.
+    return (getattr(error, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
+
+
 def get_db() -> sqlite3.Connection:
     if not hasattr(_local, "db"):
-        _local.db = sqlite3.connect(DB_PATH, timeout=30.0)
+        deadline = getattr(_local, "query_deadline", None)
+        if deadline is None:
+            _local.db = sqlite3.connect(DB_PATH, timeout=30.0)
+            _local.db.execute("PRAGMA journal_mode=TRUNCATE")
+        else:
+            _local.db = sqlite3.connect(f"{Path(DB_PATH).resolve().as_uri()}?mode=ro", uri=True, timeout=0)
+            _local.db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         _local.db.row_factory = sqlite3.Row
-        _local.db.execute("PRAGMA journal_mode=TRUNCATE")
     return _local.db
 
 
@@ -146,38 +159,119 @@ def _triage_trace_id(workflow_id: str, run_id: str) -> str:
     return hashlib.sha256(json.dumps([workflow_id, run_id]).encode()).hexdigest()[:32]
 
 
-def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
-    """Group triage for the browser without changing the stored OTLP spans."""
+def _register_triage_functions(db: sqlite3.Connection) -> None:
     db.create_function("temporal_triage_issue", 1, _temporal_triage_issue, deterministic=True)
     db.create_function("triage_trace_id", 2, _triage_trace_id, deterministic=True)
+
+
+_BROWSER_SPANS_VIEW = """
+    CREATE TEMP VIEW IF NOT EXISTS browser_trace_spans AS
+        SELECT * FROM spans
+        WHERE name != 'TriageIngressWorkflow' AND name NOT GLOB '*:TriageIngressWorkflow'
+          AND COALESCE(json_extract(attributes, '$."ymir.triage.ingress_terminal".boolValue'), 0) != 1
+"""
+
+
+_INDEX_TRIAGE_SPANS = """
+    WITH metadata AS (
+        SELECT trace_id, span_id,
+               json_extract(attributes, '$.temporalWorkflowID.stringValue') AS workflow_id,
+               NULLIF(json_extract(attributes, '$.temporalRunID.stringValue'), '') AS run_id,
+               NULLIF(json_extract(attributes, '$."ymir.triage.ingress_run_id".stringValue'), '')
+                   AS ingress_run_id
+        FROM spans WHERE workflow_name = 'TriageWorkflow'
+    )
+    INSERT OR REPLACE INTO trace_triage_refs (trace_id, span_id, jira_issue, run_alias, ingress_alias)
+    SELECT trace_id, span_id, temporal_triage_issue(workflow_id),
+           CASE WHEN run_id IS NOT NULL THEN triage_trace_id(workflow_id, run_id) END,
+           CASE WHEN ingress_run_id IS NOT NULL
+                THEN triage_trace_id('triage/' || temporal_triage_issue(workflow_id), ingress_run_id) END
+    FROM metadata WHERE temporal_triage_issue(workflow_id) IS NOT NULL
+"""
+
+
+def _init_grouped_trace_views(
+    db: sqlite3.Connection, *, since: int | None = None, issue: str | None = None, trace_id: str | None = None
+) -> None:
+    """Resolve candidates through indexes before doing the more expensive run correlation."""
+    _register_triage_functions(db)
     db.executescript("""
-        CREATE TEMP VIEW IF NOT EXISTS browser_trace_spans AS
-            SELECT * FROM spans
-            WHERE name != 'TriageIngressWorkflow' AND name NOT GLOB '*:TriageIngressWorkflow'
-              AND COALESCE(json_extract(attributes, '$."ymir.triage.ingress_terminal".boolValue'), 0) != 1;
-        CREATE TEMP VIEW IF NOT EXISTS grouped_triage_sources AS
-            WITH temporal_spans AS (
-                SELECT trace_id AS raw_trace_id, span_id, parent_span_id, name,
-                       json_extract(attributes, '$.temporalWorkflowID.stringValue') AS workflow_id,
-                       NULLIF(json_extract(attributes, '$.temporalRunID.stringValue'), '') AS run_id,
-                       NULLIF(json_extract(attributes, '$."ymir.triage.ingress_run_id".stringValue'), '')
-                           AS ingress_run_id
-                FROM spans WHERE workflow_name = 'TriageWorkflow'
-            ),
-            executions AS (
-                SELECT *, temporal_triage_issue(workflow_id) AS issue
-                FROM temporal_spans WHERE issue IS NOT NULL
-            ),
-            parent_candidates AS (
+        DROP TABLE IF EXISTS temp.grouped_triage_sources;
+        DROP TABLE IF EXISTS temp.scoped_triage_traces;
+        DROP TABLE IF EXISTS temp.scoped_temporal_spans;
+        DROP VIEW IF EXISTS temp.ungrouped_trace_spans;
+        DROP VIEW IF EXISTS temp.ungrouped_span_issues;
+        DROP TABLE IF EXISTS temp.requested_issue_traces;
+    """)
+    db.execute(_BROWSER_SPANS_VIEW)
+    if issue is not None:
+        db.execute(
+            """CREATE TEMP TABLE requested_issue_traces AS
+               SELECT DISTINCT trace_id FROM span_issues WHERE jira_issue = ?""",
+            (issue,),
+        )
+        db.executescript("""
+            CREATE TEMP VIEW ungrouped_trace_spans AS
+                SELECT s.* FROM requested_issue_traces CROSS JOIN browser_trace_spans s USING (trace_id);
+            CREATE TEMP VIEW ungrouped_span_issues AS
+                SELECT si.* FROM requested_issue_traces CROSS JOIN span_issues si USING (trace_id);
+        """)
+    else:
+        db.executescript("""
+            CREATE TEMP VIEW ungrouped_trace_spans AS SELECT * FROM browser_trace_spans;
+            CREATE TEMP VIEW ungrouped_span_issues AS SELECT * FROM span_issues;
+        """)
+    if since is not None:
+        issue_query = """
+            SELECT DISTINCT r.jira_issue
+            FROM (SELECT DISTINCT trace_id FROM spans INDEXED BY idx_start_time WHERE start_time >= ?) recent
+            CROSS JOIN trace_triage_refs r USING (trace_id)
+        """
+        args = (since,)
+    elif issue is not None:
+        issue_query = """
+            SELECT ? AS jira_issue
+            UNION
+            SELECT DISTINCT r.jira_issue
+            FROM requested_issue_traces
+            CROSS JOIN trace_triage_refs r USING (trace_id)
+        """
+        args = (issue,)
+    else:
+        issue_query = """
+            SELECT jira_issue FROM trace_triage_refs WHERE trace_id = ?
+            UNION SELECT jira_issue FROM trace_triage_refs WHERE run_alias = ?
+            UNION SELECT jira_issue FROM trace_triage_refs WHERE ingress_alias = ?
+        """
+        args = (trace_id, trace_id, trace_id)
+    db.execute(
+        f"""CREATE TEMP TABLE scoped_triage_traces AS
+            SELECT DISTINCT r.trace_id FROM ({issue_query}) issues
+            CROSS JOIN trace_triage_refs r USING (jira_issue)""",  # noqa: S608
+        args,
+    )
+    db.executescript("""
+        -- Copy only the needed metadata so the correlation itself doesn't hold a read lock on the PVC.
+        CREATE TEMP TABLE scoped_temporal_spans AS
+            SELECT s.trace_id AS raw_trace_id, s.span_id, s.parent_span_id, s.name,
+                   json_extract(s.attributes, '$.temporalWorkflowID.stringValue') AS workflow_id,
+                   NULLIF(json_extract(s.attributes, '$.temporalRunID.stringValue'), '') AS run_id,
+                   NULLIF(json_extract(s.attributes, '$."ymir.triage.ingress_run_id".stringValue'), '')
+                       AS ingress_run_id,
+                   r.jira_issue AS issue
+            FROM scoped_triage_traces CROSS JOIN trace_triage_refs r USING (trace_id)
+            CROSS JOIN spans s ON s.trace_id = r.trace_id AND s.span_id = r.span_id;
+        CREATE TEMP TABLE grouped_triage_sources AS
+            WITH parent_candidates AS (
                 -- An analysis activity records the parent even when the client did not start a trace.
                 SELECT workflow_id, run_id, ingress_run_id
-                FROM executions
+                FROM scoped_temporal_spans
                 WHERE name = 'RunActivity:read_eligibility'
                   AND workflow_id != 'triage/' || issue AND ingress_run_id IS NOT NULL
                 UNION ALL
                 -- Older instrumented traces already record the same relationship as a span edge.
                 SELECT child.workflow_id, child.run_id, parent.run_id
-                FROM executions child JOIN executions parent
+                FROM scoped_temporal_spans child JOIN scoped_temporal_spans parent
                   ON parent.raw_trace_id = child.raw_trace_id AND parent.span_id = child.parent_span_id
                 WHERE child.name = 'RunWorkflow:TriageAnalysisWorkflow'
                   AND parent.name = 'StartChildWorkflow:TriageAnalysisWorkflow'
@@ -195,7 +289,7 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
                        CASE WHEN parent.ingress_run_id IS NOT NULL THEN 'triage/' || issue
                             WHEN spans.run_id IS NOT NULL THEN spans.workflow_id END AS workflow_id,
                        COALESCE(parent.ingress_run_id, spans.run_id) AS run_id
-                FROM executions spans LEFT JOIN analysis_parents parent USING (workflow_id, run_id)
+                FROM scoped_temporal_spans spans LEFT JOIN analysis_parents parent USING (workflow_id, run_id)
             )
             SELECT raw_trace_id, triage_trace_id(MIN(workflow_id), MIN(run_id)) AS trace_id,
                    MIN(issue) AS jira_issue,
@@ -207,22 +301,19 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
             GROUP BY raw_trace_id
             HAVING COUNT(DISTINCT issue) = 1
                AND COUNT(DISTINCT workflow_id) = 1 AND COUNT(DISTINCT run_id) = 1;
-        CREATE TEMP VIEW IF NOT EXISTS grouped_trace_spans AS
-            SELECT s.trace_id, s.span_id, s.parent_span_id, s.name, s.start_time, s.end_time,
-                   s.status_code, s.jira_issue, s.agent_type, s.attributes, s.workflow_name,
-                   s.workstream_name
-            FROM browser_trace_spans s WHERE NOT EXISTS (
-                SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id
-            )
-            UNION ALL
+        CREATE UNIQUE INDEX temp.idx_grouped_raw_trace ON grouped_triage_sources(raw_trace_id);
+        CREATE INDEX temp.idx_grouped_previous_trace ON grouped_triage_sources(previous_trace_id);
+        DROP TABLE temp.scoped_temporal_spans;
+        DROP TABLE temp.scoped_triage_traces;
+        CREATE TEMP VIEW IF NOT EXISTS grouped_temporal_spans AS
             SELECT t.trace_id, s.span_id,
                    CASE WHEN EXISTS (
                        SELECT 1 FROM browser_trace_spans parent
                        WHERE parent.trace_id = s.trace_id AND parent.span_id = s.parent_span_id
-                   ) THEN s.parent_span_id ELSE substr(t.trace_id, 17) END,
-                   s.name, s.start_time, s.end_time, s.status_code, t.jira_issue, s.agent_type,
-                   s.attributes, 'TriageWorkflow', s.workstream_name
-            FROM grouped_triage_sources t JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id
+                    ) THEN s.parent_span_id ELSE substr(t.trace_id, 17) END AS parent_span_id,
+                    s.name, s.start_time, s.end_time, s.status_code, t.jira_issue, s.agent_type,
+                    s.attributes, 'TriageWorkflow' AS workflow_name, s.workstream_name
+            FROM grouped_triage_sources t CROSS JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id
             UNION ALL
             SELECT t.trace_id, substr(t.trace_id, 17), '', 'TriageWorkflow', MIN(s.start_time),
                    MAX(s.end_time), 0, t.jira_issue, NULL,
@@ -244,18 +335,90 @@ def _init_grouped_trace_views(db: sqlite3.Connection) -> None:
                    ) THEN '{"temporal.grouped":{"boolValue":true},"temporal.terminal":{"boolValue":true}}'
                      ELSE '{"temporal.grouped":{"boolValue":true}}' END, 'TriageWorkflow',
                    CASE WHEN COUNT(DISTINCT s.workstream_name) = 1 THEN MAX(s.workstream_name) END
-            FROM grouped_triage_sources t JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id
+            FROM grouped_triage_sources t CROSS JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id
             GROUP BY t.trace_id, t.jira_issue;
+        CREATE TEMP VIEW IF NOT EXISTS grouped_trace_spans AS
+            SELECT s.trace_id, s.span_id, s.parent_span_id, s.name, s.start_time, s.end_time,
+                   s.status_code, s.jira_issue, s.agent_type, s.attributes, s.workflow_name,
+                   s.workstream_name
+            FROM ungrouped_trace_spans s WHERE NOT EXISTS (
+                SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id
+            )
+            UNION ALL SELECT * FROM grouped_temporal_spans;
         CREATE TEMP VIEW IF NOT EXISTS grouped_trace_issues AS
             SELECT si.trace_id, si.span_id, si.jira_issue
-            FROM span_issues si JOIN browser_trace_spans s USING (trace_id, span_id)
+            FROM ungrouped_span_issues si CROSS JOIN browser_trace_spans s USING (trace_id, span_id)
             WHERE NOT EXISTS (
                 SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = si.trace_id
             )
             UNION ALL
             SELECT t.trace_id, s.span_id, t.jira_issue
-            FROM grouped_triage_sources t JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id;
+            FROM grouped_triage_sources t CROSS JOIN browser_trace_spans s ON s.trace_id = t.raw_trace_id;
     """)
+
+
+def _init_triage_index(db: sqlite3.Connection) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS trace_triage_refs (
+            trace_id TEXT NOT NULL,
+            span_id TEXT NOT NULL,
+            jira_issue TEXT NOT NULL,
+            run_alias TEXT,
+            ingress_alias TEXT,
+            PRIMARY KEY (trace_id, span_id)
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_triage_refs_issue ON trace_triage_refs(jira_issue, trace_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_triage_refs_run ON trace_triage_refs(run_alias)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_triage_refs_ingress ON trace_triage_refs(ingress_alias)")
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS trace_triage_index_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            version INTEGER NOT NULL,
+            dirty INTEGER NOT NULL
+        )
+    """)
+    db.execute("INSERT OR IGNORE INTO trace_triage_index_state VALUES (1, 0, 1)")
+
+    # Use only built-in SQL so the triggers still run after rolling back to an older writer.
+    # SQLite may not fire DELETE triggers for REPLACE, so the INSERT trigger also checks the old reference.
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS mark_triage_index_on_insert AFTER INSERT ON spans
+        WHEN NEW.workflow_name = 'TriageWorkflow' OR EXISTS (
+            SELECT 1 FROM trace_triage_refs WHERE trace_id = NEW.trace_id AND span_id = NEW.span_id
+        )
+        BEGIN
+            UPDATE trace_triage_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
+        END
+    """)
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS mark_triage_index_on_update
+        AFTER UPDATE OF trace_id, span_id, workflow_name, attributes ON spans
+        WHEN NEW.workflow_name = 'TriageWorkflow' OR EXISTS (
+            SELECT 1 FROM trace_triage_refs WHERE trace_id = OLD.trace_id AND span_id = OLD.span_id
+        )
+        BEGIN
+            UPDATE trace_triage_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
+        END
+    """)
+    db.execute("""
+        CREATE TRIGGER IF NOT EXISTS mark_triage_index_on_delete AFTER DELETE ON spans
+        WHEN EXISTS (
+            SELECT 1 FROM trace_triage_refs WHERE trace_id = OLD.trace_id AND span_id = OLD.span_id
+        )
+        BEGIN
+            UPDATE trace_triage_index_state SET dirty = 1 WHERE id = 1 AND dirty = 0;
+        END
+    """)
+
+
+def _triage_index_needs_rebuild(db: sqlite3.Connection) -> bool:
+    return bool(
+        db.execute(
+            "SELECT version != ? OR dirty FROM trace_triage_index_state WHERE id = 1",
+            (_TRIAGE_INDEX_VERSION,),
+        ).fetchone()[0]
+    )
 
 
 def init_db() -> None:
@@ -327,15 +490,33 @@ def init_db() -> None:
                 "INSERT OR IGNORE INTO span_issues (trace_id, span_id, jira_issue) VALUES (?, ?, ?)",
                 batch,
             )
+    _init_triage_index(db)
+    rebuild_triage_index = _triage_index_needs_rebuild(db)
     cutoff_ns = (int(time.time()) - RETENTION_DAYS * 86400) * 1_000_000_000
     deleted = db.execute(
         "DELETE FROM span_issues WHERE (trace_id, span_id) IN "
         "(SELECT trace_id, span_id FROM spans WHERE start_time < ?)",
         [cutoff_ns],
     ).rowcount
+    if not rebuild_triage_index:
+        # Remove references before deleting spans so normal retention doesn't mark the index dirty.
+        db.execute(
+            "DELETE FROM trace_triage_refs WHERE (trace_id, span_id) IN "
+            "(SELECT trace_id, span_id FROM spans WHERE start_time < ?)",
+            [cutoff_ns],
+        )
     deleted += db.execute("DELETE FROM spans WHERE start_time < ?", [cutoff_ns]).rowcount
     if deleted:
         logger.info("Retention cleanup: removed %d old rows (older than %d days)", deleted, RETENTION_DAYS)
+    if rebuild_triage_index:
+        logger.info("Rebuilding Temporal triage trace lookup")
+        _register_triage_functions(db)
+        db.execute("DELETE FROM trace_triage_refs")
+        db.execute(_INDEX_TRIAGE_SPANS)
+        db.execute(
+            "UPDATE trace_triage_index_state SET version = ?, dirty = 0 WHERE id = 1",
+            (_TRIAGE_INDEX_VERSION,),
+        )
     db.commit()
     db.close()
 
@@ -577,6 +758,10 @@ def ingest_spans(otlp_data: dict) -> int:
         logger.debug("No spans found in OTLP payload")
         return 0
     db = get_db()
+    # Read the flag under the write lock so a concurrent writer can't invalidate the index
+    # between this check and the updates below.
+    db.execute("BEGIN IMMEDIATE")
+    index_was_stale = _triage_index_needs_rebuild(db)
     db.executemany(
         """INSERT OR REPLACE INTO spans
            (trace_id, span_id, parent_span_id, name, start_time, end_time,
@@ -586,6 +771,11 @@ def ingest_spans(otlp_data: dict) -> int:
         [s.as_tuple() for s in spans],
     )
     span_keys = [(s.trace_id, s.span_id) for s in spans]
+    db.executemany("DELETE FROM trace_triage_refs WHERE trace_id = ? AND span_id = ?", span_keys)
+    triage_keys = [(s.trace_id, s.span_id) for s in spans if s.workflow_name == "TriageWorkflow"]
+    if triage_keys:
+        _register_triage_functions(db)
+        db.executemany(_INDEX_TRIAGE_SPANS + " AND trace_id = ? AND span_id = ?", triage_keys)
     db.executemany(
         "DELETE FROM span_issues WHERE trace_id = ? AND span_id = ?",
         span_keys,
@@ -649,6 +839,8 @@ def ingest_spans(otlp_data: dict) -> int:
                     (issue, trace_id),
                 )
 
+    if not index_was_stale:
+        db.execute("UPDATE trace_triage_index_state SET dirty = 0 WHERE id = 1 AND dirty = 1")
     db.commit()
     all_issues = {issue for s in spans for issue in s.jira_issues}
     logger.debug(
@@ -662,11 +854,15 @@ def ingest_spans(otlp_data: dict) -> int:
 def query_issues(*, group_triage: bool = False) -> list[str]:
     db = get_db()
     if group_triage:
-        _init_grouped_trace_views(db)
+        db.execute(_BROWSER_SPANS_VIEW)
         rows = db.execute(
-            """SELECT DISTINCT si.jira_issue FROM span_issues si
-               JOIN browser_trace_spans s USING (trace_id, span_id)
-               ORDER BY si.jira_issue"""
+            """SELECT jira_issue FROM (SELECT DISTINCT jira_issue FROM span_issues) issues
+               WHERE EXISTS (
+                   SELECT 1 FROM span_issues si
+                   CROSS JOIN browser_trace_spans s USING (trace_id, span_id)
+                   WHERE si.jira_issue = issues.jira_issue
+               )
+               ORDER BY jira_issue"""
         )
     else:
         rows = db.execute("SELECT DISTINCT jira_issue FROM span_issues ORDER BY jira_issue")
@@ -686,18 +882,21 @@ def _query_trace_id(db: sqlite3.Connection, trace_id: str, group_triage: bool) -
 
 
 def query_spans(issue: str, params: dict) -> list[dict]:
+    trace_id = params.get("trace_id")
+    if issue == "_" and not trace_id:
+        return []
     db = get_db()
     group_triage = params.get("view") in {"grouped", "agents"}
     if group_triage:
-        _init_grouped_trace_views(db)
+        if issue == "_":
+            _init_grouped_trace_views(db, trace_id=_normalize_hex_id(trace_id, _TRACE_ID_RE))
+        else:
+            _init_grouped_trace_views(db, issue=issue)
     spans_table = "grouped_trace_spans" if group_triage else "spans"
     issues_table = "grouped_trace_issues" if group_triage else "span_issues"
 
     # When issue is '_', query by trace_id directly (no issue association)
     if issue == "_":
-        trace_id = params.get("trace_id")
-        if not trace_id:
-            return []
         trace_id = _query_trace_id(db, trace_id, group_triage)
         query_bindings: list = [trace_id]
         subquery = "SELECT ? AS trace_id"
@@ -852,7 +1051,7 @@ def query_recent_traces(
     db = get_db()
     effective_limit = min(limit, MAX_LAST_TRACES)
     if group_triage:
-        _init_grouped_trace_views(db)
+        _init_grouped_trace_views(db, since=since_ns)
     spans_table = "grouped_trace_spans" if group_triage else "spans"
     issues_table = "grouped_trace_issues" if group_triage else "span_issues"
 
@@ -861,7 +1060,6 @@ def query_recent_traces(
         "parent_span_id = ''",
         "name LIKE '%Workflow'",
         "start_time >= ?",
-        f"EXISTS (SELECT 1 FROM {issues_table} si WHERE si.trace_id = s.trace_id)",  # noqa: S608
     ]
     root_bindings: list = [since_ns]
     wf_filter = workflow.removesuffix("Workflow").lower() if workflow else None
@@ -870,14 +1068,37 @@ def query_recent_traces(
         root_bindings.append(f"%{wf_filter}%")
     root_where = " AND ".join(root_conditions)
 
+    raw_root_filter = " AND EXISTS (SELECT 1 FROM span_issues si WHERE si.trace_id = s.trace_id)"
+    if group_triage:
+        raw_root_filter = """
+            AND EXISTS (SELECT 1 FROM browser_trace_spans visible
+                        WHERE visible.trace_id = s.trace_id AND visible.span_id = s.span_id)
+            AND EXISTS (SELECT 1 FROM span_issues si
+                        CROSS JOIN browser_trace_spans visible USING (trace_id, span_id)
+                        WHERE si.trace_id = s.trace_id)
+            AND NOT EXISTS (SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id)
+        """
     root_rows = db.execute(
         f"""SELECT s.trace_id, s.name, s.start_time, s.end_time, s.status_code, s.workstream_name
-            FROM {spans_table} s
-            WHERE {root_where}
+            FROM spans s INDEXED BY idx_start_time
+            WHERE {root_where}{raw_root_filter}
             ORDER BY s.start_time DESC
             LIMIT ?""",  # noqa: S608
         [*root_bindings, effective_limit],
     ).fetchall()
+    if group_triage:
+        root_rows.extend(
+            db.execute(
+                f"""SELECT s.trace_id, s.name, s.start_time, s.end_time, s.status_code, s.workstream_name
+                    FROM grouped_temporal_spans s
+                    WHERE {root_where}
+                    ORDER BY s.start_time DESC
+                    LIMIT ?""",  # noqa: S608
+                [*root_bindings, effective_limit],
+            ).fetchall()
+        )
+        root_rows.sort(key=lambda row: row["start_time"], reverse=True)
+        root_rows = root_rows[:effective_limit]
 
     root_trace_ids = {r["trace_id"] for r in root_rows}
 
@@ -893,10 +1114,11 @@ def query_recent_traces(
     if group_triage:
         # Projected triage traces have a synthetic root as soon as an agent
         # span can be shown. Check for incomplete roots only on raw traces.
-        inprog_filter += (
-            " AND NOT EXISTS (SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id)"
-        )
-        inprog_spans = "browser_trace_spans s"
+        inprog_filter += """
+            AND EXISTS (SELECT 1 FROM browser_trace_spans visible
+                        WHERE visible.trace_id = s.trace_id AND visible.span_id = s.span_id)
+            AND NOT EXISTS (SELECT 1 FROM grouped_triage_sources t WHERE t.raw_trace_id = s.trace_id)
+        """
         root_spans = "browser_trace_spans"
     inprog_rows = db.execute(
         f"""SELECT s.trace_id, MIN(s.start_time) as first_start,
@@ -1053,6 +1275,8 @@ class TraceHandler(BaseHTTPRequestHandler):
             try:
                 count = ingest_spans(data)
             except Exception as e:
+                if db := getattr(_local, "db", None):
+                    db.rollback()
                 logger.exception("Failed to ingest spans")
                 self._send_json(500, {"error": f"failed to ingest spans: {e}"})
                 return
@@ -1066,6 +1290,7 @@ class TraceHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
         params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        group_triage = params.get("view") in {"grouped", "agents"}
 
         logger.debug("GET %s params=%r", self.path, params)
 
@@ -1102,36 +1327,67 @@ class TraceHandler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 100
             try:
-                traces = query_recent_traces(
-                    since_ns, workflow, limit, group_triage=params.get("view") in {"grouped", "agents"}
+                traces = self._read_traces(
+                    query_recent_traces, since_ns, workflow, limit, group_triage=group_triage
                 )
             except Exception as e:
-                logger.exception("Failed to query recent traces")
-                self._send_json(500, {"error": f"failed to query recent traces: {e}"})
+                self._send_query_error("query recent traces", e)
                 return
             logger.debug("recent_traces returned %d traces", len(traces))
             self._send_json(200, {"traces": traces, "count": len(traces)})
         elif path == "/traces":
             try:
-                issues = query_issues(group_triage=params.get("view") in {"grouped", "agents"})
+                issues = self._read_traces(query_issues, group_triage=group_triage)
             except Exception as e:
-                logger.exception("Failed to query issues")
-                self._send_json(500, {"error": f"failed to query issues: {e}"})
+                self._send_query_error("query issues", e)
                 return
             logger.debug("Listed %d issues", len(issues))
             self._send_json(200, {"issues": issues})
         elif path.startswith("/traces/"):
             issue = path[len("/traces/") :]
             try:
-                spans = query_spans(issue, params)
+                spans = self._read_traces(query_spans, issue, params)
             except Exception as e:
-                logger.exception("Failed to query spans for %s", issue)
-                self._send_json(500, {"error": f"failed to query spans: {e}"})
+                self._send_query_error("query spans", e)
                 return
             self._send_json(200, {"spans": spans, "count": len(spans)})
         else:
             logger.debug("GET %s not found", self.path)
             self._send_json(404, {"error": "not found"})
+
+    @staticmethod
+    def _read_traces(query, *args, **kwargs):
+        deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
+        _local.query_deadline = deadline
+        try:
+            while True:
+                try:
+                    try:
+                        return query(*args, **kwargs)
+                    finally:
+                        db = getattr(_local, "db", None)
+                        if db is not None:
+                            db.close()
+                            del _local.db
+                except sqlite3.OperationalError as error:
+                    if not _is_sqlite_busy(error):
+                        raise
+                    # Retry without keeping any read locks or granting a new execution budget.
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(remaining, QUERY_BUSY_RETRY_SECONDS))
+                    if time.monotonic() >= deadline:
+                        raise
+        finally:
+            del _local.query_deadline
+
+    def _send_query_error(self, operation: str, error: Exception) -> None:
+        if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT or _is_sqlite_busy(error):
+            logger.warning("Could not %s: %s", operation, error)
+            self._send_json(503, {"error": f"could not {operation} before the database deadline"})
+        else:
+            logger.exception("Failed to %s", operation)
+            self._send_json(500, {"error": f"failed to {operation}: {error}"})
 
     def _send_json(self, code: int, data: dict):
         body = json.dumps(data, indent=2).encode()

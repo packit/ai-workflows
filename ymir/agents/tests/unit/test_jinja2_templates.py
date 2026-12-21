@@ -728,6 +728,20 @@ class TestPreliminaryTestingTemplate:
         assert "pkg-1.0-1.el9" in result
         assert "GreenWave" in result
 
+    def test_module_builds_use_redhat_module(self):
+        result = render_template(
+            "preliminary_testing/prompt.j2",
+            _PreliminaryTestingInput(
+                issue_key="RHEL-12345",
+                issue_data="test issue data",
+                build_nvr="example-module-stable-8040020240101120000.abcdef12",
+                jira_pull_requests="[]",
+                current_time=datetime(2025, 1, 1, tzinfo=UTC),
+            ),
+        )
+        assert "redhat-module" in result
+        assert "never query or link them as koji_build" in result
+
     def test_mustache_bug_fixes(self):
         """Verify that former Mustache variable lookups are now literal text."""
         result = render_template(

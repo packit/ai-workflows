@@ -4,7 +4,6 @@ from flexmock import flexmock
 from ymir.common import jira_comments
 from ymir.common.jira_comments import is_ymir_comment, same_question_already_answered
 
-
 YMIR_BOT_EMAIL = "ymir-bot@redhat.com"
 
 
@@ -58,9 +57,7 @@ async def test_same_question_answered_true_for_reply_between_repeated_clarificat
         _ymir_clarification("dependency_discovery_incomplete"),
     ]
     assert (
-        await same_question_already_answered(
-            comments, "10001", reason="dependency_discovery_incomplete"
-        )
+        await same_question_already_answered(comments, "10001", reason="dependency_discovery_incomplete")
         is True
     )
 
@@ -74,9 +71,7 @@ async def test_same_question_answered_true_for_matching_reason():
 
     comments = [_ymir_clarification("dependency_discovery_incomplete"), _human_reply()]
     assert (
-        await same_question_already_answered(
-            comments, "10001", reason="dependency_discovery_incomplete"
-        )
+        await same_question_already_answered(comments, "10001", reason="dependency_discovery_incomplete")
         is True
     )
 
@@ -101,6 +96,7 @@ async def test_same_question_answered_false_without_reference():
 @pytest.mark.asyncio
 async def test_same_question_answered_false_for_new_question():
     """A verified answer to one question does not suppress a different one."""
+
     async def _rh_employee(_account_id):
         return True
 
@@ -108,9 +104,7 @@ async def test_same_question_answered_false_for_new_question():
 
     comments = [_ymir_clarification("active_builds_not_closed"), _human_reply()]
     assert (
-        await same_question_already_answered(
-            comments, "10001", reason="dependency_discovery_incomplete"
-        )
+        await same_question_already_answered(comments, "10001", reason="dependency_discovery_incomplete")
         is False
     )
 
@@ -124,9 +118,7 @@ async def test_same_question_answered_fails_closed_on_unverified_author():
 
     comments = [_ymir_clarification("dependency_discovery_incomplete"), _human_reply()]
     assert (
-        await same_question_already_answered(
-            comments, "10001", reason="dependency_discovery_incomplete"
-        )
+        await same_question_already_answered(comments, "10001", reason="dependency_discovery_incomplete")
         is False
     )
 
@@ -135,9 +127,7 @@ async def test_same_question_answered_fails_closed_on_unverified_author():
 async def test_same_question_answered_false_when_answer_comment_missing():
     comments = [_ymir_clarification("dependency_discovery_incomplete")]
     assert (
-        await same_question_already_answered(
-            comments, "99999", reason="dependency_discovery_incomplete"
-        )
+        await same_question_already_answered(comments, "99999", reason="dependency_discovery_incomplete")
         is False
     )
 
@@ -183,8 +173,6 @@ def test_is_ymir_comment_matches_bot_author_email(monkeypatch):
         is True
     )
     assert (
-        is_ymir_comment(
-            {"body": "bot notice without marker", "author": {"emailAddress": "aorto@redhat.com"}}
-        )
+        is_ymir_comment({"body": "bot notice without marker", "author": {"emailAddress": "aorto@redhat.com"}})
         is False
     )

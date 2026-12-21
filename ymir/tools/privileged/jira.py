@@ -215,6 +215,58 @@ class GetJiraDetailsTool(Tool[GetJiraDetailsToolInput, ToolRunOptions, JSONToolO
 
         return GetJiraDetailsTool._remove_avatar_urls(result)
 
+    @staticmethod
+    async def _complete_comment_thread(
+        session, headers: dict[str, str], issue_key: str, embedded: Any
+    ) -> Any:
+        """Return the complete comment thread, following Jira's pagination.
+
+        ``expand=comments`` embeds only the first page of the comment
+        thread. The triage model reads the thread and the maintainer-answer
+        verifier matches previously asked questions in it, so a partial page
+        must never be treated as the complete history: follow the comment
+        endpoint's pagination metadata until every page is fetched.
+
+        When the embedded page already covers the whole thread (small
+        tickets, mock fixtures) no extra request is made. When Jira does
+        not report a ``total`` there is nothing to paginate against: the
+        embedded page is returned unchanged rather than guessing.
+
+        Fail closed: when the remaining pages cannot be fetched the error
+        propagates, so callers retry instead of working with a partial
+        thread.
+        """
+        embedded = embedded if isinstance(embedded, dict) else {}
+        comments = list(embedded.get("comments") or [])
+        start_at = embedded.get("startAt") or 0
+        total = embedded.get("total")
+        if total is None or start_at + len(comments) >= total:
+            return embedded
+        fetched = start_at + len(comments)
+        while fetched < total:
+            page = await jira_api_get(
+                f"issue/{issue_key}/comment",
+                params={"startAt": fetched, "maxResults": 100},
+                headers=headers,
+                api_version="3",
+                base_url=os.getenv("JIRA_URL"),
+                session=session,
+            )
+            if page.get("startAt") != fetched:
+                raise ValueError(f"Jira returned an unexpected comment offset for {issue_key}")
+            page_comments = page.get("comments") or []
+            if not page_comments or fetched + len(page_comments) > total:
+                raise ValueError(f"Jira returned an incomplete comment page for {issue_key}")
+            comments.extend(page_comments)
+            fetched += len(page_comments)
+        return {
+            **embedded,
+            "startAt": start_at,
+            "maxResults": len(comments),
+            "total": total,
+            "comments": comments,
+        }
+
     async def _run(
         self,
         tool_input: GetJiraDetailsToolInput,
@@ -236,6 +288,13 @@ class GetJiraDetailsTool(Tool[GetJiraDetailsToolInput, ToolRunOptions, JSONToolO
                     base_url=os.getenv("JIRA_URL"),
                     session=session,
                 )
+
+            with tool_error_context(f"Failed to fetch the complete comment history for {issue_key}"):
+                embedded_comment = issue_data.get("fields", {}).get("comment")
+                if embedded_comment is not None:
+                    issue_data["fields"]["comment"] = await self._complete_comment_thread(
+                        session, headers, issue_key, embedded_comment
+                    )
 
             try:
                 remote_links = await jira_api_get(

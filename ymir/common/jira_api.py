@@ -23,6 +23,11 @@ from ymir.common.models import (
 logger = logging.getLogger(__name__)
 _custom_fields_by_url: dict[str, dict[str, str]] = {}
 
+# Name of the Jira group that membership in identifies a Red Hat Employee.
+# Shared by the jira webhook, the triage agent, and (kept in sync manually)
+# the jira issue fetcher.
+RH_EMPLOYEE_GROUP = "Red Hat Employee"
+
 
 class JiraRateLimitError(Exception):
     """Raised for Jira 429 responses so the request can be retried."""
@@ -288,6 +293,32 @@ def decode_issue(
             for comment in fields["comment"]["comments"]
         ],
     )
+
+
+async def is_rh_employee(account_id: str) -> bool:
+    """Check whether a Jira account belongs to the Red Hat Employee group.
+
+    Calls ``GET /rest/api/3/user?expand=groups`` and looks for the
+    :data:`RH_EMPLOYEE_GROUP` group in the response. Returns ``False`` on any
+    error (fail closed) so an author whose employee status cannot be verified
+    is never treated as a verified Red Hat employee.
+    """
+    if not account_id:
+        return False
+    try:
+        user_data = await jira_api_get(
+            "user",
+            params={"accountId": account_id, "expand": "groups"},
+            api_version="3",
+        )
+    except Exception as error:
+        logger.warning("Failed to verify Red Hat Employee status of %s: %s", account_id, error)
+        return False
+    if not isinstance(user_data, dict):
+        return False
+    groups = user_data.get("groups") or {}
+    items = groups.get("items") or []
+    return any(group.get("name") == RH_EMPLOYEE_GROUP for group in items if isinstance(group, dict))
 
 
 async def get_issue(issue_key: str, full: bool = False) -> Issue | FullIssue:

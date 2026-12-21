@@ -43,6 +43,7 @@ from ymir.common.build_verification import (
 from ymir.common.config import load_rhel_config
 from ymir.common.constants import DOWNSTREAM_COMPONENT_CUSTOM_FIELD, FIXED_IN_BUILD_CUSTOM_FIELD, JiraLabels
 from ymir.common.cve import extract_cve_ids
+from ymir.common.jira_comments import same_question_already_answered
 from ymir.common.models import (
     POSTPONED_RESOLUTIONS,
     AlreadyFixedData,
@@ -784,6 +785,7 @@ def _convert_rebase_with_existing_build(output: OutputSchema) -> OutputSchema:
         explanation += f"\n\nTriage summary: {data.triage_summary}"
     return OutputSchema(
         confidence=output.confidence,
+        maintainer_answer_comment_id=output.maintainer_answer_comment_id,
         resolution=Resolution.ALREADY_FIXED,
         data=AlreadyFixedData(
             explanation=explanation,
@@ -835,6 +837,379 @@ def _clarify_existing_rebase_if_applicability_unavailable(state: TriageState) ->
         "Please verify applicability manually before using the existing build for errata processing.",
     )
     return True
+
+
+async def _same_question_already_answered(
+    jira_issue: str,
+    answer_comment_id: str | None,
+    *,
+    reason: str | None = None,
+    findings: str | None = None,
+    available_tools,
+) -> bool:
+    """Fetch the comment thread and delegate to the shared verifier.
+
+    The fetching goes through the gateway's ``get_jira_details`` tool (which
+    honors ``MOCK_JIRA`` and returns the complete, paginated comment
+    thread); the deterministic interpretation of the thread —
+    Ymir-comment detection, verified Red Hat employee authorship, and
+    same-question matching — lives in
+    :func:`ymir.common.jira_comments.same_question_already_answered` so any
+    other agent can reuse it with its own comment source.
+
+    Fail closed: when the comment history cannot be inspected, keep the
+    current behavior (post the clarification) rather than failing the run.
+    """
+    if not answer_comment_id:
+        return False
+    try:
+        details = await run_tool(
+            "get_jira_details",
+            issue_key=jira_issue,
+            available_tools=available_tools,
+        )
+    except (ConnectionError, OSError, TimeoutError, ToolError) as error:
+        logger.warning("Cannot inspect comments of %s for the maintainer answer: %s", jira_issue, error)
+        return False
+    comments = details.get("fields", {}).get("comment", {}).get("comments", [])
+    return await same_question_already_answered(
+        comments,
+        answer_comment_id,
+        reason=reason,
+        findings=findings,
+    )
+
+
+def _rebuild_clarification(
+    state,
+    reason: VerificationReason | None,
+    *,
+    outcome,
+    package: str,
+    pkg_nvr: str | None,
+    pkg_issue_key: str | None,
+    dep_component: str,
+    dep_issue_key: str,
+    fixed_in_build: str,
+    fix_version: str,
+) -> None:
+    """Replace the triage result with the rebuild clarification for ``reason``.
+
+    All texts route through :func:`_request_clarification`, the same method
+    that creates every other clarification, so the caller can read the exact
+    findings text that would be posted back from ``state`` and check whether
+    the question was already asked and answered.
+    """
+    if reason == VerificationReason.TIMESTAMP_COMPARISON_FAILED:
+        # Completion metadata is missing on an otherwise
+        # resolved build — a permanent data gap, not an
+        # outage: request manual verification instead of
+        # retrying forever.
+        logger.warning(
+            f"Completion timestamps unavailable for {package} ({pkg_nvr}) "
+            f"vs {dep_component}; requesting manual verification"
+        )
+        _request_clarification(
+            state,
+            (
+                f"The completion timestamps of the latest build of {package} "
+                f"(Fixed in Build: {pkg_nvr} from {pkg_issue_key}) or of the "
+                f"fixed {dep_component} build (Fixed in Build: "
+                f"{fixed_in_build}) are missing in Brew, and the "
+                f"installed_pkgs.log is unavailable, so the build order "
+                f"cannot be determined automatically."
+            ),
+            (
+                f"Please verify manually whether build {pkg_nvr} was created "
+                f"with {dep_component} {fixed_in_build} or newer. If it was, "
+                f"use that build for errata processing; otherwise confirm a "
+                f"rebuild is required."
+            ),
+        )
+        return
+    if reason == VerificationReason.BUILT_AFTER_FIX_NO_INSTALLED_PKGS_LOG:
+        # Package built after fix but no installed_pkgs.log - needs manual verification
+        logger.info(
+            f"{package} build {pkg_nvr} completed after {dep_component} fix "
+            "but installed_pkgs.log is unavailable. Requesting manual verification."
+        )
+        _request_clarification(
+            state,
+            (
+                f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
+                f"{pkg_issue_key}) was completed after the {dep_component} fix "
+                f"(dependency issue {dep_issue_key}, Fixed in Build: "
+                f"{fixed_in_build}). The build order alone does not prove that "
+                f"the fixed dependency was available in the buildroot, and build "
+                f"logs are unavailable to confirm which "
+                f"dependency version was actually used. Overlapping builds or "
+                f"buildroot tagging delays could mean an older version was used "
+                f"despite the later build time."
+            ),
+            (
+                f"Please verify whether build {pkg_nvr} was created with "
+                f"{dep_component} {fixed_in_build} or newer. If confirmed, "
+                f"mark as "
+                f"Already Fixed and add build {pkg_nvr} to the errata. If the "
+                f"old "
+                f"version was used, proceed with rebuild."
+            ),
+        )
+        return
+    if reason == VerificationReason.ACTIVE_BUILDS_NOT_CLOSED:
+        # Active builds exist but not yet closed - can't trust them yet
+        active_issues = ", ".join(outcome.details.issues)
+        logger.warning(
+            f"Active builds found for {package} ({active_issues}) but not closed. Requesting clarification."
+        )
+        _request_clarification(
+            state,
+            (
+                f"Found active (not yet closed) builds for {package} with "
+                f"'Fixed in Build' set: {active_issues}. These builds exist "
+                f"in Jira but have not been closed/resolved yet, so they may "
+                f"still be rejected or abandoned."
+            ),
+            (
+                f"Please verify whether any of these builds ({active_issues}) "
+                f"actually shipped with {dep_component} {fixed_in_build} or "
+                f"newer. "
+                f"If yes and the build is valid, close the issue and mark as "
+                f"Already Fixed. If the builds are invalid or won't ship, "
+                f"proceed with rebuild."
+            ),
+        )
+        return
+    if reason == VerificationReason.UNRESOLVED_SUBPACKAGE_NEEDS_VERIFICATION:
+        subpkg_list = ", ".join(outcome.details.rpm_names)
+        _request_clarification(
+            state,
+            (
+                f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
+                f"{pkg_issue_key}) contains installed packages from "
+                f"{dep_component} "
+                f"that Brew could not resolve: {subpkg_list}. The installed "
+                "dependency version could not be determined automatically."
+            ),
+            (
+                f"Please verify the installed version of {dep_component} in "
+                f"{subpkg_list} for build {pkg_nvr}. If it is {fixed_in_build} "
+                "or newer, mark as Already Fixed; otherwise proceed with rebuild."
+            ),
+        )
+        return
+    if reason == VerificationReason.SUBPACKAGE_MATCH_NEEDS_VERIFICATION:
+        subpkg_list = ", ".join(outcome.details.rpm_names)
+        logger.info(
+            f"{package} build {pkg_nvr} has fixed dependency version "
+            f"but matched via subpackage(s): {subpkg_list}. "
+            f"Requesting manual verification."
+        )
+        _request_clarification(
+            state,
+            (
+                f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
+                f"{pkg_issue_key}) was built with {dep_component} at the "
+                f"required "
+                f"version or newer ({fixed_in_build}). The {dep_component} "
+                f"component produces multiple binary packages. The following "
+                f"installed packages from this source RPM were found: "
+                f"{subpkg_list}. We cannot automatically determine which of "
+                f"these packages carry the fixed code."
+            ),
+            (
+                f"Please verify whether the installed packages ({subpkg_list}) "
+                f"from {dep_component} {fixed_in_build} contain the fix "
+                f"for this issue. If confirmed, mark as Already Fixed and add "
+                f"build {pkg_nvr} to the errata. If the fix is in a different "
+                f"binary package from {dep_component} that was not installed, "
+                f"proceed with rebuild."
+            ),
+        )
+        return
+    if reason == VerificationReason.PARTIAL_ARCHITECTURE_COVERAGE:
+        # Dependency found in some architectures but not others
+        logger.warning(
+            f"Partial architecture coverage for {package} build {pkg_nvr}. "
+            f"Dependency missing from some arch logs."
+        )
+        _request_clarification(
+            state,
+            (
+                f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
+                f"{pkg_issue_key}) has incomplete architecture evidence for "
+                f"the {dep_component} dependency. One or more architecture logs "
+                f"are missing, or the dependency could only be identified in a "
+                f"subset of the available logs."
+            ),
+            (
+                "Please manually inspect installed_pkgs.log for all "
+                f"architectures of "
+                f"{pkg_nvr} to verify which {dep_component} version was actually "
+                f"used across all architectures. If all archs used "
+                f"{fixed_in_build} "
+                f"or newer, mark as Already Fixed. Otherwise, rebuild."
+            ),
+        )
+        return
+    if reason == VerificationReason.ARCHITECTURE_DEPENDENCY_CONFLICT:
+        # Different architectures have different dependency versions
+        logger.warning(
+            f"Architecture dependency conflict for {package} build {pkg_nvr}. Different buildroots used."
+        )
+        _request_clarification(
+            state,
+            (
+                f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
+                f"{pkg_issue_key}) shows different {dep_component} versions "
+                f"across architectures. This indicates different buildroots were "
+                f"used, which can happen with long builds or buildroot updates."
+            ),
+            (
+                f"Please inspect installed_pkgs.log for {pkg_nvr} across "
+                f"architectures to determine which {dep_component} version was "
+                f"used. Mark as Already Fixed only if ALL architectures used "
+                f"{fixed_in_build} or newer. If any architecture used an older "
+                f"version, rebuild the affected architectures."
+            ),
+        )
+        return
+    if reason == VerificationReason.NO_BUILDS_FOUND:
+        logger.info(
+            f"No builds found for {package} in {fix_version}. "
+            f"All builds belonged to other packages after filtering."
+        )
+        _request_clarification(
+            state,
+            (
+                f"No valid builds found for {package} in {fix_version}. "
+                f"All builds referenced in Jira belonged to other packages "
+                f"when verified in Brew, suggesting a data inconsistency or "
+                f"incorrect component naming."
+            ),
+            (
+                f"Please verify if {package} has a valid completed build "
+                f"in {fix_version}. If no build exists, proceed with rebuild. "
+                f"If builds exist but are misattributed in Jira, correct the "
+                f"Jira records and re-run triage."
+            ),
+        )
+        return
+    if reason == VerificationReason.INVALID_BUILD_RECORDS:
+        rejected_issues = ", ".join(outcome.details.issues)
+        logger.warning(f"Closed build records for {package} could not be verified: {rejected_issues}")
+        _request_clarification(
+            state,
+            (
+                f"One or more closed build references for {package} in Jira "
+                f"could not be validated ({rejected_issues}). Missing, malformed, "
+                f"or mismatched Brew metadata prevents automated verification."
+            ),
+            (
+                f"Please verify the builds referenced in {rejected_issues} "
+                f"and confirm whether {package} has a valid completed build "
+                f"with {dep_component} {fixed_in_build} or newer. If the "
+                f"build records are incorrect, proceed with rebuild."
+            ),
+        )
+        return
+    if reason == VerificationReason.INVALID_DEPENDENCY_EVIDENCE:
+        evidence_problems = ", ".join(outcome.details.references)
+        _request_clarification(
+            state,
+            (
+                f"The build or installed-package evidence for {package} in "
+                f"{fix_version} is invalid or incomplete: {evidence_problems}."
+            ),
+            (
+                f"Please inspect the Brew metadata and installed_pkgs.log for "
+                f"{pkg_nvr or package}, then confirm whether it used "
+                f"{dep_component} {fixed_in_build} or newer."
+            ),
+        )
+        return
+    if reason == VerificationReason.DEPENDENCY_DISCOVERY_INCOMPLETE:
+        _request_clarification(
+            state,
+            (
+                f"Dependency RPM discovery for {package} reached its safety "
+                f"limit before all installed packages could be resolved to "
+                f"the {dep_component} source component."
+            ),
+            (
+                f"Please inspect installed_pkgs.log for {pkg_nvr or package} "
+                f"and confirm whether it used {dep_component} "
+                f"{fixed_in_build} or newer."
+            ),
+        )
+        return
+    if reason == VerificationReason.BUILDS_NOT_IN_STREAM:
+        # Every completed-build reference on the ticket
+        # points at another stream: the fix version and
+        # the references contradict each other.
+        references = ", ".join(outcome.details.references)
+        logger.warning(
+            f"All completed-build references of {package} in {fix_version} "
+            f"point at another stream: {references}; requesting clarification"
+        )
+        _request_clarification(
+            state,
+            (
+                f"The completed-build references of {package} in {fix_version} "
+                f"({references}) all point at builds outside this ticket's "
+                f"release stream, so none of them can verify whether the fix "
+                f"shipped here."
+            ),
+            (
+                f"Please correct the Fixed in Build references on the issues "
+                f"listed above to builds of the {fix_version} stream, or "
+                f"confirm a rebuild is required."
+            ),
+        )
+        return
+    if reason == VerificationReason.FIX_IN_PROGRESS_IN_STREAM:
+        # The referenced build is only in candidate/gate-stage
+        # tags: a fix is being worked on in this stream — stop
+        # and tell the user instead of verifying it as shipped.
+        tags = ", ".join(outcome.details.tags)
+        logger.info(
+            f"Fix for {package} appears in progress in {fix_version} ({tags}); requesting clarification"
+        )
+        _request_clarification(
+            state,
+            (
+                f"The latest completed build of {package} in {fix_version} "
+                f"is only tagged into {tags}: the fix appears to be "
+                f"in progress in that stream, not shipped."
+            ),
+            (
+                f"Please verify whether {package} should wait for that "
+                f"build to reach a pending/release tag; you may have "
+                f"to update the referencing issue or its errata once "
+                f"the fix ships."
+            ),
+        )
+        return
+    # Any other None result carries a reason we do not
+    # specifically handle. Never default to a rebuild
+    # verdict from an unhandled outcome.
+    logger.error(f"Unexpected None result with reason={reason} for {package}")
+    _request_clarification(
+        state,
+        (
+            f"Verification of whether {package} in {fix_version} was "
+            f"already rebuilt with the fixed {dep_component} dependency "
+            f"(issue {dep_issue_key}, Fixed in Build: {fixed_in_build}) "
+            f"returned an unhandled outcome: {reason}."
+        ),
+        (
+            f"Please verify the existing builds of {package} in "
+            f"{fix_version} and whether any already contains "
+            f"{dep_component} {fixed_in_build} or newer before "
+            f"proceeding with another rebuild."
+        ),
+    )
+    return
 
 
 def _jira_issue_not_accessible(error: Exception) -> bool:
@@ -1779,6 +2154,24 @@ async def verify_already_fixed(state: TriageState, gateway_tools) -> None:
     )
     if clarification is not None:
         findings, additional_info_needed = clarification
+        # The cross-check always runs. Only when it falls back to the
+        # same clarification question a verified Red Hat employee
+        # already answered do we keep the model's answer-informed
+        # result instead of re-asking the question (which would loop).
+        if await _same_question_already_answered(
+            state.jira_issue,
+            state.triage_result.maintainer_answer_comment_id,
+            findings=findings,
+            available_tools=gateway_tools,
+        ):
+            logger.info(
+                "The already-fixed clarification for %s was already asked and answered "
+                "(maintainer answer comment %s) — keeping the model's result",
+                state.jira_issue,
+                state.triage_result.maintainer_answer_comment_id,
+            )
+            logger.info(f"already-fixed build {package_nvr} accepted for {state.jira_issue}")
+            return
         logger.info(f"already-fixed build {package_nvr!r} for {state.jira_issue} not verified: {findings}")
         _request_clarification(
             state,
@@ -1991,338 +2384,50 @@ async def verify_rebuild_buildroot(state: TriageState, gateway_tools) -> None:
                 )
                 append_verification_report()
                 return
+            # The clarification is only posted when the question is
+            # new: when the verification fell back to the same
+            # clarification a verified Red Hat employee already
+            # answered, the model's answer-informed result stands and
+            # the flow continues to the buildroot check.
             if needs_clarification:
-                cve_id = getattr(data, "cve_id", None) or ""
-
-                if reason == VerificationReason.TIMESTAMP_COMPARISON_FAILED:
-                    # Completion metadata is missing on an otherwise
-                    # resolved build — a permanent data gap, not an
-                    # outage: request manual verification instead of
-                    # retrying forever.
-                    logger.warning(
-                        f"Completion timestamps unavailable for {package} ({pkg_nvr}) "
-                        f"vs {dep_component}; requesting manual verification"
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"The completion timestamps of the latest build of {package} "
-                            f"(Fixed in Build: {pkg_nvr} from {pkg_issue_key}) or of the "
-                            f"fixed {dep_component} build (Fixed in Build: "
-                            f"{fixed_in_build}) are missing in Brew, and the "
-                            f"installed_pkgs.log is unavailable, so the build order "
-                            f"cannot be determined automatically."
-                        ),
-                        (
-                            f"Please verify manually whether build {pkg_nvr} was created "
-                            f"with {dep_component} {fixed_in_build} or newer. If it was, "
-                            f"use that build for errata processing; otherwise confirm a "
-                            f"rebuild is required."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.BUILT_AFTER_FIX_NO_INSTALLED_PKGS_LOG:
-                    # Package built after fix but no installed_pkgs.log - needs manual verification
-                    logger.info(
-                        f"{package} build {pkg_nvr} completed after {dep_component} fix "
-                        "but installed_pkgs.log is unavailable. Requesting manual verification."
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                            f"{pkg_issue_key}) was completed after the {dep_component} fix "
-                            f"(dependency issue {dep_issue_key}, Fixed in Build: "
-                            f"{fixed_in_build}). The build order alone does not prove that "
-                            f"the fixed dependency was available in the buildroot, and build "
-                            f"logs are unavailable to confirm which "
-                            f"dependency version was actually used. Overlapping builds or "
-                            f"buildroot tagging delays could mean an older version was used "
-                            f"despite the later build time."
-                        ),
-                        (
-                            f"Please verify whether build {pkg_nvr} was created with "
-                            f"{dep_component} {fixed_in_build} or newer. If confirmed, "
-                            f"mark as "
-                            f"Already Fixed and add build {pkg_nvr} to the errata. If the "
-                            f"old "
-                            f"version was used, proceed with rebuild."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.ACTIVE_BUILDS_NOT_CLOSED:
-                    # Active builds exist but not yet closed - can't trust them yet
-                    active_issues = ", ".join(outcome.details.issues)
-                    logger.warning(
-                        f"Active builds found for {package} ({active_issues}) but not closed. "
-                        f"Requesting clarification."
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"Found active (not yet closed) builds for {package} with "
-                            f"'Fixed in Build' set: {active_issues}. These builds exist "
-                            f"in Jira but have not been closed/resolved yet, so they may "
-                            f"still be rejected or abandoned."
-                        ),
-                        (
-                            f"Please verify whether any of these builds ({active_issues}) "
-                            f"actually shipped with {dep_component} {fixed_in_build} or "
-                            f"newer. "
-                            f"If yes and the build is valid, close the issue and mark as "
-                            f"Already Fixed. If the builds are invalid or won't ship, "
-                            f"proceed with rebuild."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.UNRESOLVED_SUBPACKAGE_NEEDS_VERIFICATION:
-                    subpkg_list = ", ".join(outcome.details.rpm_names)
-                    _request_clarification(
-                        state,
-                        (
-                            f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                            f"{pkg_issue_key}) contains installed packages from "
-                            f"{dep_component} "
-                            f"that Brew could not resolve: {subpkg_list}. The installed "
-                            "dependency version could not be determined automatically."
-                        ),
-                        (
-                            f"Please verify the installed version of {dep_component} in "
-                            f"{subpkg_list} for build {pkg_nvr}. If it is {fixed_in_build} "
-                            "or newer, mark as Already Fixed; otherwise proceed with rebuild."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.SUBPACKAGE_MATCH_NEEDS_VERIFICATION:
-                    subpkg_list = ", ".join(outcome.details.rpm_names)
-                    logger.info(
-                        f"{package} build {pkg_nvr} has fixed dependency version "
-                        f"but matched via subpackage(s): {subpkg_list}. "
-                        f"Requesting manual verification."
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                            f"{pkg_issue_key}) was built with {dep_component} at the "
-                            f"required "
-                            f"version or newer ({fixed_in_build}). The {dep_component} "
-                            f"component produces multiple binary packages. The following "
-                            f"installed packages from this source RPM were found: "
-                            f"{subpkg_list}. We cannot automatically determine which of "
-                            f"these packages carry the fixed code."
-                        ),
-                        (
-                            f"Please verify whether the installed packages ({subpkg_list}) "
-                            f"from {dep_component} {fixed_in_build} contain the fix "
-                            f"for this issue. If confirmed, mark as Already Fixed and add "
-                            f"build {pkg_nvr} to the errata. If the fix is in a different "
-                            f"binary package from {dep_component} that was not installed, "
-                            f"proceed with rebuild."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.PARTIAL_ARCHITECTURE_COVERAGE:
-                    # Dependency found in some architectures but not others
-                    logger.warning(
-                        f"Partial architecture coverage for {package} build {pkg_nvr}. "
-                        f"Dependency missing from some arch logs."
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                            f"{pkg_issue_key}) has incomplete architecture evidence for "
-                            f"the {dep_component} dependency. One or more architecture logs "
-                            f"are missing, or the dependency could only be identified in a "
-                            f"subset of the available logs."
-                        ),
-                        (
-                            "Please manually inspect installed_pkgs.log for all "
-                            f"architectures of "
-                            f"{pkg_nvr} to verify which {dep_component} version was actually "
-                            f"used across all architectures. If all archs used "
-                            f"{fixed_in_build} "
-                            f"or newer, mark as Already Fixed. Otherwise, rebuild."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.ARCHITECTURE_DEPENDENCY_CONFLICT:
-                    # Different architectures have different dependency versions
-                    logger.warning(
-                        f"Architecture dependency conflict for {package} build {pkg_nvr}. "
-                        f"Different buildroots used."
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"The latest build of {package} (Fixed in Build: {pkg_nvr} from "
-                            f"{pkg_issue_key}) shows different {dep_component} versions "
-                            f"across architectures. This indicates different buildroots were "
-                            f"used, which can happen with long builds or buildroot updates."
-                        ),
-                        (
-                            f"Please inspect installed_pkgs.log for {pkg_nvr} across "
-                            f"architectures to determine which {dep_component} version was "
-                            f"used. Mark as Already Fixed only if ALL architectures used "
-                            f"{fixed_in_build} or newer. If any architecture used an older "
-                            f"version, rebuild the affected architectures."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.NO_BUILDS_FOUND:
-                    logger.info(
-                        f"No builds found for {package} in {fix_version}. "
-                        f"All builds belonged to other packages after filtering."
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"No valid builds found for {package} in {fix_version}. "
-                            f"All builds referenced in Jira belonged to other packages "
-                            f"when verified in Brew, suggesting a data inconsistency or "
-                            f"incorrect component naming."
-                        ),
-                        (
-                            f"Please verify if {package} has a valid completed build "
-                            f"in {fix_version}. If no build exists, proceed with rebuild. "
-                            f"If builds exist but are misattributed in Jira, correct the "
-                            f"Jira records and re-run triage."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.INVALID_BUILD_RECORDS:
-                    rejected_issues = ", ".join(outcome.details.issues)
-                    logger.warning(
-                        f"Closed build records for {package} could not be verified: {rejected_issues}"
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"One or more closed build references for {package} in Jira "
-                            f"could not be validated ({rejected_issues}). Missing, malformed, "
-                            f"or mismatched Brew metadata prevents automated verification."
-                        ),
-                        (
-                            f"Please verify the builds referenced in {rejected_issues} "
-                            f"and confirm whether {package} has a valid completed build "
-                            f"with {dep_component} {fixed_in_build} or newer. If the "
-                            f"build records are incorrect, proceed with rebuild."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.INVALID_DEPENDENCY_EVIDENCE:
-                    evidence_problems = ", ".join(outcome.details.references)
-                    _request_clarification(
-                        state,
-                        (
-                            f"The build or installed-package evidence for {package} in "
-                            f"{fix_version} is invalid or incomplete: {evidence_problems}."
-                        ),
-                        (
-                            f"Please inspect the Brew metadata and installed_pkgs.log for "
-                            f"{pkg_nvr or package}, then confirm whether it used "
-                            f"{dep_component} {fixed_in_build} or newer."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.DEPENDENCY_DISCOVERY_INCOMPLETE:
-                    _request_clarification(
-                        state,
-                        (
-                            f"Dependency RPM discovery for {package} reached its safety "
-                            f"limit before all installed packages could be resolved to "
-                            f"the {dep_component} source component."
-                        ),
-                        (
-                            f"Please inspect installed_pkgs.log for {pkg_nvr or package} "
-                            f"and confirm whether it used {dep_component} "
-                            f"{fixed_in_build} or newer."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.BUILDS_NOT_IN_STREAM:
-                    # Every completed-build reference on the ticket
-                    # points at another stream: the fix version and
-                    # the references contradict each other.
-                    references = ", ".join(outcome.details.references)
-                    logger.warning(
-                        f"All completed-build references of {package} in {fix_version} "
-                        f"point at another stream: {references}; requesting clarification"
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"The completed-build references of {package} in {fix_version} "
-                            f"({references}) all point at builds outside this ticket's "
-                            f"release stream, so none of them can verify whether the fix "
-                            f"shipped here."
-                        ),
-                        (
-                            f"Please correct the Fixed in Build references on the issues "
-                            f"listed above to builds of the {fix_version} stream, or "
-                            f"confirm a rebuild is required."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                if reason == VerificationReason.FIX_IN_PROGRESS_IN_STREAM:
-                    # The referenced build is only in candidate/gate-stage
-                    # tags: a fix is being worked on in this stream — stop
-                    # and tell the user instead of verifying it as shipped.
-                    tags = ", ".join(outcome.details.tags)
-                    logger.info(
-                        f"Fix for {package} appears in progress in {fix_version} "
-                        f"({tags}); requesting clarification"
-                    )
-                    _request_clarification(
-                        state,
-                        (
-                            f"The latest completed build of {package} in {fix_version} "
-                            f"is only tagged into {tags}: the fix appears to be "
-                            f"in progress in that stream, not shipped."
-                        ),
-                        (
-                            f"Please verify whether {package} should wait for that "
-                            f"build to reach a pending/release tag; you may have "
-                            f"to update the referencing issue or its errata once "
-                            f"the fix ships."
-                        ),
-                    )
-                    append_verification_report()
-                    return
-                # Any other None result carries a reason we do not
-                # specifically handle. Never default to a rebuild
-                # verdict from an unhandled outcome.
-                logger.error(f"Unexpected None result with reason={reason} for {package}")
-                _request_clarification(
+                model_result = state.triage_result
+                _rebuild_clarification(
                     state,
-                    (
-                        f"Verification of whether {package} in {fix_version} was "
-                        f"already rebuilt with the fixed {dep_component} dependency "
-                        f"(issue {dep_issue_key}, Fixed in Build: {fixed_in_build}) "
-                        f"returned an unhandled outcome: {reason}."
-                    ),
-                    (
-                        f"Please verify the existing builds of {package} in "
-                        f"{fix_version} and whether any already contains "
-                        f"{dep_component} {fixed_in_build} or newer before "
-                        f"proceeding with another rebuild."
-                    ),
+                    reason,
+                    outcome=outcome,
+                    package=package,
+                    pkg_nvr=pkg_nvr,
+                    pkg_issue_key=pkg_issue_key,
+                    dep_component=dep_component,
+                    dep_issue_key=dep_issue_key,
+                    fixed_in_build=fixed_in_build,
+                    fix_version=fix_version,
                 )
-                append_verification_report()
-                return
+                # The clarification result now carries the exact
+                # findings text that would be posted — the typed reason
+                # never appears in the posted comment — so the matcher
+                # keys on the findings (it needs only its beginning).
+                clarification_answered = reason is not None and await _same_question_already_answered(
+                    state.jira_issue,
+                    model_result.maintainer_answer_comment_id,
+                    reason=reason.value,
+                    findings=state.triage_result.data.findings,
+                    available_tools=gateway_tools,
+                )
+                if clarification_answered:
+                    logger.info(
+                        "The rebuild clarification (reason=%s) for %s was already asked and "
+                        "answered (maintainer answer comment %s) — keeping the model's result",
+                        reason.value,
+                        state.jira_issue,
+                        model_result.maintainer_answer_comment_id,
+                    )
+                    # Keep the model's answer-informed result and
+                    # continue to the buildroot check.
+                    state.triage_result = model_result
+                else:
+                    append_verification_report()
+                    return
         except TransientInfrastructureError:
             logger.warning("Transient rebuild verification failure for %s; retrying", package)
             raise

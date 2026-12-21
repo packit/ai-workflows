@@ -2429,3 +2429,137 @@ async def test_eligibility_modular_filters_nonmodular_duplicates():
     result = (await CheckCveTriageEligibilityTool().run(input={"issue_key": "RHEL-12345"})).result
     assert result["eligibility"] == TriageEligibility.IMMEDIATELY
     assert result["duplicate_of"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_jira_details_fetches_all_comment_pages():
+    """Long tickets: the embedded comment page is only the first page, so the
+    tool must follow the comment endpoint's pagination to expose the complete
+    ordered thread to the model and the answer verifier."""
+    issue_key = "RHEL-12345"
+    issue_data = {
+        "key": issue_key,
+        "id": "12345",
+        "fields": {
+            "summary": "Test issue",
+            "comment": {
+                "comments": [{"id": "1"}, {"id": "2"}],
+                "startAt": 0,
+                "maxResults": 2,
+                "total": 4,
+            },
+        },
+    }
+    requested_pages = []
+    second_page = {
+        "comments": [{"id": "3"}, {"id": "4"}],
+        "startAt": 2,
+        "maxResults": 100,
+        "total": 4,
+    }
+
+    async def get(path, **kwargs):
+        if path == f"issue/{issue_key}":
+            return issue_data
+        if path == f"issue/{issue_key}/remotelink":
+            return []
+        if path == f"issue/{issue_key}/comment":
+            requested_pages.append(kwargs["params"])
+            return second_page
+        raise AssertionError(f"Unexpected Jira path: {path}")
+
+    flexmock(jira_tools).should_receive("jira_api_get").replace_with(get)
+
+    result = (await GetJiraDetailsTool().run(input={"issue_key": issue_key})).result
+
+    assert requested_pages == [{"startAt": 2, "maxResults": 100}]
+    comment = result["fields"]["comment"]
+    assert [c["id"] for c in comment["comments"]] == ["1", "2", "3", "4"]
+    assert comment["total"] == 4
+    assert comment["maxResults"] == 4
+    assert comment["startAt"] == 0
+
+
+@pytest.mark.asyncio
+async def test_get_jira_details_skips_comment_pages_when_embedded_is_complete():
+    """Small tickets: the embedded page already covers the whole thread, so no
+    extra comment-page request is made."""
+    issue_key = "RHEL-12345"
+    issue_data = {
+        "key": issue_key,
+        "id": "12345",
+        "fields": {
+            "summary": "Test issue",
+            "comment": {
+                "comments": [{"id": "1"}],
+                "startAt": 0,
+                "maxResults": 1,
+                "total": 1,
+            },
+        },
+    }
+    requested_paths = []
+
+    async def get(path, **kwargs):
+        requested_paths.append(path)
+        if path == f"issue/{issue_key}":
+            return issue_data
+        if path == f"issue/{issue_key}/remotelink":
+            return []
+        raise AssertionError(f"Unexpected Jira path: {path}")
+
+    flexmock(jira_tools).should_receive("jira_api_get").replace_with(get)
+
+    result = (await GetJiraDetailsTool().run(input={"issue_key": issue_key})).result
+
+    assert requested_paths == [f"issue/{issue_key}", f"issue/{issue_key}/remotelink"]
+    assert result["fields"]["comment"]["comments"] == [{"id": "1"}]
+
+
+@pytest.mark.asyncio
+async def test_get_jira_details_keeps_embedded_comments_when_total_unknown():
+    """Without pagination metadata there is nothing to page through: keep the
+    embedded comments instead of guessing (mock fixtures without totals)."""
+    issue_key = "RHEL-12345"
+    issue_data = {
+        "key": issue_key,
+        "id": "12345",
+        "fields": {"summary": "Test issue", "comment": {"comments": [{"id": "1"}]}},
+    }
+    requested_paths = []
+
+    async def get(path, **kwargs):
+        requested_paths.append(path)
+        if path == f"issue/{issue_key}":
+            return issue_data
+        if path == f"issue/{issue_key}/remotelink":
+            return []
+        raise AssertionError(f"Unexpected Jira path: {path}")
+
+    flexmock(jira_tools).should_receive("jira_api_get").replace_with(get)
+
+    result = (await GetJiraDetailsTool().run(input={"issue_key": issue_key})).result
+
+    assert requested_paths == [f"issue/{issue_key}", f"issue/{issue_key}/remotelink"]
+    assert result["fields"]["comment"] == {"comments": [{"id": "1"}]}
+
+
+@pytest.mark.asyncio
+async def test_complete_comment_thread_fails_closed_on_incomplete_page():
+    """A page that stops short of the reported total is an error, not a
+    silently truncated thread."""
+    embedded = {
+        "comments": [{"id": "1"}, {"id": "2"}],
+        "startAt": 0,
+        "maxResults": 2,
+        "total": 5,
+    }
+
+    async def get(path, **kwargs):
+        assert path == "issue/RHEL-1/comment"
+        return {"comments": [], "startAt": kwargs["params"]["startAt"], "maxResults": 100, "total": 5}
+
+    flexmock(jira_tools).should_receive("jira_api_get").replace_with(get)
+
+    with pytest.raises(ValueError):
+        await GetJiraDetailsTool._complete_comment_thread(None, {}, "RHEL-1", embedded)

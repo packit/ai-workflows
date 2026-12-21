@@ -710,6 +710,18 @@ class TriageOutputSchema(BaseModel):
     confidence: ConfidenceAssessment | None = Field(
         default=None, description="Confidence in target-source applicability; None means unassessed"
     )
+    maintainer_answer_comment_id: str | None = Field(
+        default=None,
+        description=(
+            "ID of the Jira comment whose content is a human maintainer's answer "
+            "to a previous Ymir clarification-needed question, used as evidence "
+            "for this resolution. The workflow verifies that the comment exists "
+            "and that its author is a Red Hat employee before suppressing the "
+            "repeated clarification question (the deterministic verifications "
+            "still run). Do NOT reference a Ymir/automation comment, and do NOT "
+            "set it for metadata corrections (fix the Jira fields instead)"
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod

@@ -1,8 +1,12 @@
 **Output Format**
 
 Return an object with `resolution` and a `data` object matching the chosen
-resolution. Include all required resolution data. If validation reports an
-error, correct the object and submit it again.
+resolution. Include all required resolution data. You may also include the
+optional top-level string field `maintainer_answer_comment_id` — set it to
+the `id` of the Jira comment whose content answered a previous Ymir
+clarification-needed question and that you used as evidence for this
+resolution; leave it unset when no such answer was used. If validation
+reports an error, correct the object and submit it again.
 
 Examples:
 

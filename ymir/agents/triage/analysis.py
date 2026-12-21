@@ -44,6 +44,7 @@ from ymir.tools.unprivileged.text import SearchTextTool, ViewTool
 from ymir.tools.unprivileged.version_mapper import VersionMapperTool
 
 RETRY_POLICY = RetryPolicy(maximum_attempts=2)
+APPLICABILITY_RETRY_POLICY = RetryPolicy(maximum_attempts=1)
 
 
 @dataclass
@@ -170,9 +171,14 @@ triage_model_agent: Agent[TriageRunContext, TriageOutputSchema]
 applicability_agent: Agent[TriageRunContext, AssessedApplicabilityResult]
 
 
-async def _execute(fn, *args):
+async def _execute(
+    fn,
+    *args,
+    start_to_close_timeout: timedelta = timedelta(minutes=10),
+    retry_policy: RetryPolicy = RETRY_POLICY,
+):
     return await workflow.execute_activity(
-        fn, args=args, start_to_close_timeout=timedelta(minutes=10), retry_policy=RETRY_POLICY
+        fn, args=args, start_to_close_timeout=start_to_close_timeout, retry_policy=retry_policy
     )
 
 
@@ -231,7 +237,13 @@ class TriageAnalysisWorkflow:
             if step == "check_cve_applicability":
                 prepared = None
                 try:
-                    state, prepared, step = await _execute(prepare_applicability, state, override)
+                    state, prepared, step = await _execute(
+                        prepare_applicability,
+                        state,
+                        override,
+                        start_to_close_timeout=timedelta(minutes=20),
+                        retry_policy=APPLICABILITY_RETRY_POLICY,
+                    )
                     if prepared is not None:
                         app_context = replace(context, working_directory=str(prepared.local_clone))
                         try:

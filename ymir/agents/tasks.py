@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unicodedata
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -14,12 +15,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 import yaml
 from beeai_framework.errors import FrameworkError
 from beeai_framework.tools import Tool, ToolError
+from opentelemetry import trace
 from specfile import Specfile
 
 from ymir.agents.constants import BRANCH_PREFIX, JIRA_COMMENT_TEMPLATE, trace_viewer_issue_url
@@ -60,6 +63,7 @@ from ymir.common.version_utils import (
     parse_zstream_branch_name,
 )
 from ymir.tools.constants import ZSTREAM_BRANCH_POLICY_REJECTED
+from ymir.tools.gateway_utils import redact_credentials
 from ymir.tools.privileged.maintainer_rules import RulesOutcome, classify_rules_output
 from ymir.tools.privileged.utils import ACTIVE_WORKSPACE_MARKER, APPLICABILITY_DIR, MERGE_REQUESTS_DIR
 from ymir.tools.unprivileged.specfile import UpdateReleaseTool
@@ -2039,33 +2043,86 @@ async def clone_and_prep_sources(
     working_dir.mkdir(parents=True, exist_ok=True)
     local_clone = working_dir / package
 
+    def record_step_event(label: str, state: str, started: float, error: BaseException | None = None) -> None:
+        attributes = {
+            "step": label,
+            "state": state,
+            "duration_ms": round((time.monotonic() - started) * 1000, 1),
+        }
+        if error is not None:
+            attributes["error.type"] = type(error).__name__
+            attributes["error.message"] = redact_credentials(str(error))[:500]
+        trace.get_current_span().add_event("ymir.applicability.step", attributes)
+
+    async def traced_step(
+        label: str,
+        operation: Callable[[], Awaitable[Any]],
+        success: Callable[[Any], bool] | None = None,
+    ) -> Any:
+        started = time.monotonic()
+        record_step_event(label, "started", started)
+        try:
+            result = await operation()
+        except BaseException as error:
+            record_step_event(label, "failed", started, error)
+            raise
+        if success is not None and not success(result):
+            record_step_event(label, "failed", started)
+        else:
+            record_step_event(label, "completed", started)
+        return result
+
+    def traced_sync_step(label: str, operation: Callable[[], Any]) -> Any:
+        started = time.monotonic()
+        record_step_event(label, "started", started)
+        try:
+            result = operation()
+        except BaseException as error:
+            record_step_event(label, "failed", started, error)
+            raise
+        record_step_event(label, "completed", started)
+        return result
+
     namespace = resolve_dist_git_namespace(dist_git_branch, dist_git_namespace)
     repository = f"https://gitlab.com/redhat/{namespace}/rpms/{package}"
     if ref:
-        await run_tool(
+        await traced_step(
             "clone_repository",
-            repository=repository,
-            clone_path=str(local_clone),
-            available_tools=available_tools,
+            lambda: run_tool(
+                "clone_repository",
+                repository=repository,
+                clone_path=str(local_clone),
+                available_tools=available_tools,
+            ),
         )
-        exit_code, _, stderr = await run_subprocess(["git", "checkout", ref], cwd=local_clone)
+        exit_code, _, stderr = await traced_step(
+            "git_checkout",
+            lambda: run_subprocess(["git", "checkout", ref], cwd=local_clone),
+            success=lambda result: result[0] == 0,
+        )
         if exit_code != 0:
             raise RuntimeError(f"Failed to checkout ref {ref}: {stderr}")
     else:
-        await run_tool(
+        await traced_step(
             "clone_repository",
-            repository=repository,
-            branch=dist_git_branch,
-            clone_path=str(local_clone),
-            available_tools=available_tools,
+            lambda: run_tool(
+                "clone_repository",
+                repository=repository,
+                branch=dist_git_branch,
+                clone_path=str(local_clone),
+                available_tools=available_tools,
+            ),
         )
 
-    await run_tool(
+    await traced_step(
         "download_sources",
-        dist_git_path=str(local_clone),
-        package=package,
-        dist_git_branch=dist_git_branch,
-        available_tools=available_tools,
+        lambda: run_tool(
+            "download_sources",
+            dist_git_path=str(local_clone),
+            package=package,
+            dist_git_branch=dist_git_branch,
+            available_tools=available_tools,
+        ),
     )
 
     # Run prep locally rather than via MCP gateway: the agent container is
@@ -2073,11 +2130,15 @@ async def clone_and_prep_sources(
     # MCP gateway runs Fedora and would expand them differently.
     prep_tool = RunPackagePrepTool()
     try:
-        result = await run_tool(
-            prep_tool,
-            dist_git_path=str(local_clone),
-            package=package,
-            dist_git_branch=dist_git_branch,
+        result = await traced_step(
+            "run_package_prep",
+            lambda: run_tool(
+                prep_tool,
+                dist_git_path=str(local_clone),
+                package=package,
+                dist_git_branch=dist_git_branch,
+            ),
+            success=lambda output: "Prep FAILED" not in output,
         )
     except BaseException:
         if builddir := (prep_tool.options or {}).get("builddir"):
@@ -2087,8 +2148,11 @@ async def clone_and_prep_sources(
     if "Prep FAILED" not in result:
         builddir = prep_tool.options.get("builddir")
         try:
-            unpacked = get_unpacked_sources(
-                local_clone, package, builddir=Path(builddir) if builddir else None
+            unpacked = traced_sync_step(
+                "extract_sources",
+                lambda: get_unpacked_sources(
+                    local_clone, package, builddir=Path(builddir) if builddir else None
+                ),
             )
         except BaseException:
             if builddir:
@@ -2097,7 +2161,10 @@ async def clone_and_prep_sources(
         return local_clone, unpacked, True, builddir
 
     logger.warning(f"prep failed for {package}, falling back to manual extraction: {result}")
-    unpacked, fallback_builddir = await _fallback_extract_sources(local_clone, package)
+    unpacked, fallback_builddir = await traced_step(
+        "fallback_extract_sources",
+        lambda: _fallback_extract_sources(local_clone, package),
+    )
     return local_clone, unpacked, False, fallback_builddir
 
 

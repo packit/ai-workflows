@@ -54,6 +54,7 @@ from ymir.agents.reasoning_agent.prompts import (
     ReasoningAgentToolErrorPromptInput,
     ReasoningAgentToolTemplateDefinition,
 )
+from ymir.agents.reasoning_agent.tool_result_elision import elide_stale_tool_results
 from ymir.agents.reasoning_agent.types import (
     ReasoningAgentRunState,
     ReasoningAgentRunStateStep,
@@ -164,6 +165,7 @@ class ReasoningAgentRunner:
         unconstrained: bool = False,
         enable_context_management: bool = False,
         context_protected_tool_names: Sequence[str] = (),
+        elided_tool_names: Sequence[str] = (),
         validate_output: Callable[[str], str] | None = None,
     ) -> None:
         self._ctx = run_context
@@ -179,6 +181,7 @@ class ReasoningAgentRunner:
         )
         self._tools = tools
         self._context_protected_tool_names = tuple(context_protected_tool_names)
+        self._elided_tool_names = tuple(elided_tool_names)
         self._all_tools: list[AnyTool] = [*tools]
         if enable_context_management:
             context_tool = ManageContextTool(state=self._state)
@@ -484,7 +487,7 @@ class ReasoningAgentRunner:
             )
             cache_index = 1 if self._requirements else 0
 
-        messages = context_messages_for_llm(messages)
+        messages = context_messages_for_llm(elide_stale_tool_results(messages, self._elided_tool_names))
         cache_control_injection_points = [
             {"location": "message", "index": cache_index},
             {

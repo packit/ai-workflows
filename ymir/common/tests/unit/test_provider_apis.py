@@ -3,6 +3,7 @@ from urllib.parse import quote
 
 import pytest
 
+import ymir.common.gitlab_api as gitlab_api
 from ymir.common.constants import ALLOWED_GITLAB_HOSTS
 from ymir.common.github_api import github_headers
 from ymir.common.gitlab_api import (
@@ -360,3 +361,23 @@ async def test_jira_requests_retry_rate_limits(method, monkeypatch):
 
     assert calls == [method, method]
     assert result == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_search_gitlab_project_mrs_sends_only_the_filters_that_are_set(monkeypatch):
+    """A missing search string must not reach GitLab as null; label and draft filters must be sent."""
+    seen = {}
+
+    async def fake_get(path, *, params=None, **kwargs):
+        seen["params"] = params
+        return []
+
+    monkeypatch.setattr(gitlab_api, "gitlab_api_get", fake_get)
+
+    await gitlab_api.search_gitlab_project_mrs(
+        "redhat/rhel/rpms/perl-CGI", label="mr_testing_analyzed", exclude_drafts=True
+    )
+    assert seen["params"] == {"labels": "mr_testing_analyzed", "wip": "no"}
+
+    await gitlab_api.search_gitlab_project_mrs("redhat/rhel/rpms/perl-CGI", "RHEL-1", state="merged")
+    assert seen["params"] == {"search": "RHEL-1", "state": "merged"}

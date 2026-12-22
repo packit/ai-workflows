@@ -22,6 +22,10 @@ from ymir.common.logging_setup import current_jira_issue, current_workflow
 
 logger = logging.getLogger(__name__)
 
+# The MrTestingAnalystWorkflow root span copies the whole workflow state onto itself at every step
+# (openinference's workflow processor), which overflowed 1024 attributes on a real MR.
+SPAN_ATTRIBUTE_LIMIT = 8192
+
 # Span/resource attribute identifying which workstream produced the trace:
 # Sustaining Engineering (SE) runs its own deployments (SUSTAINING=true);
 # everything else belongs to Product Engineering (PE). Reports use this to
@@ -61,9 +65,8 @@ class AgentSpanProcessor(SpanProcessor):
         jira_issue: str | None,
         workflow: str | None,
     ):
-        with sentry_sdk.start_transaction(
-            op=f"agent.{workflow}", name=f"{workflow} for {jira_issue}"
-        ) as transaction:
+        name = f"{workflow} for {jira_issue}" if jira_issue else f"{workflow}"
+        with sentry_sdk.start_transaction(op=f"agent.{workflow}", name=name) as transaction:
             transaction.set_data("workflow", workflow)
             transaction.set_data("jira_issue", jira_issue)
 
@@ -124,11 +127,14 @@ def _setup_tool_error_logging() -> None:
     Emitter.root().on(re.compile(r"^tool\..+\.error$"), on_tool_error)
 
 
-def setup_observability(endpoint: str, *, include_workstream: bool = True) -> AgentSpanProcessor:
-    workstream = _workstream() if include_workstream else None
-    resource = Resource(attributes={WORKSTREAM_ATTRIBUTE: workstream} if workstream else {})
-    tracer_provider = trace_sdk.TracerProvider(resource=resource)
-    processor = AgentSpanProcessor(workstream, include_workstream=include_workstream)
+def setup_observability(endpoint: str) -> AgentSpanProcessor:
+    workstream = _workstream()
+    resource = Resource(attributes={WORKSTREAM_ATTRIBUTE: workstream})
+    # LLM spans flatten every message and tool schema into attributes, and workflow root spans hold the full
+    # state per step; the SDK default of 128 drops the oldest ones (including jira.issue).
+    span_limits = trace_sdk.SpanLimits(max_span_attributes=SPAN_ATTRIBUTE_LIMIT)
+    tracer_provider = trace_sdk.TracerProvider(resource=resource, span_limits=span_limits)
+    processor = AgentSpanProcessor(workstream)
     tracer_provider.add_span_processor(processor)
     tracer_provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint)))
     trace_api.set_tracer_provider(tracer_provider)

@@ -1912,6 +1912,16 @@ class SearchGitlabProjectMrsToolInput(BaseModel):
         default=None,
         description="Filter MRs by state: 'opened', 'closed', 'merged', or null for all",
     )
+    include_description: bool = Field(
+        default=True,
+        description=(
+            "Whether to return the raw MR description. Set false when results "
+            "feed a model: descriptions are contributor-written untrusted text, "
+            "and each result already carries search_matched_as_identifier (a "
+            "programmatic whole-identifier check of the search string) plus the "
+            "title, which is enough to decide relevance"
+        ),
+    )
 
 
 class SearchGitlabProjectMrsTool(
@@ -1926,7 +1936,14 @@ class SearchGitlabProjectMrsTool(
     description = """
     Searches for merge requests in a GitLab project matching a search string
     (typically a JIRA issue key). Returns a list of matching MRs with their
-    project, iid, url, title, description, state, and merged_at timestamp.
+    project, iid, url, title, description, state, merged_at timestamp, and
+    commit SHAs (merge_commit_sha, squash_commit_sha, sha) so changed paths
+    can be verified from a local clone. Every result also carries
+    search_matched_as_identifier: a programmatic whole-identifier check of
+    the search string (RHEL-123 does not match RHEL-1234), letting callers
+    decide relevance without reading raw contributor text. Pass
+    include_description=false to keep descriptions (untrusted contributor
+    text) out of the response entirely.
     """
     input_schema = SearchGitlabProjectMrsToolInput
 
@@ -1962,6 +1979,15 @@ class SearchGitlabProjectMrsTool(
                     session=session,
                 )
 
+        if not tool_input.include_description:
+            # Descriptions are contributor-written untrusted text; callers
+            # that feed a model decide relevance from the title and the
+            # programmatic search_matched_as_identifier flag instead.
+            results = [
+                {key: value for key, value in merge_request.items() if key != "description"}
+                for merge_request in results
+            ]
+
         logger.info("Found %d MR(s) for %s in %s", len(results), search, project)
         return JSONToolOutput(result=results)
 
@@ -1983,6 +2009,22 @@ class ListProjectMergeRequestsToolInput(BaseModel):
     author_username: str | None = Field(
         default=None,
         description="Filter by MR author username",
+    )
+    updated_after: str | None = Field(
+        default=None,
+        description=(
+            "Only return MRs updated after this ISO 8601 timestamp "
+            "(e.g. '2026-11-13T00:00:00Z'); used to bound merged-MR lookbacks"
+        ),
+    )
+    merged_after: str | None = Field(
+        default=None,
+        description=(
+            "Only return MRs merged after this ISO 8601 timestamp "
+            "(e.g. '2026-11-13T00:00:00Z'); server-side merged_at filter, "
+            "keeps recently merged MRs from being crowded out by older "
+            "merges that only got new comments"
+        ),
     )
     order_by: str = Field(
         default="created_at",
@@ -2038,6 +2080,10 @@ class ListProjectMergeRequestsTool(
             params["labels"] = ",".join(tool_input.labels)
         if tool_input.author_username is not None:
             params["author_username"] = tool_input.author_username
+        if tool_input.updated_after is not None:
+            params["updated_after"] = tool_input.updated_after
+        if tool_input.merged_after is not None:
+            params["merged_after"] = tool_input.merged_after
 
         headers = gitlab_headers(f"https://gitlab.com/{tool_input.project}")
         logger.info(
@@ -2077,6 +2123,14 @@ class ListProjectMergeRequestsTool(
                     "target_branch": mr.get("target_branch", ""),
                     "author": mr.get("author", {}).get("username", ""),
                     "created_at": mr.get("created_at"),
+                    "updated_at": mr.get("updated_at"),
+                    "merged_at": mr.get("merged_at"),
+                    # Commit SHAs let callers compute changed paths from a local
+                    # clone without extra API calls (merge_commit_sha for merge
+                    # commits, squash_commit_sha when GitLab squashed the MR;
+                    # sha is the head SHA, already mapped above).
+                    "merge_commit_sha": mr.get("merge_commit_sha"),
+                    "squash_commit_sha": mr.get("squash_commit_sha"),
                     "labels": mr.get("labels", []),
                 }
                 for mr in data
